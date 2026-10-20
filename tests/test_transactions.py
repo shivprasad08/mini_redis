@@ -446,3 +446,52 @@ async def test_smart_client_and_gateway_transactions(tcluster) -> None:
     finally:
         server.close()
         await server.wait_closed()
+
+
+# ── termination rule: the coordinator decides whether a COMMIT can exist ──
+
+
+async def test_reachable_undecided_coordinator_aborts_despite_a_down_participant(tcluster) -> None:
+    cluster = await tcluster(persistent=True)
+    reached, _ = await _pause_at(cluster, "node-a", "votes_collected")  # all YES, no decision
+    task = await _exec_in_background(cluster, TRANSFER)
+    await asyncio.wait_for(reached.wait(), 5)
+    txid = cluster.last_txid()
+    await cluster.stop("node-b")  # a non-coordinator participant goes down
+    await cluster.stop("node-a")  # then the coordinator, before deciding
+    await task
+    await cluster.start("node-a")  # the coordinator returns (PREPARED, undecided); node-b stays down
+    await _wait_until(lambda: cluster.primaries() in (["node-a"], ["node-c"]), 15, "a primary")
+    await _wait_until(
+        lambda: all(cluster.state(n, txid) == "ABORTED" for n in ("node-a", "node-c")), 15,
+        "ABORT even though node-b is unreachable",
+    )
+    primary = cluster.primaries()[0]
+    assert await cluster.get(primary, "acct:a") is None, "keys unlocked, no partial state"
+    assert await cluster.get("node-a", "acct:b") is None
+    await cluster.start("node-b")  # returns PREPARED from its ledger and learns the decision
+    await _wait_until(lambda: cluster.state("node-b", txid) == "ABORTED", 15, "node-b learns ABORT")
+    assert await cluster.get("node-b", "acct:a") is None
+
+
+async def test_removed_participant_does_not_lock_keys_forever(tcluster) -> None:
+    cluster = await tcluster(persistent=True)
+    await _join_d(cluster)
+    reached, _ = await _pause_at(cluster, "node-a", "votes_collected")
+    task = await _exec_in_background(cluster, TRANSFER)
+    await asyncio.wait_for(reached.wait(), 5)
+    txid = cluster.last_txid()
+    await cluster.stop("node-b")  # an in-doubt participant that never comes back...
+    assert await cluster.command("node-a", "LEAVE", "node-b") == b"+OK"  # ...is removed
+    await _wait_until(lambda: "node-b" not in cluster.voters("node-c"), 10, "node-b removed")
+    await cluster.stop("node-a")  # coordinator down: IN_DOUBT, keys locked
+    await task
+    await _wait_until(lambda: cluster.primaries() == ["node-d"], 15, "node-d leads (2 of 3 voters)")
+    await _wait_until(lambda: cluster.state("node-d", txid) == "IN_DOUBT", 10, "IN_DOUBT while the coordinator is down")
+    assert _locked(await cluster.get("node-c", "acct:a"))
+    await cluster.start("node-a")  # coordinator back, undecided: ABORT although node-b is gone for good
+    await _wait_until(
+        lambda: all(cluster.state(n, txid) == "ABORTED" for n in ("node-a", "node-c", "node-d")), 15, "aborted"
+    )
+    for node in ("node-c", "node-d"):
+        assert await cluster.get(node, "acct:a") is None, node

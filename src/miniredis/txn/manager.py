@@ -29,14 +29,20 @@ primary that applied it), so the values appear all at once.
 Cooperative termination (``resolve_once``, on the primary)
 ──────────────────────────────────────────────────────────
 For every undecided transaction it can find (its own table plus every
-participant's ``ListInDoubt``), the primary asks every participant
-(``Query(resolve=True)``) and decides:
+participant's ``ListInDoubt``), the primary asks the coordinator and every
+participant (``Query(resolve=True)``) and decides. A COMMIT decision can only
+exist after the coordinator recorded it, and the coordinator is a participant:
 
-* some participant COMMITTED                → COMMIT everywhere;
-* some participant ABORTED or never PREPARED → ABORT everywhere;
-* all reachable ones PREPARED, one unreachable → IN_DOUBT: keys stay locked
-  (2PC's blocking problem) until that participant answers;
-* every participant reachable and PREPARED  → ABORT (nobody decided).
+* some participant COMMITTED                    → COMMIT everywhere;
+* coordinator reachable and not COMMITTED      → it is fenced (it can no longer
+  decide COMMIT) and the transaction is ABORTED everywhere — even if another
+  participant is unreachable;
+* coordinator unreachable, some participant ABORTED or never PREPARED → ABORT;
+* coordinator unreachable, every reachable participant PREPARED → IN_DOUBT:
+  keys stay locked (2PC's blocking problem) until the coordinator answers.
+
+Unreachable participants learn the decision when they return (they list the
+transaction as in doubt and recovery tells them).
 
 A resolving ``Query`` *fences* the transaction on the old coordinator (it may no
 longer decide COMMIT) and leaves a tombstone on a participant that never
@@ -70,7 +76,8 @@ PREPARING, PREPARED, COMMITTED, ABORTED, UNKNOWN, IN_DOUBT = (
     "PREPARING", "PREPARED", "COMMITTED", "ABORTED", "UNKNOWN", "IN_DOUBT",
 )
 DECIDED = (COMMITTED, ABORTED)
-RESOLVE_INTERVAL_SECONDS = 0.3
+RESOLVE_INTERVAL_SECONDS = 0.3  # while undecided transactions are known
+RESOLVE_IDLE_SECONDS = 3.0      # otherwise: poll the participants' in-doubt lists rarely
 MAX_HISTORY = 500
 
 Ops = list[tuple[str, bytes, bytes]]
@@ -165,6 +172,9 @@ class TxnManager:
         self._channels: dict[str, grpc.aio.Channel] = {}
         self._apply_commit: Optional[Callable[[Txn], Awaitable[list[int]]]] = None
         self._resolver: Optional[asyncio.Task[None]] = None
+        self._busy = False  # undecided transactions were seen in the last recovery round
+        self._last_full_poll = 0.0
+        self._polled_epoch: Optional[int] = None
         self._stopped = False
         self.stopped = asyncio.Event()
         self.metrics: dict[str, Any] = {"commits": 0, "aborts": Counter()}
@@ -499,25 +509,30 @@ class TxnManager:
 
     # ── cooperative termination (new primary) ────────────────────────
 
-    async def resolve_once(self) -> None:
+    async def resolve_once(self, poll_peers: bool = True) -> None:
         if not self._is_primary():
+            self._busy = False
             return
-        candidates: dict[str, tuple[list[str], Ops]] = {}
+        candidates: dict[str, tuple[str, list[str], Ops]] = {}
         for txn in list(self._txns.values()):
             if txn.txid in self._active:
                 continue
             if txn.state == PREPARED or (txn.state == COMMITTED and not txn.applied and txn.ops):
-                candidates[txn.txid] = (txn.participants, txn.ops)
-        members = self._members()
-        lists = await asyncio.gather(*(self._list_in_doubt(m.grpc_address) for nid, m in members.items() if nid != self.node_id))
-        for txns in lists:
-            for info in txns:
-                if info.txid not in candidates and info.txid not in self._active:
-                    candidates[info.txid] = (list(info.participants), _ops_from_proto(info.ops))
-        for txid, (participants, ops) in candidates.items():
+                candidates[txn.txid] = (txn.coordinator, txn.participants, txn.ops)
+        if poll_peers:
+            members = self._members()
+            lists = await asyncio.gather(*(self._list_in_doubt(m.grpc_address) for nid, m in members.items() if nid != self.node_id))
+            for txns in lists:
+                for info in txns:
+                    if info.txid not in candidates and info.txid not in self._active:
+                        candidates[info.txid] = (info.coordinator_id, list(info.participants), _ops_from_proto(info.ops))
+            self._last_full_poll = time.monotonic()
+            self._polled_epoch = self._leader_epoch()
+        self._busy = bool(candidates)
+        for txid, (coordinator, participants, ops) in candidates.items():
             if self._stopped or not self._is_primary():
                 return
-            await self._resolve(txid, participants, ops)
+            await self._resolve(txid, coordinator, participants, ops)
 
     async def _list_in_doubt(self, address: str) -> list[txn_pb2.TxnInfo]:
         if not self._allowed("ListInDoubt", address):
@@ -530,7 +545,7 @@ class TxnManager:
         except (asyncio.TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
             return []
 
-    async def _resolve(self, txid: str, participants: list[str], ops: Ops) -> None:
+    async def _resolve(self, txid: str, coordinator: str, participants: list[str], ops: Ops) -> None:
         epoch = self._leader_epoch()
         # Only the transaction's own participants count: a primary that joined
         # after PREPARE never prepared it, which says nothing about the outcome.
@@ -538,26 +553,31 @@ class TxnManager:
         if not everyone:
             return
         states: dict[str, Optional[str]] = {}
-        for node_id in everyone:
+        # The coordinator first: a resolving query fences it before anything is decided.
+        for node_id in sorted(everyone, key=lambda n: n != coordinator):
             if node_id == self.node_id:
                 states[node_id] = self.handle_query(txid, epoch, resolve=True).state
             else:
                 info = await self._query(self._address(node_id), txid, resolve=True)
                 states[node_id] = info.state if info is not None else None
         local = self._txns.get(txid)
+        coordinator_state = states.get(coordinator) if coordinator in states else None
         if any(s == COMMITTED for s in states.values()):
             decision, reason = "COMMIT", "recovered: a participant had committed"
+        elif coordinator_state is not None:
+            # Only the coordinator can have decided COMMIT; it answered without it and
+            # is now fenced, so the transaction can never commit.
+            decision, reason = "ABORT", f"recovered: coordinator {coordinator} had not decided COMMIT"
         elif any(s in (ABORTED, UNKNOWN) for s in states.values()):
             decision, reason = "ABORT", "recovered: a participant had aborted or never prepared"
-        elif any(s is None for s in states.values()):
+        else:
             if local is not None and local.state == PREPARED and not local.in_doubt:
                 local.in_doubt = True
-                missing = [n for n, s in states.items() if s is None]
-                local.reason = f"in doubt: all reachable participants prepared, waiting for {', '.join(missing)}"
-                logger.warning("Txn %s is IN_DOUBT (blocked on %s)", txid, missing)
+                local.reason = (
+                    f"in doubt: coordinator {coordinator or '?'} unreachable and every reachable participant prepared"
+                )
+                logger.warning("Txn %s is IN_DOUBT (coordinator %s unreachable)", txid, coordinator)
             return
-        else:
-            decision, reason = "ABORT", "recovered: no participant had a decision"
         logger.info("Txn %s resolved by %s: %s (%s) states=%s", txid, self.node_id, decision, reason, states)
         if local is None:
             local = Txn(txid, "", epoch, list(ops), everyone)
@@ -588,7 +608,15 @@ class TxnManager:
     async def _resolve_loop(self) -> None:
         while not self._stopped:
             try:
-                await self.resolve_once()
+                # Idle unless there is work: poll the participants' in-doubt lists
+                # right after becoming primary, often while undecided transactions
+                # are known, and otherwise only every RESOLVE_IDLE_SECONDS.
+                poll = (
+                    self._busy
+                    or self._polled_epoch != self._leader_epoch()
+                    or time.monotonic() - self._last_full_poll >= RESOLVE_IDLE_SECONDS
+                )
+                await self.resolve_once(poll_peers=poll)
             except asyncio.CancelledError:
                 raise
             except Exception:

@@ -172,7 +172,9 @@ services:
       timeout: 3s
       retries: 3
       start_period: 2s
-    restart: on-failure
+    # Never auto-restart the optional joiner (e.g. after a Docker Desktop restart):
+    # it must only rejoin when started on purpose.
+    restart: "no"
 
   # M25: HTTP gateway + dashboard (smart client to the three nodes).
   gateway:
