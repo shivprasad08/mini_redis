@@ -72,6 +72,7 @@ class SmartClient:
         if not nodes:
             raise ValueError("at least one node address (host:port) is required")
         self.nodes = list(nodes)
+        self._bootstrap = set(self.nodes)  # configured addresses are never dropped
         self.timeout = timeout
         self.max_attempts = max_attempts
         self.backoff = backoff
@@ -155,14 +156,20 @@ class SmartClient:
         return next((r for r in replies if r is not None), None)
 
     async def refresh_members(self) -> None:
-        """Add members learned through gossip; the configured nodes stay as bootstrap."""
+        """Add members learned through gossip and drop learned ones that left the
+        configuration; the configured (bootstrap) nodes always stay."""
         report = await self.members()
         if report is None:
             return
+        current = set()
         for member in report["members"]:
             address = member.get("tcp_address")
-            if address and member.get("status") not in ("LEFT", "DEAD") and address not in self.nodes:
-                self.nodes.append(address)
+            is_member = member.get("voter") or member.get("learner")
+            if address and is_member and member.get("status") != "LEFT":
+                current.add(address)
+                if member.get("status") != "DEAD" and address not in self.nodes:
+                    self.nodes.append(address)
+        self.nodes = [a for a in self.nodes if a in self._bootstrap or a in current]
 
     async def discover(self) -> str:
         await self.refresh_members()

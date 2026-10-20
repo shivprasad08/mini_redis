@@ -55,7 +55,9 @@ head after an ``op`` is its ``hash``. After a ``checkpoint`` it is ``adopt``
 (the leader's head at the snapshot point) when present — so a replica that
 caught up by snapshot keeps producing exactly the leader's hashes for later
 writes — otherwise the checkpoint's own hash. No node-specific field is
-hashed, so replicas applying the same operation stream build identical chains.
+hashed, so replicas applying the same operation stream build identical chains —
+but ``txn`` records (2PC bookkeeping) are node-local, so once transactions ran,
+heads match only after a node adopts the leader's head (checkpoint / repair).
 
 Ordering rules checked on replay and by VERIFY: within an epoch sequences are
 contiguous (S, S+1, ...); a newer epoch restarts at sequence 1; a checkpoint

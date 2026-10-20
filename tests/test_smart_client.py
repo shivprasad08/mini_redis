@@ -129,3 +129,22 @@ async def test_write_with_unknown_outcome_is_not_retried() -> None:
     finally:
         server.close()
         await server.wait_closed()
+
+
+async def test_learned_members_are_dropped_after_they_leave() -> None:
+    client = SmartClient(["127.0.0.1:1"])
+    reports = iter([
+        {"members": [{"tcp_address": "127.0.0.1:1", "status": "ALIVE", "voter": True},
+                     {"tcp_address": "10.0.0.4:6380", "status": "ALIVE", "voter": True}]},
+        {"members": [{"tcp_address": "127.0.0.1:1", "status": "ALIVE", "voter": True},
+                     {"tcp_address": "10.0.0.4:6380", "status": "LEFT", "voter": False}]},
+    ])
+
+    async def members():
+        return next(reports)
+
+    client.members = members
+    await client.refresh_members()
+    assert client.nodes == ["127.0.0.1:1", "10.0.0.4:6380"]
+    await client.refresh_members()
+    assert client.nodes == ["127.0.0.1:1"], "a learned node that LEFT is no longer polled"

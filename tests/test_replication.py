@@ -53,7 +53,23 @@ async def _start_replica_server(
     replication_pb2_grpc.add_ReplicationServiceServicer_to_server(servicer, server)
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
-    return store, f"127.0.0.1:{port}", server
+    target = f"127.0.0.1:{port}"
+    await _wait_reachable(target)
+    return store, target, server
+
+
+async def _wait_reachable(target: str) -> None:
+    """The OS may reuse a port an earlier test talked to; its process-wide shared gRPC
+    subchannel can still be in reconnect backoff (<= 1 s), so the first RPC would fail
+    with a stale "connection refused". Wait until a channel with the replicator's
+    options (same subchannel) is ready, so tests start against a reachable replica."""
+    from miniredis.peer_channel import open_peer_channel
+
+    channel = open_peer_channel(target)
+    try:
+        await asyncio.wait_for(channel.channel_ready(), timeout=5)
+    finally:
+        await channel.close()
 
 
 @pytest.fixture

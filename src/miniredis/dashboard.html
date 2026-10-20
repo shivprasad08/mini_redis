@@ -404,7 +404,7 @@ const steps = [
   {t: "6 · Dashboard follows the new leader", say: "The status refreshes every two seconds: the old primary is DOWN and a new node is ★ PRIMARY with a higher epoch.",
    see: "The primary-change log under the node cards; a PUT on the Key-Value tab still succeeds.", code: "M25 · dashboard.html", tab: "overview"},
   {t: "7 · Persistence and trade-offs", say: "Every write is appended to a hash-chained ledger before it is applied, so data survives restarts and tampering is detected. Async mode is faster; quorum mode never acknowledges a write a majority hasn't stored.",
-   see: "Click “Verify ledgers”: every node reports the same head hash.", code: "M20/M21 · ledger.py, replicator.py", tab: "kv"},
+   see: "Click “Verify ledgers”: every node's hash chain verifies (heads match while nodes share the same history; 2PC records are node-local).", code: "M20/M21 · ledger.py, replicator.py", tab: "kv"},
 ];
 let step = 0;
 function render() {
