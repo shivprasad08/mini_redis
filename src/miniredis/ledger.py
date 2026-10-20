@@ -19,9 +19,10 @@ One JSON object per line, terminated by ``\\n``. Two kinds:
 txid and ``value`` the JSON list of its SET/DEL operations, applied together.
 
 ``txn`` — a two-phase-commit participant/coordinator record (not a replicated
-write; it does not take part in the epoch/sequence ordering)::
+write; it does not take part in the epoch/sequence ordering). ``APPLIED`` marks a
+committed transaction whose effects arrived inside an installed snapshot::
 
-    {"v":1,"kind":"txn","phase":"PREPARE"|"COMMIT"|"ABORT","txid":<str>,
+    {"v":1,"kind":"txn","phase":"PREPARE"|"COMMIT"|"ABORT"|"APPLIED","txid":<str>,
      "coordinator":<node id>,"txepoch":<int>,"participants":[...],
      "ops":<b64 JSON ops or "">,"reason":<str>,"prev":<hex>,"hash":<hex>}
 
@@ -174,7 +175,7 @@ _OP_FIELDS = {"v", "kind", "epoch", "seq", "op", "key", "value", "ttl", "deadlin
 _CHECKPOINT_FIELDS = {"v", "kind", "epoch", "seq", "digest", "adopt", "items", "watermarks", "prev"}
 _REPAIR_FIELDS = {"v", "kind", "epoch", "seq", "digest", "adopt", "changes", "watermarks", "prev"}
 _TXN_FIELDS = {"v", "kind", "phase", "txid", "coordinator", "txepoch", "participants", "ops", "reason", "prev"}
-TXN_PHASES = ("PREPARE", "COMMIT", "ABORT")
+TXN_PHASES = ("PREPARE", "COMMIT", "ABORT", "APPLIED")  # APPLIED: committed state arrived by snapshot
 
 
 def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:

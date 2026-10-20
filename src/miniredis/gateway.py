@@ -13,6 +13,9 @@ Endpoints (JSON):
                      "watch": [optional keys]}`` → 200 ``{"committed": true, "results"}`` |
                      409 ``{"committed": false, "txid", "reason"}`` (2PC abort) | 504 outcome unknown
 * ``GET /txns``      → 200 transaction metrics and recent transactions (TXSTATUS on the primary)
+* ``GET /merkle``    → 200 Merkle root, key count and last repair of every node (MERKLE)
+* ``POST /repair/{node}`` → 200 repair statistics | 409 refused (e.g. the node is the primary) |
+                     404 unknown node | 502 repair failed (REPAIR on that node)
 * ``GET /status``    → 200 primary, per-node role, health, epoch and replication lag
                      (503 body is the same JSON when no primary is available)
 * ``GET /``          → dashboard (HTML, polls /status every 2 s)
@@ -110,6 +113,12 @@ class Gateway:
                 return _json(200, await self.client.txstatus())
             except (ClusterUnavailableError, CommandError) as exc:
                 return _json(503, {"error": str(exc)})
+        if path == "/merkle":
+            return await self._merkle() if method == "GET" else _json(405, {"error": "use GET"})
+        if path.startswith("/repair/"):
+            if method != "POST":
+                return _json(405, {"error": "use POST"})
+            return await self._repair(unquote(path[len("/repair/"):]))
         if path == "/status":
             if method != "GET":
                 return _json(405, {"error": "use GET"})
@@ -147,6 +156,38 @@ class Gateway:
         except CommandError as exc:
             return _json(502, {"error": exc.args[0]})
         return 200, "application/json", reply
+
+    async def _merkle_nodes(self) -> list[dict[str, Any]]:
+        async def one(address: str) -> dict[str, Any]:
+            try:
+                reply = await self.client._call(address, b"MERKLE")
+            except Exception as exc:  # noqa: BLE001 - reported per node
+                return {"address": address, "reachable": False, "error": type(exc).__name__}
+            if isinstance(reply, ErrorReply):
+                return {"address": address, "reachable": True, "error": reply.message}
+            return {"address": address, "reachable": True, **json.loads(reply)}
+
+        await self.client.refresh_members()
+        return list(await asyncio.gather(*(one(a) for a in self.client.nodes)))
+
+    async def _merkle(self) -> tuple[int, str, bytes]:
+        nodes = await self._merkle_nodes()
+        roots = {n["root"] for n in nodes if "root" in n}
+        return _json(200, {"nodes": nodes, "roots_match": len(roots) == 1})
+
+    async def _repair(self, node: str) -> tuple[int, str, bytes]:
+        if not node or len(node) > MAX_KEY:
+            return _json(400, {"error": "missing node id"})
+        target = next((n for n in await self._merkle_nodes() if n.get("node_id") == node or n["address"] == node), None)
+        if target is None or not target.get("reachable"):
+            return _json(404, {"error": f"unknown or unreachable node {node!r}"})
+        try:
+            reply = await self.client._call(target["address"], b"REPAIR")
+        except Exception as exc:  # noqa: BLE001
+            return _json(504, {"error": f"REPAIR sent but no reply: {type(exc).__name__}", "outcome": "unknown"})
+        if isinstance(reply, ErrorReply):
+            return _json(409 if "refused" in reply.message else 502, {"error": reply.message, "node": node})
+        return _json(200, {"node": node, **json.loads(reply)})
 
     async def _txn(self, reader: asyncio.StreamReader, headers: dict[str, str]) -> tuple[int, str, bytes]:
         if "content-length" not in headers:

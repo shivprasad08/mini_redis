@@ -935,11 +935,24 @@ Instead of copying the whole keyspace, a lagging or divergent replica compares h
 1. `MerkleBegin`: the primary evicts expired keys and, in one synchronous step, freezes its tree hashes, a copy of its keyspace and its `(epoch, sequence S, history digest, ledger head)`. The session answers every later request from that frozen view, so the comparison is against the primary's state at exactly S even while it keeps accepting writes.
 2. The replica compares roots, fetches the 16 middle hashes only if the roots differ, fetches leaf hashes only under differing middle nodes, and fetches entries (`MerkleBucket`) only for differing buckets.
 3. In one synchronous step it checks that its own keyspace did not change during the comparison (otherwise it compares again), computes the key-level changes (sets and deletions), appends a hash-chained `repair` ledger record listing them and the adopted chain head, applies them, and adopts the primary's `(epoch, S, digest)`. It now holds exactly the primary's state at S; normal replication continues from S+1. VERIFY, STALENESS and snapshots see a consistent node; a restart replays the repair record.
-4. A differing key locked by an undecided 2PC transaction is never changed by repair: the repair is refused instead.
+4. A differing key locked by an undecided 2PC transaction is never changed by repair: the repair is refused instead (unless the primary had already applied that transaction at S).
+
+**2PC state across catch-up.** Every snapshot install — Merkle repair or full snapshot — carries the source's transaction states (`txid`, state, applied) captured at S, and the replica *merges* them into its own transaction table instead of replacing it: its PREPARE records, locks and recovery tombstones stay, and a prepared key never becomes readable. A transaction the primary had already applied at S is part of the installed state, so the replica marks it committed and applied (an `APPLIED` ledger record, so this survives restarts) and releases its keys — before this, a replica that had missed both the commit entry and the decision kept those keys locked forever, because the sequence was already past the entry. Tested in `tests/test_transactions.py` (fails without the merge).
+
+**Commands and demo.** `MERKLE` returns a node's root, bucket count and last repair. `REPAIR` runs a Merkle repair now on a replica (refused on the primary) and returns buckets compared and differing, keys and bytes transferred, an estimate of the full-snapshot size and the duration. For demonstrations only, `DEBUG CORRUPT <key> <value>` and `DEBUG DROP <key>` change a node's local store without replication or a ledger record; they are refused unless the node runs with `--enable-debug-commands` (Docker: `DEBUG_COMMANDS=1 docker compose up -d`, off by default). Gateway: `GET /merkle` (every node's root, `roots_match`) and `POST /repair/{node}`; the dashboard shows each node's Merkle root (equal to / different from the primary's) with a **Repair** button per replica.
+
+```powershell
+$env:DEBUG_COMMANDS = "1"; docker compose up -d --build
+python -m miniredis.cli_client --port 6381      # a replica
+mini-redis> DEBUG CORRUPT key1 bad              # roots now differ (dashboard: "≠ primary")
+mini-redis> REPAIR                              # or click Repair on the dashboard
+```
+
+**Measured cost** ([`docs/merkle_results.md`](docs/merkle_results.md), `scripts/merkle_benchmark.py`): with 1 % of keys divergent, Merkle repair transferred 87 % (1,000 keys) and 62 % (10,000 keys) fewer bytes than a full snapshot; with 10 % divergent on 10,000 keys almost every bucket differed and it transferred slightly *more* (−1 %) and took longer. Merkle repair pays off when differences are few relative to the number of buckets.
 
 **Where it is used.** Every catch-up of the leadership reconciler (sequence gap, divergent history digest, stalled lag, rejoin after restart) goes through `_sync_from`, which tries Merkle repair first and falls back to the full `SyncSnapshot` if repair fails or is refused. An empty replica (a new learner) uses the full snapshot directly. Each node's last catch-up (`merkle` with keys changed and buckets fetched, or `full_snapshot`) is in `ROLE` and on the dashboard's node cards.
 
-**Limitations.** The primary's frozen view is a copy of its keyspace (memory, not network); the session expires after 30 s. Keys with an expiry are compared after evicting expired keys on both sides, so a key that expires during a repair can make one round retry or leave the replica's root briefly different until the key is evicted there too. Only differences are transferred, but the comparison itself costs up to 1 + 16 + 256 hashes.
+**Limitations.** The primary's frozen view is a copy of its keyspace (memory, not network); the session expires after 30 s. Keys with an expiry are compared after evicting expired keys on both sides, so a key that expires during a repair can make one round retry or leave the replica's root briefly different until the key is evicted there too. Only differing buckets are transferred, but a differing bucket is sent whole and the comparison itself costs up to 1 + 16 + 256 hashes, so with many scattered differences a full snapshot is as cheap (see the measured table).
 
 ---
 

@@ -16,6 +16,9 @@
 # (node-a-data, node-b-data, node-c-data) mounted at /data, and replays it on
 # start. Volumes are never shared between nodes.
 #
+# Demo only: DEBUG_COMMANDS=1 docker compose up -d enables DEBUG CORRUPT/DROP
+# (local store changes without replication, to demonstrate Merkle repair). Off by default.
+#
 # Inter-node communication uses Docker container hostnames on the shared
 # 'miniredis-net' bridge network.
 #
@@ -48,6 +51,7 @@ services:
       --clock-skew-ms ${CLOCK_SKEW_MS:-0.0}
       --data-dir /data
       --fsync ${FSYNC_POLICY:-always}
+      ${DEBUG_COMMANDS:+--enable-debug-commands}
     volumes:
       - node-a-data:/data
     ports:
@@ -85,6 +89,7 @@ services:
       --clock-skew-ms ${CLOCK_SKEW_MS:-0.0}
       --data-dir /data
       --fsync ${FSYNC_POLICY:-always}
+      ${DEBUG_COMMANDS:+--enable-debug-commands}
     volumes:
       - node-b-data:/data
     ports:
@@ -122,6 +127,7 @@ services:
       --clock-skew-ms ${CLOCK_SKEW_MS:-0.0}
       --data-dir /data
       --fsync ${FSYNC_POLICY:-always}
+      ${DEBUG_COMMANDS:+--enable-debug-commands}
     volumes:
       - node-c-data:/data
     ports:
@@ -160,6 +166,7 @@ services:
       --election-algo ${ELECTION_ALGO:-bully}
       --data-dir /data
       --fsync ${FSYNC_POLICY:-always}
+      ${DEBUG_COMMANDS:+--enable-debug-commands}
     volumes:
       - node-d-data:/data
     ports:

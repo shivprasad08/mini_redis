@@ -83,6 +83,7 @@ message SyncSnapshotResponse {
   string role = 7;                            // serving node's role; only a primary snapshot is authoritative
   map<string, string> fencing_watermarks = 8; // M16 fencing high-water marks, key -> token
   string ledger_head = 9;                     // M20 chain head at the snapshot point ("" if not persisted)
+  repeated TxnSnapshotState txn_states = 10;  // 2PC: transaction states at the snapshot point
 }
 
 // M17 Chandy-Lamport snapshot messages. Markers travel on the same FIFO link as
@@ -144,6 +145,17 @@ message MerkleBeginResponse {
   string root = 8;
   map<string, string> fencing_watermarks = 9;
   uint64 lamport_timestamp = 10;
+  repeated TxnSnapshotState txn_states = 11;  // 2PC: transaction states at sequence S
+  int64 keyspace_bytes = 12;                  // key + value bytes at S (full-snapshot size estimate)
+  int64 key_count = 13;
+}
+
+// A transaction as the snapshot source knows it, so an installing replica can
+// merge (never replace) its own transaction table.
+message TxnSnapshotState {
+  string txid = 1;
+  string state = 2;   // PREPARED | COMMITTED | ABORTED
+  bool applied = 3;   // its TXN entry is part of the snapshot state
 }
 
 message MerkleNodesRequest {
@@ -153,7 +165,8 @@ message MerkleNodesRequest {
 }
 
 message MerkleNodesResponse {
-  repeated string hashes = 1;  // parallel to indexes
+  repeated string hashes = 1;      // hex digests (not filled by current servers)
+  repeated bytes raw_hashes = 2;   // 32-byte digests, parallel to indexes
 }
 
 message MerkleBucketRequest {

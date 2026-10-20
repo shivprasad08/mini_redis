@@ -334,6 +334,10 @@ def main() -> None:
     parser.add_argument("--gossip-interval-ms", type=int, default=1000, help="SWIM gossip probe interval")
     parser.add_argument("--suspicion-timeout-ms", type=int, default=5000, help="SUSPECT -> DEAD after this long")
     parser.add_argument(
+        "--enable-debug-commands", action="store_true",
+        help="demo only: allow DEBUG CORRUPT/DROP, which change this node's store without replication or a ledger record",
+    )
+    parser.add_argument(
         "--txn-timeout-ms", type=int, default=2000,
         help="2PC: every participant must vote within this time, otherwise the transaction aborts",
     )
@@ -397,6 +401,7 @@ def main() -> None:
                 suspicion_timeout_ms=args.suspicion_timeout_ms,
                 advertise_host=args.advertise_host,
                 txn_timeout_ms=args.txn_timeout_ms,
+                enable_debug_commands=args.enable_debug_commands,
             )
         )
         await node.start()

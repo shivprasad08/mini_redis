@@ -466,6 +466,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             key.decode("utf-8", errors="replace"): token
             for key, token in self._store.fencing_watermarks().items()
         }
+        txn_states = self._txn_snapshot_states()  # same synchronous step as the state
 
         resp_ts = await self._lamport_clock.tick()
         log_lamport_event(
@@ -485,9 +486,18 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             role=role,
             fencing_watermarks=watermarks,
             ledger_head=self._ledger.head_hash if self._ledger is not None else "",
+            txn_states=txn_states,
         )
 
     # ── Merkle anti-entropy (primary side) ───────────────────────────
+
+    def _txn_snapshot_states(self) -> list:
+        if self._txn_manager is None:
+            return []
+        return [
+            replication_pb2.TxnSnapshotState(txid=txid, state=state, applied=applied)
+            for txid, state, applied in self._txn_manager.snapshot_states()
+        ]
 
     def _merkle_session(self, session_id: str) -> Optional[dict[str, Any]]:
         now = time.monotonic()
@@ -506,6 +516,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
         role = self._role_provider() if self._role_provider is not None else (snap.role if snap else "replica")
         hashes = self._store.merkle.hashes()
         data = {key: (value, merkle_expiry_ms(exp)) for key, value, exp in self._store.snapshot_items()}
+        txn_states = self._txn_snapshot_states()
         session_id = uuid.uuid4().hex
         while len(self._merkle_sessions) >= MERKLE_MAX_SESSIONS:
             self._merkle_sessions.pop(next(iter(self._merkle_sessions)))
@@ -521,6 +532,9 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             root=hashes[0][0],
             fencing_watermarks={k.decode("utf-8", errors="replace"): t for k, t in self._store.fencing_watermarks().items()},
             lamport_timestamp=await self._lamport_clock.tick(),
+            txn_states=txn_states,
+            keyspace_bytes=sum(len(k) + len(v) for k, (v, _) in data.items()),
+            key_count=len(data),
         )
 
     async def MerkleNodes(self, request, context) -> replication_pb2.MerkleNodesResponse:
@@ -530,7 +544,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
         level = session["hashes"][request.level] if 0 <= request.level < len(session["hashes"]) else None
         if level is None or any(not 0 <= i < len(level) for i in request.indexes):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid tree level or index")
-        return replication_pb2.MerkleNodesResponse(hashes=[level[i] for i in request.indexes])
+        return replication_pb2.MerkleNodesResponse(raw_hashes=[bytes.fromhex(level[i]) for i in request.indexes])
 
     async def MerkleBucket(self, request, context) -> replication_pb2.MerkleBucketResponse:
         session = self._merkle_session(request.session_id)
@@ -544,9 +558,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
         out = []
         for bucket in request.buckets:
             items = [
-                replication_pb2.SnapshotItem(
-                    key=key.decode("utf-8", errors="replace"), raw_key=key, value=value, expiry_deadline_ms=deadline,
-                )
+                replication_pb2.SnapshotItem(raw_key=key, value=value, expiry_deadline_ms=deadline)
                 for key, value, deadline in sorted(session["buckets"].get(bucket, []))
             ]
             out.append(replication_pb2.MerkleBucketEntries(bucket=bucket, items=items))
@@ -1161,6 +1173,7 @@ async def sync_state_from_primary(
     rpc_filter: Optional[Callable[[str, str], bool]] = None,
     ledger: Optional[Any] = None,
     apply_guard: Optional[Callable[[], bool]] = None,
+    txn_merge: Optional[Callable[[list[tuple[str, str, bool]]], Any]] = None,
 ) -> bool:
     """Pull a point-in-time snapshot from *primary_grpc_address* and adopt it.
 
@@ -1265,6 +1278,10 @@ async def sync_state_from_primary(
             history_digest=resp.history_digest,
             role="replica",
         )
+    if txn_merge is not None:
+        # 2PC state is merged, never replaced: local PREPAREs, locks and tombstones
+        # stay; transactions the source had applied are released.
+        txn_merge([(t.txid, t.state, t.applied) for t in resp.txn_states])
     if record is not None:
         try:
             await ledger.wait_durable(record)
@@ -1295,9 +1312,14 @@ class RepairResult:
     reason: str = ""
     epoch: int = 0
     sequence: int = 0
-    hashes_compared: int = 0
-    buckets_fetched: int = 0
-    keys_transferred: int = 0
+    hashes_compared: int = 0      # tree hashes compared (root + middle + leaves)
+    buckets_compared: int = 0     # leaf buckets whose hashes were compared
+    buckets_fetched: int = 0      # = buckets that differed
+    keys_transferred: int = 0     # entries received for the differing buckets
+    bytes_transferred: int = 0    # serialized size of every response received
+    full_snapshot_estimate_bytes: int = 0  # key + value bytes of the primary's keyspace at S
+    source_keys: int = 0
+    duration_ms: float = 0.0
     changed_keys: list[str] = field(default_factory=list)
     attempts: int = 0
 
@@ -1305,6 +1327,7 @@ class RepairResult:
         body = asdict(self)
         body["changed_keys"] = body["changed_keys"][:50]
         body["changed"] = len(self.changed_keys)
+        body["buckets_differing"] = self.buckets_fetched
         return body
 
 
@@ -1321,6 +1344,7 @@ async def merkle_repair_from_primary(
     apply_guard: Optional[Callable[[], bool]] = None,
     undecided_holder: Optional[Callable[[bytes], Optional[str]]] = None,
     max_attempts: int = 3,
+    txn_merge: Optional[Callable[[list[tuple[str, str, bool]]], Any]] = None,
 ) -> RepairResult:
     """Repair this replica from the primary by comparing Merkle trees.
 
@@ -1335,6 +1359,32 @@ async def merkle_repair_from_primary(
     (the caller falls back to a full snapshot).
     """
     result = RepairResult(ok=False)
+    started = time.perf_counter()
+    try:
+        return await _merkle_repair(
+            result, primary_grpc_address, store, replica_servicer, progress, lamport_clock, node_id,
+            timeout_seconds, rpc_filter, ledger, apply_guard, undecided_holder, max_attempts, txn_merge,
+        )
+    finally:
+        result.duration_ms = round((time.perf_counter() - started) * 1000, 2)
+
+
+async def _merkle_repair(
+    result: RepairResult,
+    primary_grpc_address: str,
+    store: Store,
+    replica_servicer: ReplicaServicer,
+    progress: Optional[ReplicationProgress],
+    lamport_clock: LamportClock,
+    node_id: str,
+    timeout_seconds: float,
+    rpc_filter: Optional[Callable[[str, str], bool]],
+    ledger: Optional[Any],
+    apply_guard: Optional[Callable[[], bool]],
+    undecided_holder: Optional[Callable[[bytes], Optional[str]]],
+    max_attempts: int,
+    txn_merge: Optional[Callable[[list[tuple[str, str, bool]]], Any]],
+) -> RepairResult:
     if rpc_filter is not None and not rpc_filter("MerkleBegin", primary_grpc_address):
         result.reason = "primary unreachable (partitioned)"
         return result
@@ -1343,7 +1393,9 @@ async def merkle_repair_from_primary(
     session_id = ""
 
     async def call(method: str, request: Any) -> Any:
-        return await asyncio.wait_for(getattr(stub, method)(request, wait_for_ready=True), timeout=timeout_seconds)
+        reply = await asyncio.wait_for(getattr(stub, method)(request, wait_for_ready=True), timeout=timeout_seconds)
+        result.bytes_transferred += reply.ByteSize()
+        return reply
 
     try:
         for attempt in range(1, max_attempts + 1):
@@ -1356,6 +1408,8 @@ async def merkle_repair_from_primary(
             await lamport_clock.receive(begin.lamport_timestamp)
             session_id = begin.session_id
             result.epoch, result.sequence = begin.epoch, begin.sequence
+            result.full_snapshot_estimate_bytes, result.source_keys = begin.keyspace_bytes, begin.key_count
+            result.buckets_compared = 0
             if begin.role != "primary":
                 result.reason = f"source reports role {begin.role!r}, not primary"
                 return result
@@ -1376,7 +1430,10 @@ async def merkle_repair_from_primary(
                         session_id=session_id, level=level, indexes=indexes,
                     ))
                     result.hashes_compared += len(indexes)
-                    frontier = [i for i, h in zip(indexes, reply.hashes) if local[level][i] != h]
+                    if level == 2:
+                        result.buckets_compared = len(indexes)
+                    remote_hashes = [h.hex() for h in reply.raw_hashes] or list(reply.hashes)
+                    frontier = [i for i, h in zip(indexes, remote_hashes) if local[level][i] != h]
                 differing = frontier
             remote: dict[int, dict[bytes, tuple[bytes, int]]] = {}
             if differing:
@@ -1408,9 +1465,10 @@ async def merkle_repair_from_primary(
                     if key not in theirs:
                         changes.append((key, None, None))
             if undecided_holder is not None:
+                applied_at_source = {t.txid for t in begin.txn_states if t.state == "COMMITTED" and t.applied}
                 for key, _, _ in changes:
                     txid = undecided_holder(key)
-                    if txid is not None:
+                    if txid is not None and txid not in applied_at_source:
                         result.reason = f"key {key!r} differs but is locked by undecided transaction {txid}"
                         return result
             watermarks = {k.encode("utf-8"): t for k, t in begin.fencing_watermarks.items()}
@@ -1431,6 +1489,8 @@ async def merkle_repair_from_primary(
                 progress.restore_from_snapshot(
                     epoch=begin.epoch, sequence=begin.sequence, history_digest=begin.history_digest, role="replica",
                 )
+            if txn_merge is not None:
+                txn_merge([(t.txid, t.state, t.applied) for t in begin.txn_states])
             result.changed_keys = [k.decode("utf-8", errors="replace") for k, _, _ in changes]
             if store.merkle.root != begin.root:
                 logger.error("Merkle repair from %s left a different root (expiry race?)", primary_grpc_address)

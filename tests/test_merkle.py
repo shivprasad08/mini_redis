@@ -210,7 +210,7 @@ async def test_primary_view_is_frozen_at_one_sequence(mcluster) -> None:
         keys = {item.raw_key for entries in reply.buckets for item in entries.items}
         assert not any(k.startswith(b"late") for k in keys) and b"key0" in keys, "bucket contents are as of S"
         nodes = await stub.MerkleNodes(replication_pb2.MerkleNodesRequest(session_id=begin.session_id, level=0, indexes=[0]))
-        assert nodes.hashes == [begin.root] != [a.store.merkle.root]
+        assert [h.hex() for h in nodes.raw_hashes] == [begin.root] != [a.store.merkle.root]
         await stub.MerkleEnd(replication_pb2.MerkleEndRequest(session_id=begin.session_id))
         with pytest.raises(grpc.aio.AioRpcError):
             await stub.MerkleNodes(replication_pb2.MerkleNodesRequest(session_id=begin.session_id, level=0, indexes=[0]))
@@ -275,3 +275,78 @@ async def test_falls_back_to_a_full_snapshot_when_merkle_repair_is_unavailable(m
     assert [r["method"] for r in b.repairs[-2:]] == ["merkle", "full_snapshot"]
     assert not b.repairs[-2]["ok"] and b.repairs[-1]["ok"]
     assert b.store.get(b"rogue") is None
+
+
+# ── MERKLE / REPAIR / DEBUG commands and the gateway ─────────────────
+
+
+class DebugCluster(MemberCluster):
+    def config(self, node_id: str):
+        config = super().config(node_id)
+        config.enable_debug_commands = True
+        return config
+
+
+async def test_debug_commands_are_refused_without_the_flag(mcluster) -> None:
+    cluster = await mcluster(persistent=False)
+    reply = await cluster.command("node-b", "DEBUG", "CORRUPT", "k", "v")
+    assert reply.startswith(b"-ERR DEBUG commands are disabled")
+    assert (await cluster.command("node-b", "DEBUG", "DROP", "k")).startswith(b"-ERR DEBUG commands are disabled")
+    assert await cluster.command("node-b", "GET", "k") == b"$-1"
+
+
+async def test_repair_command_fixes_corrupted_and_dropped_keys(tmp_path: Path) -> None:
+    cluster = DebugCluster(tmp_path)
+    await cluster.start(*CORE)
+    try:
+        await _wait_until(lambda: cluster.primaries() == ["node-a"] and cluster.follows("node-b", "node-a")
+                          and cluster.follows("node-c", "node-a"), 10, "bootstrap")
+        await _fill(cluster, 200)
+        for i in range(3):
+            assert await cluster.command("node-b", "DEBUG", "CORRUPT", f"key{i}", "bad") == b"+OK"
+        for i in (3, 4):
+            assert await cluster.command("node-b", "DEBUG", "DROP", f"key{i}") == b":1"
+        root_a = json.loads(await cluster.command("node-a", "MERKLE"))["root"]
+        merkle_b = json.loads(await cluster.command("node-b", "MERKLE"))
+        assert merkle_b["root"] != root_a and merkle_b["buckets"] == 256
+
+        assert (await cluster.command("node-a", "REPAIR")).startswith(b"-ERR REPAIR refused"), "never on the primary"
+        stats = json.loads(await cluster.command("node-b", "REPAIR"))
+        assert stats["ok"] and stats["method"] == "merkle"
+        assert set(stats["changed_keys"]) == {f"key{i}" for i in range(5)}
+        assert 1 <= stats["buckets_differing"] <= 5 and stats["buckets_compared"] >= stats["buckets_differing"]
+        assert stats["keys_transferred"] < 50 and 0 < stats["bytes_transferred"]
+        # With only 200 small keys the tree hashes cost more than the data itself, so no
+        # size comparison here; scripts/merkle_benchmark.py measures where Merkle wins.
+        assert stats["full_snapshot_estimate_bytes"] > 0 and stats["source_keys"] == 200 and stats["duration_ms"] > 0
+        assert json.loads(await cluster.command("node-b", "MERKLE"))["root"] == root_a
+        assert json.loads(await cluster.command("node-b", "MERKLE"))["last_repair"]["trigger"] == "REPAIR command"
+        assert json.loads(await cluster.command("node-b", "VERIFY"))["ok"] is True
+        assert (await cluster.staleness("node-a"))["node-b"]["status"] == "IN_SYNC"
+        assert await cluster.command("node-b", "GET", "key0") == b"v0" and await cluster.command("node-b", "GET", "key3") == b"v3"
+
+        from miniredis.gateway import serve
+        from tests.test_gateway import http
+        from tests.test_leader_recovery import _free_ports
+
+        port = _free_ports(1)[0]
+        server = await serve([f"127.0.0.1:{cluster.tcp[n]}" for n in CORE], "127.0.0.1", port)
+        try:
+            assert await cluster.command("node-c", "DEBUG", "DROP", "key7") == b":1"
+            status, body = await http(port, "GET", "/merkle")
+            assert status == 200 and body["roots_match"] is False
+            assert {n["node_id"]: n["root"] == root_a for n in body["nodes"]} == {"node-a": True, "node-b": True, "node-c": False}
+            status, body = await http(port, "POST", "/repair/node-c")
+            assert status == 200 and body["changed_keys"] == ["key7"]
+            assert (await http(port, "POST", "/repair/node-a"))[0] == 409
+            assert (await http(port, "POST", "/repair/nope"))[0] == 404
+            assert (await http(port, "GET", "/repair/node-c"))[0] == 405
+            status, body = await http(port, "GET", "/merkle")
+            assert body["roots_match"] is True
+            status, html = await http(port, "GET", "/")
+            assert "data-repair" in html and '"/repair/"' in html
+        finally:
+            server.close()
+            await server.wait_closed()
+    finally:
+        await cluster.close()

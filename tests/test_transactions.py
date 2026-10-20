@@ -495,3 +495,58 @@ async def test_removed_participant_does_not_lock_keys_forever(tcluster) -> None:
     )
     for node in ("node-c", "node-d"):
         assert await cluster.get(node, "acct:a") is None, node
+
+
+# ── snapshot installs keep 2PC state ─────────────────────────────────
+
+
+async def test_snapshot_fallback_past_a_missed_commit_releases_its_keys(tcluster) -> None:
+    """node-b votes YES, then misses the TXN entry and the decision; Merkle repair is
+    unavailable, so it catches up by full snapshot to a sequence past the commit. It must
+    not keep the keys locked forever (that entry is never re-sent)."""
+    cluster = await tcluster(persistent=True)
+    b = cluster.nodes["node-b"]
+    cluster.faults.block("node-a", "node-b", {"ReplicateWrite", "Decide"})
+    cluster.faults.block("node-b", "node-a", {"MerkleBegin"})
+    async with cluster.session("node-a") as s:
+        assert await s.transaction(TRANSFER) == ["OK", "OK"]
+    txid = cluster.last_txid()
+    assert cluster.state("node-b", txid) == "PREPARED" and _locked(await cluster.get("node-b", "acct:a"))
+
+    before = len(b.repairs)
+    cluster.faults.heal()  # replication back, decision still lost, Merkle still unavailable
+    cluster.faults.block("node-a", "node-b", {"Decide"})
+    cluster.faults.block("node-b", "node-a", {"MerkleBegin"})
+    assert await cluster.command("node-a", "SET", "trigger", "1") == b"+OK"  # arrives as a gap
+    await _wait_until(lambda: any(r["method"] == "full_snapshot" and r["ok"] for r in b.repairs[before:]), 15, "full snapshot")
+    cluster.faults.heal()
+    await _wait_until(lambda: cluster.state("node-b", txid) == "COMMITTED" and not b.txn.lock_holder(b"acct:a"), 10,
+                      "keys released: the installed snapshot already contains the commit")
+    assert await cluster.get("node-b", "acct:a") == b"50" and await cluster.get("node-b", "acct:b") == b"150"
+
+    await cluster.stop("node-b")  # the release survives a restart (ledger replay)
+    await cluster.start("node-b")
+    assert cluster.state("node-b", txid) == "COMMITTED" and not cluster.nodes["node-b"].txn.lock_holder(b"acct:a")
+    await _wait_until(lambda: cluster.in_sync("node-b", "node-a"), 15, "node-b in sync")
+    assert await cluster.get("node-b", "acct:b") == b"150"
+
+
+async def test_undecided_transaction_survives_a_full_snapshot_install(tcluster) -> None:
+    cluster = await tcluster(persistent=True)
+    reached, resume = await _pause_at(cluster, "node-a", "votes_collected")
+    task = await _exec_in_background(cluster, TRANSFER)
+    await asyncio.wait_for(reached.wait(), 5)
+    txid = cluster.last_txid()
+    b = cluster.nodes["node-b"]
+    b.store.set(b"rogue", b"x")
+    cluster.faults.block("node-b", "node-a", {"MerkleBegin"})
+    assert await b._sync_from(f"127.0.0.1:{cluster.grpc['node-a']}")
+    assert b.repairs[-1]["method"] == "full_snapshot" and b.store.get(b"rogue") is None
+    assert cluster.state("node-b", txid) == "PREPARED" and b.txn.undecided_holder(b"acct:a") == txid
+    assert _locked(await cluster.get("node-b", "acct:a")), "no unlocked value for a prepared key"
+    cluster.faults.heal()
+    resume.set()
+    assert await task == ["OK", "OK"]
+    await _wait_until(lambda: cluster.state("node-b", txid) == "COMMITTED", 10, "decided on node-b")
+    await _wait_until(lambda: cluster.in_sync("node-b", "node-a"), 10, "node-b in sync")
+    assert await cluster.get("node-b", "acct:a") == b"50"

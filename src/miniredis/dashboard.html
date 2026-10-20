@@ -189,8 +189,31 @@ async function refresh() {
       <dt>Applied seq</dt><dd>${esc(n.last_applied_sequence)}</dd>
       <dt>Lag</dt><dd>${n.lag === null ? "n/a (different epoch)" : esc(n.lag) + " write(s)"}</dd>
       <dt>Follows</dt><dd>${esc(n.primary ?? "—")}</dd>
-      <dt>Last repair</dt><dd>${repairText(n.last_repair)}</dd>` : `<dt>Status</dt><dd class="bad">not answering ROLE</dd>`}</dl></div>`;
+      <dt>Merkle root</dt><dd><code>${esc((n.merkle_root ?? "").slice(0, 12))}</code> ${rootMark(n.merkle_root)}</dd>
+      <dt>Last repair</dt><dd>${repairText(n.last_repair)}</dd>` : `<dt>Status</dt><dd class="bad">not answering ROLE</dd>`}</dl>
+      ${n.healthy && n.role !== "primary" ? `<button class="btn" data-repair="${esc(n.node_id)}">Repair ${esc(n.node_id)} now</button>
+      <div class="muted" id="repair-${esc(n.node_id)}"></div>` : ""}</div>`;
   }).join("");
+  primaryRoot = (s.nodes.find(n => n.healthy && n.role === "primary") || {}).merkle_root;
+  document.querySelectorAll("[data-repair]").forEach(b => b.onclick = () => repairNode(b.dataset.repair));
+  Object.entries(repairOut).forEach(([id, html]) => { const el = $("repair-" + id); if (el) el.innerHTML = html; });
+}
+let primaryRoot; const repairOut = {};
+function rootMark(root) {
+  if (!root || !primaryRoot) return "";
+  return root === primaryRoot ? '<span class="ok">= primary</span>' : '<span class="bad">≠ primary (diverged)</span>';
+}
+async function repairNode(id) {
+  repairOut[id] = "Comparing Merkle trees…"; $("repair-" + id).textContent = repairOut[id];
+  try {
+    const r = await call("POST", "/repair/" + encodeURIComponent(id));
+    const d = r.data;
+    repairOut[id] = r.status === 200
+      ? `<p class="ok">✔ ${esc(d.buckets_differing)}/256 buckets differed · ${esc(d.keys_transferred)} key(s), ${esc(d.bytes_transferred)} bytes transferred (full snapshot ≈ ${esc(d.full_snapshot_estimate_bytes)} bytes) · ${esc(d.changed)} key(s) changed · ${esc(d.duration_ms)} ms</p>`
+      : `<p class="bad">HTTP ${r.status}: ${esc(d.error ?? JSON.stringify(d))}</p>`;
+  } catch (e) { repairOut[id] = '<p class="bad">Gateway unreachable.</p>'; }
+  const el = $("repair-" + id); if (el) el.innerHTML = repairOut[id];
+  refresh();
 }
 refresh(); setInterval(refresh, 2000);
 function repairText(r) {

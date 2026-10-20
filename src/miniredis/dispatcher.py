@@ -29,6 +29,10 @@ Supported commands
 * ``EXEC``                     → array of results (2PC committed) or an error naming the abort reason
 * ``DISCARD``                  → ``+OK``, drops the queued transaction
 * ``TXSTATUS [txid]``          → bulk string (JSON transaction metrics / one transaction's state per node)
+* ``MERKLE``                   → bulk string (JSON: Merkle root, bucket count, last repair)
+* ``REPAIR``                   → bulk string (JSON repair statistics); replicas only
+* ``DEBUG CORRUPT key value`` / ``DEBUG DROP key`` → change only the local store (no replication,
+  no ledger record); only with ``--enable-debug-commands`` (demo of anti-entropy repair)
 
 Keys locked by a prepared, undecided transaction refuse GET/EXISTS and every
 write with ``-ERR key ... is locked by transaction <txid>``.
@@ -118,6 +122,9 @@ class Dispatcher:
         self._members_provider = None  # Callable[[], dict] | None (gossip membership)
         self._leave_handler = None  # async Callable[[], (ok, error)] | None
         self._txn = None  # TxnManager | None (2PC transactions)
+        self._merkle_report = None  # Callable[[], dict] | None
+        self._repair_runner = None  # async Callable[[], (ok, dict)] | None
+        self._debug_commands = False
         self._sessions: dict[object, _TxnSession] = {}
 
     def set_replicator(self, replicator: Optional[Replicator]) -> None:
@@ -168,6 +175,12 @@ class Dispatcher:
         """MEMBERS report and LEAVE action (gossip membership)."""
         self._members_provider = members_provider
         self._leave_handler = leave_handler
+
+    def set_repair(self, merkle_report, repair_runner, debug_commands: bool = False) -> None:
+        """MERKLE / REPAIR, and the demo-only DEBUG commands."""
+        self._merkle_report = merkle_report
+        self._repair_runner = repair_runner
+        self._debug_commands = debug_commands
 
     def set_txn_manager(self, manager) -> None:
         """2PC: lock checks, EXEC coordination and TXSTATUS."""
@@ -323,6 +336,9 @@ class Dispatcher:
             "WATCH": self._handle_watch,
             "UNWATCH": self._handle_unwatch,
             "TXSTATUS": self._handle_txstatus,
+            "MERKLE": self._handle_merkle,
+            "REPAIR": self._handle_repair,
+            "DEBUG": self._handle_debug,
         }
 
         session = self._sessions.get(writer)
@@ -869,3 +885,36 @@ class Dispatcher:
         else:
             body = self._txn.report()
         return encode_bulk_string(json.dumps(body).encode("utf-8"))
+
+    # ── Merkle anti-entropy ─────────────────────────────────────────
+
+    def _handle_merkle(self, command: Command, writer) -> bytes:
+        if command.args:
+            return encode_error("ERR wrong number of arguments for 'MERKLE' command")
+        if self._merkle_report is None:
+            return encode_error("ERR Merkle repair is not enabled on this node")
+        return encode_bulk_string(json.dumps(self._merkle_report()).encode("utf-8"))
+
+    async def _handle_repair(self, command: Command, writer) -> bytes:
+        if command.args:
+            return encode_error("ERR wrong number of arguments for 'REPAIR' command")
+        if self._repair_runner is None:
+            return encode_error("ERR Merkle repair is not enabled on this node")
+        ok, body = await self._repair_runner()
+        if not ok and "error" in body:
+            return encode_error(f"ERR REPAIR refused: {body['error']}")
+        if not ok:
+            return encode_error(f"ERR REPAIR failed: {body.get('reason')}")
+        return encode_bulk_string(json.dumps(body).encode("utf-8"))
+
+    def _handle_debug(self, command: Command, writer) -> bytes:
+        """Demo only: diverge this node's store without replication or a ledger record."""
+        if not self._debug_commands:
+            return encode_error("ERR DEBUG commands are disabled (start the node with --enable-debug-commands)")
+        sub = command.args[0].upper() if command.args else b""
+        if sub == b"CORRUPT" and len(command.args) == 3:
+            self._store.set(command.args[1], command.args[2])
+            return encode_simple_string("OK")
+        if sub == b"DROP" and len(command.args) == 2:
+            return encode_integer(self._store.delete(command.args[1]))
+        return encode_error("ERR syntax: DEBUG CORRUPT <key> <value> | DEBUG DROP <key>")

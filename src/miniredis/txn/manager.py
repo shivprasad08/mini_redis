@@ -253,6 +253,8 @@ class TxnManager:
                     txn = Txn(txid, p["coordinator"], p["txepoch"], decode_ops(unb64(p["ops"])), list(p["participants"]))
                     self._remember(txn)
                     self._lock(txn)
+                elif p["phase"] == "APPLIED":
+                    self.on_applied(txid, [])
                 else:
                     txn = self._txns.get(txid) or Txn(txid, p["coordinator"], p["txepoch"], [], list(p["participants"]))
                     self._remember(txn)
@@ -273,6 +275,35 @@ class TxnManager:
             txn.ops = list(ops)
         txn.applied = True
         self._finish(txn, COMMITTED)
+
+    def snapshot_states(self) -> list[tuple[str, str, bool]]:
+        """(txid, state, applied) for every known transaction — sent with a snapshot."""
+        return [(t.txid, t.state, t.applied) for t in self._txns.values() if t.state in (PREPARED, COMMITTED, ABORTED)]
+
+    def merge_snapshot_states(self, states: list[tuple[str, str, bool]]) -> list[str]:
+        """After installing a snapshot: merge, never replace. Local PREPARE records,
+        locks and tombstones stay. A transaction the source had *applied* is part of
+        the installed state, so it is committed and applied here too and its keys are
+        released (its TXN entry will not be re-sent: the sequence is past it).
+        Synchronous: call it in the same step as the install. Returns released txids."""
+        released = []
+        for txid, state, applied in states:
+            local = self._txns.get(txid)
+            if state != COMMITTED or not applied or local is None or local.applied:
+                continue
+            if local.state == ABORTED:
+                logger.error("INVARIANT VIOLATION: txn %s ABORTED here but applied in a snapshot", txid)
+                continue
+            try:
+                self._log("APPLIED", local, "committed state installed by snapshot")
+            except LedgerWriteError as exc:
+                logger.error("Could not record snapshot-applied txn %s: %s", txid, exc)
+                continue
+            self.on_applied(txid, local.ops)
+            released.append(txid)
+        if released:
+            logger.info("Snapshot install released committed transaction(s) %s on %s", released, self.node_id)
+        return released
 
     async def on_synced(self, primary_address: str) -> None:
         """After installing a primary's snapshot: committed transactions that primary

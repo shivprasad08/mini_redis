@@ -102,6 +102,7 @@ class NodeConfig:
     advertise_host: Optional[str] = None  # address peers/clients use for this node
     txn_timeout_ms: int = 2000  # 2PC: votes must arrive within this time, else ABORT
     merkle_repair: bool = True  # anti-entropy: diff Merkle trees before falling back to a full snapshot
+    enable_debug_commands: bool = False  # demo only: DEBUG CORRUPT/DROP change the local store
 
 
 class MiniRedisNode:
@@ -286,6 +287,7 @@ class MiniRedisNode:
             timeout_ms=config.txn_timeout_ms,
         )
         self.dispatcher.set_txn_manager(self.txn)
+        self.dispatcher.set_repair(self.merkle_report, self.repair_now, config.enable_debug_commands)
         self.replica_servicer.attach_txn_manager(self.txn)
         self.dispatcher.set_status_provider(self._role_status)
 
@@ -302,6 +304,51 @@ class MiniRedisNode:
             on_follow=self._on_follow,
         )
         election.attach_leadership_listener(self._reconciler.wake)
+
+    def merkle_report(self) -> dict[str, Any]:
+        """MERKLE: this node's tree root, bucket count and last repair."""
+        assert self.election is not None
+        progress = self.progress.snapshot()
+        return {
+            "node_id": self.node_id,
+            "role": self.election.role,
+            "root": self.store.merkle.root,
+            "buckets": 256,
+            "keys": self.store.merkle_key_count(),
+            "epoch": progress.epoch,
+            "sequence": progress.last_applied_sequence,
+            "last_repair": self.repairs[-1] if self.repairs else None,
+        }
+
+    async def repair_now(self) -> tuple[bool, dict[str, Any]]:
+        """REPAIR: a Merkle repair from the confirmed primary, now (replicas only)."""
+        assert self.election is not None
+        if self.election.role == "primary":
+            return False, {"error": "this node is the primary; REPAIR runs on a replica"}
+        leader = self.election.current_primary_id
+        peer = self._peers.get(leader or "")
+        if peer is None:
+            return False, {"error": "no confirmed primary to repair from"}
+        async with self._sync_lock:
+            result = await merkle_repair_from_primary(
+                primary_grpc_address=peer.grpc_address,
+                store=self.store,
+                replica_servicer=self.replica_servicer,
+                progress=self.progress,
+                lamport_clock=self.lamport_clock,
+                node_id=self.node_id,
+                rpc_filter=self._config.rpc_filter,
+                ledger=self.ledger,
+                apply_guard=lambda: not self.snapshots.recording_active(),
+                undecided_holder=self.txn.undecided_holder,
+                txn_merge=self.txn.merge_snapshot_states,
+            )
+            entry = result.as_dict()
+            entry["trigger"] = "REPAIR command"
+            self._record_repair(entry)
+        if result.ok:
+            await self.txn.on_synced(peer.grpc_address)
+        return result.ok, entry
 
     def _record_repair(self, entry: dict[str, Any]) -> None:
         entry["at_ms"] = int(time.time() * 1000)
@@ -324,6 +371,7 @@ class MiniRedisNode:
                     ledger=self.ledger,
                     apply_guard=lambda: not self.snapshots.recording_active(),
                     undecided_holder=self.txn.undecided_holder,
+                    txn_merge=self.txn.merge_snapshot_states,
                 )
                 self._record_repair(result.as_dict())
                 if result.ok:
@@ -341,6 +389,7 @@ class MiniRedisNode:
                 rpc_filter=self._config.rpc_filter,
                 ledger=self.ledger,
                 apply_guard=lambda: not self.snapshots.recording_active(),
+                txn_merge=self.txn.merge_snapshot_states,
             )
             if require_primary:
                 self._record_repair({"ok": synced, "method": "full_snapshot", "keys": len(self.store.snapshot_items()),
