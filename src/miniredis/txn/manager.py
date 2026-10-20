@@ -190,6 +190,12 @@ class TxnManager:
     def lock_holder(self, key: bytes) -> Optional[str]:
         return self._locks.get(key)
 
+    def undecided_holder(self, key: bytes) -> Optional[str]:
+        """The PREPARED (undecided) transaction locking *key*, if any."""
+        txid = self._locks.get(key)
+        txn = self._txns.get(txid) if txid is not None else None
+        return txid if txn is not None and txn.state == PREPARED else None
+
     def get(self, txid: str) -> Optional[Txn]:
         return self._txns.get(txid)
 

@@ -60,6 +60,46 @@ class Store:
         # the whole keyspace is replaced (snapshot install).
         self._versions: dict[bytes, int] = {}
         self._generation = 0
+        self.mutation_count = 0  # every change to the keyspace (repair detects concurrent writes)
+        # Anti-entropy: incrementally maintained hash tree over the live keys.
+        from miniredis.merkle import MerkleTree
+
+        self._merkle = MerkleTree(self._merkle_lookup)
+
+    @property
+    def merkle(self):
+        return self._merkle
+
+    def merkle_key_count(self) -> int:
+        """Number of stored keys (cheap: no expiry scan)."""
+        return len(self._data)
+
+    def _merkle_lookup(self, key: bytes):
+        from miniredis.merkle import expiry_ms
+
+        if key not in self._data:
+            return None
+        return self._data[key], expiry_ms(self._expiries.get(key))
+
+    def purge_expired(self) -> int:
+        """Evict every expired key now (repair compares live keys only)."""
+        before = len(self._data)
+        for key in list(self._data):
+            self._evict_if_expired(key)
+        return before - len(self._data)
+
+    def replace_watermarks(self, fencing_watermarks: dict[bytes, str]) -> None:
+        from miniredis.mutex.protocol import FencingToken
+
+        self._fencing_watermarks = {k: FencingToken.from_str(t) for k, t in fencing_watermarks.items()}
+
+    def apply_repair(self, changes: list[tuple[bytes, Optional[bytes], Optional[float]]]) -> None:
+        """Merkle repair: set (value, absolute expiry) or delete (value None) each key."""
+        for key, value, expires_at in changes:
+            if value is None:
+                self.delete(key)
+            else:
+                self.set(key, value, expires_at=expires_at)
 
     def version(self, key: bytes) -> tuple[int, int, bool]:
         """Opaque version of *key*: changes whenever the key is written,
@@ -69,6 +109,8 @@ class Store:
 
     def _bump(self, key: bytes) -> None:
         self._versions[key] = self._versions.get(key, 0) + 1
+        self.mutation_count += 1
+        self._merkle.touch(key)
 
     def apply_ops(self, ops: list[tuple[str, bytes, bytes]]) -> list[int]:
         """Apply a transaction's SET/DEL operations in one synchronous step
@@ -224,6 +266,8 @@ class Store:
             self.set(key, value, expires_at=expires_at)
         for key, token in (fencing_watermarks or {}).items():
             self._fencing_watermarks[key] = FencingToken.from_str(token)
+        self._merkle.reset(self._data.keys())
+        self.mutation_count += 1
 
     # ── internal helpers ────────────────────────────────────────────
 
@@ -239,3 +283,4 @@ class Store:
         if self._is_expired(key):
             self._data.pop(key, None)
             self._expiries.pop(key, None)
+            self._bump(key)

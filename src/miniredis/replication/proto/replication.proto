@@ -5,6 +5,11 @@ service ReplicationService {
   rpc ReplicateWrite (WriteOp) returns (Ack);
   rpc GetProgress (ProgressRequest) returns (ProgressResponse);
   rpc SyncSnapshot (SyncSnapshotRequest) returns (SyncSnapshotResponse);
+  // Merkle anti-entropy: a frozen view of the primary at one replication sequence.
+  rpc MerkleBegin (MerkleBeginRequest) returns (MerkleBeginResponse);
+  rpc MerkleNodes (MerkleNodesRequest) returns (MerkleNodesResponse);
+  rpc MerkleBucket (MerkleBucketRequest) returns (MerkleBucketResponse);
+  rpc MerkleEnd (MerkleEndRequest) returns (MerkleEndAck);
   // M17 Chandy-Lamport global snapshot
   rpc SnapshotMarker (SnapshotMarkerRequest) returns (SnapshotMarkerAck);
   rpc CollectSnapshot (CollectSnapshotRequest) returns (CollectSnapshotResponse);
@@ -65,6 +70,7 @@ message SnapshotItem {
   string key = 1;
   bytes value = 2;
   int64 expiry_deadline_ms = 3;
+  bytes raw_key = 4;             // exact key bytes (Merkle repair); key stays for older readers
 }
 
 message SyncSnapshotResponse {
@@ -118,4 +124,56 @@ message ReleaseSnapshotRequest {
 
 message ReleaseSnapshotAck {
   bool released = 1;
+}
+
+// ── Merkle anti-entropy repair ──────────────────────────────────────
+
+message MerkleBeginRequest {
+  string requester_node_id = 1;
+  uint64 lamport_timestamp = 2;
+}
+
+message MerkleBeginResponse {
+  string session_id = 1;
+  string node_id = 2;
+  string role = 3;
+  uint64 epoch = 4;
+  int64 sequence = 5;          // the view is the primary's state after exactly this sequence
+  string history_digest = 6;
+  string ledger_head = 7;
+  string root = 8;
+  map<string, string> fencing_watermarks = 9;
+  uint64 lamport_timestamp = 10;
+}
+
+message MerkleNodesRequest {
+  string session_id = 1;
+  int32 level = 2;             // 0 root, 1 middle, 2 leaves
+  repeated int32 indexes = 3;
+}
+
+message MerkleNodesResponse {
+  repeated string hashes = 1;  // parallel to indexes
+}
+
+message MerkleBucketRequest {
+  string session_id = 1;
+  repeated int32 buckets = 2;
+}
+
+message MerkleBucketEntries {
+  int32 bucket = 1;
+  repeated SnapshotItem items = 2;
+}
+
+message MerkleBucketResponse {
+  repeated MerkleBucketEntries buckets = 1;
+}
+
+message MerkleEndRequest {
+  string session_id = 1;
+}
+
+message MerkleEndAck {
+  bool ok = 1;
 }

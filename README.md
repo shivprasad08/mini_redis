@@ -923,6 +923,26 @@ docker compose start node-b                     # transfers commit again
 
 ---
 
+## Merkle-Tree Anti-Entropy Repair
+
+Implementation: [`src/miniredis/merkle.py`](src/miniredis/merkle.py) (the tree), `merkle_repair_from_primary` and the `Merkle*` RPCs in [`replication/replicator.py`](src/miniredis/replication/replicator.py) / [`replication.proto`](src/miniredis/replication/proto/replication.proto). Tests: [`tests/test_merkle.py`](tests/test_merkle.py).
+
+Instead of copying the whole keyspace, a lagging or divergent replica compares hash trees with the primary and transfers only the keys that differ (as in Cassandra/DynamoDB).
+
+**The tree.** 256 leaf buckets (a key's bucket is the first byte of `sha256(key)`), 16 middle nodes of 16 leaves, one root. A leaf hash covers the bucket's entries `(key, value, absolute expiry ms)` sorted by key; parents hash their children. The store marks a bucket dirty on every applied write, delete, TTL change, transaction and expiry eviction; only dirty buckets are rehashed, lazily, when a hash is read — no rebuild per write.
+
+**Repair (replica pulls from the confirmed primary).**
+1. `MerkleBegin`: the primary evicts expired keys and, in one synchronous step, freezes its tree hashes, a copy of its keyspace and its `(epoch, sequence S, history digest, ledger head)`. The session answers every later request from that frozen view, so the comparison is against the primary's state at exactly S even while it keeps accepting writes.
+2. The replica compares roots, fetches the 16 middle hashes only if the roots differ, fetches leaf hashes only under differing middle nodes, and fetches entries (`MerkleBucket`) only for differing buckets.
+3. In one synchronous step it checks that its own keyspace did not change during the comparison (otherwise it compares again), computes the key-level changes (sets and deletions), appends a hash-chained `repair` ledger record listing them and the adopted chain head, applies them, and adopts the primary's `(epoch, S, digest)`. It now holds exactly the primary's state at S; normal replication continues from S+1. VERIFY, STALENESS and snapshots see a consistent node; a restart replays the repair record.
+4. A differing key locked by an undecided 2PC transaction is never changed by repair: the repair is refused instead.
+
+**Where it is used.** Every catch-up of the leadership reconciler (sequence gap, divergent history digest, stalled lag, rejoin after restart) goes through `_sync_from`, which tries Merkle repair first and falls back to the full `SyncSnapshot` if repair fails or is refused. An empty replica (a new learner) uses the full snapshot directly. Each node's last catch-up (`merkle` with keys changed and buckets fetched, or `full_snapshot`) is in `ROLE` and on the dashboard's node cards.
+
+**Limitations.** The primary's frozen view is a copy of its keyspace (memory, not network); the session expires after 30 s. Keys with an expiry are compared after evicting expired keys on both sides, so a key that expires during a repair can make one round retry or leave the replica's root briefly different until the key is evicted there too. Only differences are transferred, but the comparison itself costs up to 1 + 16 + 256 hashes.
+
+---
+
 ## M23 — AWS Multi-AZ EC2 Deployment (Terraform)
 
 M23 automates the provisioning of a 3-node cluster across three Availability Zones in AWS using Terraform.

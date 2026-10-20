@@ -580,9 +580,10 @@ async def test_rejoin_under_rpc_failures_reports_honestly(cluster_factory) -> No
     report = await cluster.staleness("node-c")
     assert report["node-a"]["status"] == "UNREACHABLE"
 
-    # Partially heal: node-a can see the leader but cannot fetch its snapshot.
+    # Partially heal: node-a can see the leader but cannot fetch its state
+    # (neither a full snapshot nor a Merkle repair).
     cluster.faults.heal()
-    cluster.faults.isolate("node-a", rpcs={"SyncSnapshot", "ReplicateWrite"})
+    cluster.faults.isolate("node-a", rpcs={"SyncSnapshot", "MerkleBegin", "ReplicateWrite"})
     await _wait_until(lambda: cluster.follows("node-a", "node-c"), 10, "node-a follows node-c")
     await asyncio.sleep(0.5)
     report = await cluster.staleness("node-c")

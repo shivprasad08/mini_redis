@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import socket
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -56,7 +57,7 @@ from miniredis.mutex.proto import mutex_pb2_grpc
 from miniredis.pubsub import PubSub
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer, sync_state_from_primary
+from miniredis.replication.replicator import ReplicaServicer, merkle_repair_from_primary, sync_state_from_primary
 from miniredis.snapshot import SnapshotManager
 from miniredis.storage import Store
 from miniredis.time_sync.clock import SynchronizedClock
@@ -100,6 +101,7 @@ class NodeConfig:
     suspicion_timeout_ms: int = 5000
     advertise_host: Optional[str] = None  # address peers/clients use for this node
     txn_timeout_ms: int = 2000  # 2PC: votes must arrive within this time, else ABORT
+    merkle_repair: bool = True  # anti-entropy: diff Merkle trees before falling back to a full snapshot
 
 
 class MiniRedisNode:
@@ -149,6 +151,7 @@ class MiniRedisNode:
         self._lifecycle_task: Optional[asyncio.Task[None]] = None
         self._established = asyncio.Event()
         self._sync_lock = asyncio.Lock()
+        self.repairs: list[dict[str, Any]] = []  # recent catch-ups: merkle repairs and full snapshots
         self.election: BullyElection | RingElection | None = None
         self._build()
         self._apply_membership(self.initial_config)
@@ -300,8 +303,33 @@ class MiniRedisNode:
         )
         election.attach_leadership_listener(self._reconciler.wake)
 
+    def _record_repair(self, entry: dict[str, Any]) -> None:
+        entry["at_ms"] = int(time.time() * 1000)
+        self.repairs.append(entry)
+        del self.repairs[:-20]
+
     async def _sync_from(self, grpc_address: str, *, require_primary: bool = True) -> bool:
+        """Catch up from the confirmed leader: Merkle repair first (only the keys
+        that differ), a full snapshot if that fails or this node has no data."""
         async with self._sync_lock:
+            if self._config.merkle_repair and require_primary and self.store.merkle_key_count() > 0:
+                result = await merkle_repair_from_primary(
+                    primary_grpc_address=grpc_address,
+                    store=self.store,
+                    replica_servicer=self.replica_servicer,
+                    progress=self.progress,
+                    lamport_clock=self.lamport_clock,
+                    node_id=self.node_id,
+                    rpc_filter=self._config.rpc_filter,
+                    ledger=self.ledger,
+                    apply_guard=lambda: not self.snapshots.recording_active(),
+                    undecided_holder=self.txn.undecided_holder,
+                )
+                self._record_repair(result.as_dict())
+                if result.ok:
+                    await self.txn.on_synced(grpc_address)
+                    return True
+                logger.warning("Merkle repair from %s failed (%s); falling back to a full snapshot", grpc_address, result.reason)
             synced = await sync_state_from_primary(
                 primary_grpc_address=grpc_address,
                 store=self.store,
@@ -314,6 +342,9 @@ class MiniRedisNode:
                 ledger=self.ledger,
                 apply_guard=lambda: not self.snapshots.recording_active(),
             )
+            if require_primary:
+                self._record_repair({"ok": synced, "method": "full_snapshot", "keys": len(self.store.snapshot_items()),
+                                     "sequence": self.progress.snapshot().last_applied_sequence})
         if synced:
             await self.txn.on_synced(grpc_address)
         return synced
@@ -411,6 +442,8 @@ class MiniRedisNode:
             "last_applied_sequence": progress.last_applied_sequence,
             "gap_detected": progress.gap_detected,
             "established": self.established,
+            "last_repair": self.repairs[-1] if self.repairs else None,
+            "merkle_root": self.store.merkle.root,
         }
 
     def _capture_snapshot_state(self) -> dict[str, Any]:

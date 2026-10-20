@@ -44,6 +44,9 @@ import asyncio
 import json
 import logging
 import math
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Literal, Optional
 
 import grpc
@@ -52,6 +55,7 @@ from miniredis.cluster import WriteAdmissionGate, majority_count
 from miniredis.ledger import LedgerWriteError
 from miniredis.peer_channel import open_peer_channel
 from miniredis.logical_clock import LamportClock, log_lamport_event
+from miniredis.merkle import bucket_of as merkle_bucket_of, children as merkle_children, expiry_ms as merkle_expiry_ms
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.storage import Store
 from miniredis.replication.proto import replication_pb2
@@ -83,6 +87,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
         self._link_guard = link_guard  # LinkGuard | None (M17 FIFO links)
         self._snapshot_manager: Optional[Any] = None  # SnapshotManager | None (M17)
         self._txn_manager: Optional[Any] = None  # TxnManager | None (2PC)
+        self._merkle_sessions: dict[str, dict[str, Any]] = {}  # frozen views for anti-entropy
         self._current_epoch = 0
         self._applied_sequence = 0
         self._node_id = node_id or "replica"
@@ -481,6 +486,75 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             fencing_watermarks=watermarks,
             ledger_head=self._ledger.head_hash if self._ledger is not None else "",
         )
+
+    # ── Merkle anti-entropy (primary side) ───────────────────────────
+
+    def _merkle_session(self, session_id: str) -> Optional[dict[str, Any]]:
+        now = time.monotonic()
+        for sid in [s for s, v in self._merkle_sessions.items() if now - v["created"] > MERKLE_SESSION_TTL_SECONDS]:
+            self._merkle_sessions.pop(sid, None)
+        return self._merkle_sessions.get(session_id)
+
+    async def MerkleBegin(self, request, context) -> replication_pb2.MerkleBeginResponse:
+        """Freeze this node's tree and keyspace at its current replication sequence."""
+        del context
+        await self._lamport_clock.receive(request.lamport_timestamp)
+        # No await from here to the end of the capture: tree hashes, keyspace copy,
+        # epoch/sequence/digest and ledger head all describe the same sequence S.
+        self._store.purge_expired()
+        snap = self._progress.snapshot() if self._progress is not None else None
+        role = self._role_provider() if self._role_provider is not None else (snap.role if snap else "replica")
+        hashes = self._store.merkle.hashes()
+        data = {key: (value, merkle_expiry_ms(exp)) for key, value, exp in self._store.snapshot_items()}
+        session_id = uuid.uuid4().hex
+        while len(self._merkle_sessions) >= MERKLE_MAX_SESSIONS:
+            self._merkle_sessions.pop(next(iter(self._merkle_sessions)))
+        self._merkle_sessions[session_id] = {"created": time.monotonic(), "hashes": hashes, "data": data, "buckets": None}
+        return replication_pb2.MerkleBeginResponse(
+            session_id=session_id,
+            node_id=self._node_id,
+            role=role,
+            epoch=snap.epoch if snap else self._current_epoch,
+            sequence=snap.last_applied_sequence if snap else self._applied_sequence,
+            history_digest=snap.history_digest if snap else "",
+            ledger_head=self._ledger.head_hash if self._ledger is not None else "",
+            root=hashes[0][0],
+            fencing_watermarks={k.decode("utf-8", errors="replace"): t for k, t in self._store.fencing_watermarks().items()},
+            lamport_timestamp=await self._lamport_clock.tick(),
+        )
+
+    async def MerkleNodes(self, request, context) -> replication_pb2.MerkleNodesResponse:
+        session = self._merkle_session(request.session_id)
+        if session is None:
+            await context.abort(grpc.StatusCode.NOT_FOUND, "unknown or expired Merkle session")
+        level = session["hashes"][request.level] if 0 <= request.level < len(session["hashes"]) else None
+        if level is None or any(not 0 <= i < len(level) for i in request.indexes):
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid tree level or index")
+        return replication_pb2.MerkleNodesResponse(hashes=[level[i] for i in request.indexes])
+
+    async def MerkleBucket(self, request, context) -> replication_pb2.MerkleBucketResponse:
+        session = self._merkle_session(request.session_id)
+        if session is None:
+            await context.abort(grpc.StatusCode.NOT_FOUND, "unknown or expired Merkle session")
+        if session["buckets"] is None:
+            grouped: dict[int, list] = {}
+            for key, (value, deadline) in session["data"].items():
+                grouped.setdefault(merkle_bucket_of(key), []).append((key, value, deadline))
+            session["buckets"] = grouped
+        out = []
+        for bucket in request.buckets:
+            items = [
+                replication_pb2.SnapshotItem(
+                    key=key.decode("utf-8", errors="replace"), raw_key=key, value=value, expiry_deadline_ms=deadline,
+                )
+                for key, value, deadline in sorted(session["buckets"].get(bucket, []))
+            ]
+            out.append(replication_pb2.MerkleBucketEntries(bucket=bucket, items=items))
+        return replication_pb2.MerkleBucketResponse(buckets=out)
+
+    async def MerkleEnd(self, request, context) -> replication_pb2.MerkleEndAck:
+        del context
+        return replication_pb2.MerkleEndAck(ok=self._merkle_sessions.pop(request.session_id, None) is not None)
 
     # ── M17 Chandy-Lamport snapshot RPCs ─────────────────────────────
 
@@ -1206,3 +1280,180 @@ async def sync_state_from_primary(
         len(resp.items),
     )
     return True
+
+
+# ── Merkle anti-entropy repair (replica side) ─────────────────────────
+
+MERKLE_SESSION_TTL_SECONDS = 30.0
+MERKLE_MAX_SESSIONS = 8
+
+
+@dataclass
+class RepairResult:
+    ok: bool
+    method: str = "merkle"
+    reason: str = ""
+    epoch: int = 0
+    sequence: int = 0
+    hashes_compared: int = 0
+    buckets_fetched: int = 0
+    keys_transferred: int = 0
+    changed_keys: list[str] = field(default_factory=list)
+    attempts: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        body = asdict(self)
+        body["changed_keys"] = body["changed_keys"][:50]
+        body["changed"] = len(self.changed_keys)
+        return body
+
+
+async def merkle_repair_from_primary(
+    primary_grpc_address: str,
+    store: Store,
+    replica_servicer: ReplicaServicer,
+    progress: Optional[ReplicationProgress],
+    lamport_clock: LamportClock,
+    node_id: str = "",
+    timeout_seconds: float = 3.0,
+    rpc_filter: Optional[Callable[[str, str], bool]] = None,
+    ledger: Optional[Any] = None,
+    apply_guard: Optional[Callable[[], bool]] = None,
+    undecided_holder: Optional[Callable[[bytes], Optional[str]]] = None,
+    max_attempts: int = 3,
+) -> RepairResult:
+    """Repair this replica from the primary by comparing Merkle trees.
+
+    The primary freezes its tree and keyspace at one sequence S (MerkleBegin);
+    the replica descends only into differing subtrees, fetches only differing
+    buckets, and then — in one synchronous step — logs a ``repair`` record,
+    applies exactly the differing keys (deletions included) and adopts the
+    primary's (epoch, S, history digest). The replica ends at exactly the
+    primary's state at S and continues with normal replication from S+1.
+    If the local keyspace changed while comparing, the comparison is retried;
+    a differing key locked by an undecided 2PC transaction makes the repair fail
+    (the caller falls back to a full snapshot).
+    """
+    result = RepairResult(ok=False)
+    if rpc_filter is not None and not rpc_filter("MerkleBegin", primary_grpc_address):
+        result.reason = "primary unreachable (partitioned)"
+        return result
+    channel = open_peer_channel(primary_grpc_address)
+    stub = replication_pb2_grpc.ReplicationServiceStub(channel)
+    session_id = ""
+
+    async def call(method: str, request: Any) -> Any:
+        return await asyncio.wait_for(getattr(stub, method)(request, wait_for_ready=True), timeout=timeout_seconds)
+
+    try:
+        for attempt in range(1, max_attempts + 1):
+            result.attempts = attempt
+            if session_id:
+                await call("MerkleEnd", replication_pb2.MerkleEndRequest(session_id=session_id))
+            begin = await call("MerkleBegin", replication_pb2.MerkleBeginRequest(
+                requester_node_id=node_id, lamport_timestamp=await lamport_clock.tick(),
+            ))
+            await lamport_clock.receive(begin.lamport_timestamp)
+            session_id = begin.session_id
+            result.epoch, result.sequence = begin.epoch, begin.sequence
+            if begin.role != "primary":
+                result.reason = f"source reports role {begin.role!r}, not primary"
+                return result
+            if progress is not None and begin.epoch < progress.snapshot().epoch:
+                result.reason = f"source epoch {begin.epoch} is older than this node's"
+                return result
+
+            store.purge_expired()
+            marker = store.mutation_count
+            local = store.merkle.hashes()
+            result.hashes_compared = 1
+            differing: list[int] = []
+            if local[0][0] != begin.root:
+                frontier = [0]
+                for level in (1, 2):
+                    indexes = [c for parent in frontier for c in merkle_children(level - 1, parent)]
+                    reply = await call("MerkleNodes", replication_pb2.MerkleNodesRequest(
+                        session_id=session_id, level=level, indexes=indexes,
+                    ))
+                    result.hashes_compared += len(indexes)
+                    frontier = [i for i, h in zip(indexes, reply.hashes) if local[level][i] != h]
+                differing = frontier
+            remote: dict[int, dict[bytes, tuple[bytes, int]]] = {}
+            if differing:
+                reply = await call("MerkleBucket", replication_pb2.MerkleBucketRequest(
+                    session_id=session_id, buckets=differing,
+                ))
+                for entries in reply.buckets:
+                    remote[entries.bucket] = {
+                        (item.raw_key or item.key.encode("utf-8")): (item.value, item.expiry_deadline_ms)
+                        for item in entries.items
+                    }
+            result.buckets_fetched = len(differing)
+            result.keys_transferred = sum(len(v) for v in remote.values())
+
+            # ── final step: synchronous from here (no await until durability) ──
+            if apply_guard is not None and not apply_guard():
+                result.reason = "deferred: a Chandy-Lamport snapshot is recording"
+                return result
+            if store.mutation_count != marker:
+                continue  # local state changed while comparing: compare again
+            changes: list[tuple[bytes, Optional[bytes], Optional[float]]] = []
+            for bucket in differing:
+                theirs = remote.get(bucket, {})
+                mine = {k: (v, d) for k, v, d in store.merkle.bucket_entries(bucket)}
+                for key, (value, deadline) in theirs.items():
+                    if mine.get(key) != (value, deadline):
+                        changes.append((key, value, deadline / 1000.0 if deadline else None))
+                for key in mine:
+                    if key not in theirs:
+                        changes.append((key, None, None))
+            if undecided_holder is not None:
+                for key, _, _ in changes:
+                    txid = undecided_holder(key)
+                    if txid is not None:
+                        result.reason = f"key {key!r} differs but is locked by undecided transaction {txid}"
+                        return result
+            watermarks = {k.encode("utf-8"): t for k, t in begin.fencing_watermarks.items()}
+            record = None
+            if ledger is not None:
+                try:
+                    record = ledger.append_repair(
+                        epoch=begin.epoch, seq=begin.sequence, digest=begin.history_digest,
+                        adopt_head=begin.ledger_head, changes=changes, watermarks=watermarks,
+                    )
+                except LedgerWriteError as exc:
+                    result.reason = f"repair not persisted: {exc}"
+                    return result
+            store.apply_repair(changes)
+            store.replace_watermarks(watermarks)
+            replica_servicer.reset_state(begin.epoch, begin.sequence)
+            if progress is not None:
+                progress.restore_from_snapshot(
+                    epoch=begin.epoch, sequence=begin.sequence, history_digest=begin.history_digest, role="replica",
+                )
+            result.changed_keys = [k.decode("utf-8", errors="replace") for k, _, _ in changes]
+            if store.merkle.root != begin.root:
+                logger.error("Merkle repair from %s left a different root (expiry race?)", primary_grpc_address)
+            if record is not None:
+                try:
+                    await ledger.wait_durable(record)
+                except LedgerWriteError as exc:
+                    logger.error("Merkle repair applied but not durable: %s", exc)
+            result.ok = True
+            logger.info(
+                "Merkle repair from %s: adopted epoch=%s seq=%s, %d/%d buckets differed, %d key(s) changed",
+                primary_grpc_address, begin.epoch, begin.sequence, len(differing), 256, len(changes),
+            )
+            return result
+        result.reason = "local state kept changing during the comparison"
+        return result
+    except (asyncio.TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError) as exc:
+        result.reason = f"Merkle repair failed: {_describe_error(exc)}"
+        return result
+    finally:
+        if session_id:
+            try:
+                await asyncio.wait_for(stub.MerkleEnd(replication_pb2.MerkleEndRequest(session_id=session_id)), 1.0)
+            except (asyncio.TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
+                pass
+        await channel.close()

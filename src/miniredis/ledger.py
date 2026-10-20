@@ -31,6 +31,16 @@ write; it does not take part in the epoch/sequence ordering)::
      "adopt":<leader's chain head or "">,"items":[[<b64 key>,<b64 value>,<deadline_ms>],...],
      "watermarks":{<b64 key>:<token>},"prev":<hex>,"hash":<hex>}
 
+``repair`` — a Merkle anti-entropy repair (only the keys that differed)::
+
+    {"v":1,"kind":"repair","epoch":E,"seq":S,"digest":<history digest>,
+     "adopt":<leader's chain head or "">,"changes":[[<b64 key>,<b64 value or null>,<deadline_ms>],...],
+     "watermarks":{<b64 key>:<token>},"prev":<hex>,"hash":<hex>}
+
+A ``null`` value is a deletion. Replaying the log up to a repair record and then
+applying its changes yields exactly the leader's state at (E, S); like a
+checkpoint, the chain head afterwards is ``adopt`` when present.
+
 ``epoch``/``seq`` are the authoritative leadership epoch and per-epoch
 replication sequence; ``deadline_ms`` is the absolute expiry deadline on the
 cluster's corrected wall clock (0 = no TTL), so replay never extends a TTL.
@@ -162,6 +172,7 @@ class ChainState:
 
 _OP_FIELDS = {"v", "kind", "epoch", "seq", "op", "key", "value", "ttl", "deadline_ms", "token", "prev"}
 _CHECKPOINT_FIELDS = {"v", "kind", "epoch", "seq", "digest", "adopt", "items", "watermarks", "prev"}
+_REPAIR_FIELDS = {"v", "kind", "epoch", "seq", "digest", "adopt", "changes", "watermarks", "prev"}
 _TXN_FIELDS = {"v", "kind", "phase", "txid", "coordinator", "txepoch", "participants", "ops", "reason", "prev"}
 TXN_PHASES = ("PREPARE", "COMMIT", "ABORT")
 
@@ -177,7 +188,7 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
     kind = payload.get("kind")
     if kind == "txn":
         return _check_txn_record(state, line_no, payload, claimed)
-    expected_fields = _OP_FIELDS if kind == "op" else _CHECKPOINT_FIELDS if kind == "checkpoint" else None
+    expected_fields = {"op": _OP_FIELDS, "checkpoint": _CHECKPOINT_FIELDS, "repair": _REPAIR_FIELDS}.get(kind)
     if expected_fields is None:
         raise LedgerCorruptionError(line_no, f"unknown record kind {kind!r}")
     if set(payload) != expected_fields:
@@ -212,7 +223,17 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
         state.head = claimed
     else:
         if state.records and epoch < state.epoch:
-            raise LedgerCorruptionError(line_no, f"checkpoint moves back to epoch {epoch} < {state.epoch}")
+            raise LedgerCorruptionError(line_no, f"{kind} moves back to epoch {epoch} < {state.epoch}")
+        if kind == "repair":
+            try:
+                for key, value, deadline in payload["changes"]:
+                    unb64(key)
+                    if value is not None:
+                        unb64(value)
+                    if not isinstance(deadline, int):
+                        raise TypeError("deadline must be an integer")
+            except (ValueError, TypeError) as exc:
+                raise LedgerCorruptionError(line_no, f"invalid repair change: {exc}") from None
         state.head = payload["adopt"] or claimed
     state.epoch, state.seq = epoch, seq
     state.records += 1
@@ -534,6 +555,33 @@ class WriteLedger:
         }
         return self._append(payload)
 
+    def append_repair(
+        self,
+        *,
+        epoch: int,
+        seq: int,
+        digest: str,
+        adopt_head: str,
+        changes: list[tuple[bytes, Optional[bytes], Optional[float]]],
+        watermarks: dict[bytes, str],
+    ) -> LedgerRecord:
+        """Write-ahead record of a Merkle repair: the changed keys and the adopted head."""
+        payload = {
+            "v": FORMAT_VERSION,
+            "kind": "repair",
+            "epoch": int(epoch),
+            "seq": int(seq),
+            "digest": digest,
+            "adopt": adopt_head,
+            "changes": [
+                [b64(k), b64(v) if v is not None else None, int(round(exp * 1000)) if exp is not None else 0]
+                for k, v, exp in changes
+            ],
+            "watermarks": {b64(k): str(t) for k, t in watermarks.items()},
+            "prev": self._state.head,
+        }
+        return self._append(payload)
+
     def _append(self, payload: dict[str, Any]) -> LedgerRecord:
         """Validate, write and (policy permitting) fsync one record. Synchronous on purpose:
         callers append and apply the mutation with no await in between."""
@@ -642,6 +690,15 @@ def replay(records: list[LedgerRecord], store: Any, progress: Any = None) -> tup
         if p["kind"] == "txn":
             continue  # 2PC bookkeeping: rebuilt by the transaction manager
         epoch, seq = int(p["epoch"]), int(p["seq"])
+        if p["kind"] == "repair":
+            store.apply_repair([
+                (unb64(k), unb64(v) if v is not None else None, d / 1000.0 if d else None)
+                for k, v, d in p["changes"]
+            ])
+            store.replace_watermarks({unb64(k): t for k, t in p["watermarks"].items()})
+            if progress is not None:
+                progress.restore_from_snapshot(epoch=epoch, sequence=seq, history_digest=p["digest"], role="replica")
+            continue
         if p["kind"] == "checkpoint":
             store.replace_all(
                 [(unb64(k), unb64(v), d / 1000.0 if d else None) for k, v, d in p["items"]],

@@ -188,10 +188,19 @@ async function refresh() {
       ${n.healthy ? `<dt>Epoch</dt><dd>${esc(n.epoch)}</dd>
       <dt>Applied seq</dt><dd>${esc(n.last_applied_sequence)}</dd>
       <dt>Lag</dt><dd>${n.lag === null ? "n/a (different epoch)" : esc(n.lag) + " write(s)"}</dd>
-      <dt>Follows</dt><dd>${esc(n.primary ?? "—")}</dd>` : `<dt>Status</dt><dd class="bad">not answering ROLE</dd>`}</dl></div>`;
+      <dt>Follows</dt><dd>${esc(n.primary ?? "—")}</dd>
+      <dt>Last repair</dt><dd>${repairText(n.last_repair)}</dd>` : `<dt>Status</dt><dd class="bad">not answering ROLE</dd>`}</dl></div>`;
   }).join("");
 }
 refresh(); setInterval(refresh, 2000);
+function repairText(r) {
+  if (!r) return "none";
+  const when = new Date(r.at_ms).toLocaleTimeString();
+  if (r.method === "merkle") return r.ok
+    ? `✔ Merkle at ${when}: ${esc(r.changed)} key(s) changed, ${esc(r.buckets_fetched)}/256 buckets fetched`
+    : `✖ Merkle failed at ${when}: ${esc(r.reason)}`;
+  return `${r.ok ? "✔" : "✖"} full snapshot at ${when} (${esc(r.keys)} keys)`;
+}
 
 // ---------- membership (real /members: gossip status + committed voter config) ----------
 let lastMembers = null; const memberEvents = [];
@@ -344,6 +353,10 @@ const concepts = [
    "The primary coordinates: PREPARE to every member (each locks the keys, logs PREPARE, votes YES/NO); COMMIT only if all vote YES in time, after logging the decision. A new primary asks the participants about undecided transactions: any COMMIT → commit, any ABORT or never prepared → abort, all prepared but one unreachable → IN DOUBT.",
    "src/miniredis/txn/manager.py · dispatcher.py (MULTI/EXEC)", "Run a transfer on the Key-Value tab and watch the Transactions table; stop a replica and the next transfer aborts; tests/test_transactions.py.",
    "Unlike quorum writes, 2PC needs every member: one down node aborts all transactions, and a coordinator crash after voting can leave keys locked (IN DOUBT) until it returns."],
+  ["Merkle anti-entropy", "Repair a lagging or divergent replica by sending only what differs.",
+   "Each node keeps a hash tree over 256 key buckets, updated on every write. A replica compares its tree with a frozen view of the primary at one sequence, descends only into differing subtrees, fetches only differing buckets and applies only the differing keys; a full snapshot is the fallback.",
+   "src/miniredis/merkle.py · replication/replicator.py (merkle_repair_from_primary)", "The “Last repair” line on each node card; tests/test_merkle.py.",
+   "Keys locked by an undecided 2PC transaction are never changed by repair (it falls back instead)."],
   ["M25 HTTP gateway", "A web front door to the cluster.",
    "Asyncio HTTP server over the smart client: /kv/{key}, /status, /verify, /snapshot and this page.",
    "src/miniredis/gateway.py · src/miniredis/dashboard.html", "This dashboard; tests/test_gateway.py."],
