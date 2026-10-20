@@ -70,6 +70,15 @@
   <div id="banner" class="banner">Loading cluster status…</div>
   <div id="nodes" class="grid"></div>
   <p class="muted" id="changes"></p>
+  <h2 style="margin-top:1.5rem">Membership <span class="muted" id="cfg"></span></h2>
+  <div class="card" style="overflow-x:auto">
+    <table id="members" style="width:100%;border-collapse:collapse;font-size:.95rem"></table>
+  </div>
+  <p class="muted" id="memberlog"></p>
+  <h2 style="margin-top:1.5rem">Transactions (2PC) <span class="muted" id="txmetrics"></span></h2>
+  <div class="card" style="overflow-x:auto">
+    <table id="txns" style="width:100%;border-collapse:collapse;font-size:.95rem"></table>
+  </div>
 </section>
 
 <section id="kv" hidden>
@@ -85,6 +94,18 @@
       <button class="btn" id="get">GET</button>
     </p>
     <div id="kvresult" class="muted">The write goes to the current primary via the smart client; it replicates to both replicas.</div>
+  </div>
+  <div class="card" style="margin-top:1rem">
+    <h3>Two-key transfer (2PC transaction)</h3>
+    <p class="muted">Sets both balances atomically with <code>MULTI</code>/<code>EXEC</code>: every node votes in PREPARE; any NO, timeout or unreachable node aborts the whole transfer.</p>
+    <div class="row">
+      <div><label for="txfrom">From key</label><input id="txfrom" value="acct:alice"></div>
+      <div><label for="txfromv">New value</label><input id="txfromv" value="40"></div>
+      <div><label for="txto">To key</label><input id="txto" value="acct:bob"></div>
+      <div><label for="txtov">New value</label><input id="txtov" value="160"></div>
+    </div>
+    <p class="row" style="margin-top:.8rem"><button class="btn primary" id="txgo">Run transfer</button></p>
+    <div id="txresult" class="muted">The result names the decision and, on abort, the reason.</div>
   </div>
   <div class="grid" style="margin-top:1rem">
     <div class="card">
@@ -172,6 +193,49 @@ async function refresh() {
 }
 refresh(); setInterval(refresh, 2000);
 
+// ---------- membership (real /members: gossip status + committed voter config) ----------
+let lastMembers = null; const memberEvents = [];
+const STATUS_ICON = {ALIVE: "● ALIVE", SUSPECT: "◐ SUSPECT", DEAD: "✖ DEAD", LEFT: "↩ LEFT", UNKNOWN: "? UNKNOWN"};
+async function refreshMembers() {
+  let m;
+  try { const r = await fetch("/members", {cache: "no-store"}); if (!r.ok) throw 0; m = await r.json(); }
+  catch (e) { $("cfg").textContent = "· membership unavailable"; return; }
+  $("cfg").textContent = `· config epoch ${m.config_epoch} · ${m.voters.length} voters, majority ${m.majority}` +
+    (m.learners.length ? ` · learners: ${m.learners.join(", ")}` : "");
+  const now = {};
+  m.members.forEach(x => now[x.node_id] = `${x.status}/${x.voter ? "voter" : x.learner ? "learner" : "non-member"}`);
+  if (lastMembers) {
+    for (const [id, st] of Object.entries(now)) if (lastMembers[id] !== st)
+      memberEvents.unshift(`${new Date().toLocaleTimeString()}: ${id} ${lastMembers[id] ? lastMembers[id] + " → " : "joined: "}${st}`);
+    $("memberlog").innerHTML = memberEvents.slice(0, 8).map(esc).join("<br>");
+  }
+  lastMembers = now;
+  $("members").innerHTML = '<tr><th align="left">Node</th><th align="left">Gossip status</th><th align="left">Membership</th><th align="left">Role</th><th align="left">Incarnation</th><th align="left">Address</th></tr>' +
+    m.members.map(x => `<tr style="border-top:1px solid var(--line)"><td>${esc(x.node_id)}</td>
+      <td class="${x.status === "ALIVE" ? "ok" : "bad"}">${esc(STATUS_ICON[x.status] ?? x.status)}</td>
+      <td>${x.voter ? "VOTER" : x.learner ? "LEARNER" : "—"}</td><td>${x.role === "primary" ? "★ primary" : esc(x.role)}</td>
+      <td>${esc(x.incarnation)}</td><td>${esc(x.tcp_address)}</td></tr>`).join("");
+}
+refreshMembers(); setInterval(refreshMembers, 2000);
+
+// ---------- transactions (real /txns: TXSTATUS on the primary) ----------
+const TX_ICON = {PREPARING: "… PREPARING", PREPARED: "◐ PREPARED", COMMITTED: "✔ COMMITTED", ABORTED: "✖ ABORTED", IN_DOUBT: "⚠ IN_DOUBT"};
+async function refreshTxns() {
+  let t;
+  try { const r = await fetch("/txns", {cache: "no-store"}); if (!r.ok) throw 0; t = await r.json(); }
+  catch (e) { $("txmetrics").textContent = "· unavailable (no primary?)"; return; }
+  const m = t.metrics, aborts = Object.entries(m.aborts).map(([k, v]) => `${k} ${v}`).join(", ");
+  $("txmetrics").textContent = `· on ${t.node_id}: ${m.commits} committed · ${m.aborts_total} aborted${aborts ? " (" + aborts + ")" : ""} · ${m.in_doubt} in doubt`;
+  const rows = t.recent.filter(x => x.participants.length);
+  $("txns").innerHTML = '<tr><th align="left">Txid</th><th align="left">State</th><th align="left">Votes</th><th align="left">Keys</th><th align="left">Reason</th></tr>' +
+    (rows.length ? rows.slice(0, 12).map(x => `<tr style="border-top:1px solid var(--line)"><td><code>${esc(x.txid)}</code></td>
+      <td class="${x.state === "COMMITTED" ? "ok" : x.state === "PREPARING" ? "" : "bad"}">${esc(TX_ICON[x.state] ?? x.state)}</td>
+      <td>${Object.entries(x.votes).map(([n, v]) => `${esc(n)}: ${esc(v)}`).join("<br>") || "—"}</td>
+      <td>${x.ops.map(o => `${esc(o.op)} ${esc(o.key)}`).join(", ")}</td><td>${esc(x.reason || "—")}</td></tr>`).join("")
+      : '<tr><td colspan="5" class="muted">No transactions yet — run a transfer on the Key-Value tab.</td></tr>');
+}
+refreshTxns(); setInterval(refreshTxns, 2000);
+
 // ---------- B. key-value playground (real PUT/GET) ----------
 async function call(method, url, body) {
   const t0 = performance.now();
@@ -199,6 +263,21 @@ async function kv(method) {
   catch (e) { $("kvresult").innerHTML = '<p class="bad">Gateway unreachable.</p>'; }
 }
 $("put").onclick = () => kv("PUT");
+$("txgo").onclick = async () => {
+  const ops = [{op: "SET", key: $("txfrom").value.trim(), value: $("txfromv").value},
+               {op: "SET", key: $("txto").value.trim(), value: $("txtov").value}];
+  if (!ops[0].key || !ops[1].key) { $("txresult").innerHTML = '<p class="bad">Enter both keys.</p>'; return; }
+  $("txresult").textContent = "PREPARE → votes → decision…";
+  try {
+    const r = await call("POST", "/txn", JSON.stringify({ops}));
+    const d = r.data;
+    $("txresult").innerHTML = r.status === 200
+      ? `<p class="ok"><b>✔ COMMITTED</b> on every node (${r.ms} ms)</p>`
+      : r.status === 409 ? `<p class="bad"><b>✖ ABORTED</b> ${esc(d.txid ?? "")}: ${esc(d.reason)}</p>`
+      : `<p class="bad"><b>HTTP ${r.status}</b>: ${esc(d.error ?? JSON.stringify(d))}</p>`;
+    refreshTxns();
+  } catch (e) { $("txresult").innerHTML = '<p class="bad">Gateway unreachable.</p>'; }
+};
 $("get").onclick = () => kv("GET");
 
 $("verify").onclick = async () => {
@@ -257,6 +336,14 @@ const concepts = [
   ["M24 Smart client", "Clients should not need to know which node is the leader.",
    "Asks every node ROLE, routes to the primary, rediscovers on failure; never re-sends a write with unknown outcome.",
    "src/miniredis/smart_client.py · scripts/smart_client_demo.py", "Run the demo, stop the primary: writes continue; tests/test_smart_client.py."],
+  ["Gossip membership", "Nodes find each other and spread who is up or down, without a central list.",
+   "SWIM: ping a random member, ask k others if it does not answer, SUSPECT then DEAD; updates piggyback on pings. Joins go learner → caught up → voter, one change at a time.",
+   "src/miniredis/membership/gossip.py · manager.py · config.py", "`docker compose --profile extra up -d node-d` and watch the Membership table; tests/test_membership.py.",
+   "Gossip status never changes the voter set; a primary cannot LEAVE until it fails over."],
+  ["Two-phase commit (2PC)", "Several keys change on every node, or on none.",
+   "The primary coordinates: PREPARE to every member (each locks the keys, logs PREPARE, votes YES/NO); COMMIT only if all vote YES in time, after logging the decision. A new primary asks the participants about undecided transactions: any COMMIT → commit, any ABORT or never prepared → abort, all prepared but one unreachable → IN DOUBT.",
+   "src/miniredis/txn/manager.py · dispatcher.py (MULTI/EXEC)", "Run a transfer on the Key-Value tab and watch the Transactions table; stop a replica and the next transfer aborts; tests/test_transactions.py.",
+   "Unlike quorum writes, 2PC needs every member: one down node aborts all transactions, and a coordinator crash after voting can leave keys locked (IN DOUBT) until it returns."],
   ["M25 HTTP gateway", "A web front door to the cluster.",
    "Asyncio HTTP server over the smart client: /kv/{key}, /status, /verify, /snapshot and this page.",
    "src/miniredis/gateway.py · src/miniredis/dashboard.html", "This dashboard; tests/test_gateway.py."],

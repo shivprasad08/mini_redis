@@ -198,7 +198,12 @@ class BullyElection(LeadershipMixin):
 
 	async def _has_cluster_majority(self) -> bool:
 		reachable_peers = 0
-		tasks = [asyncio.create_task(self._probe_peer_health(peer_id)) for peer_id in self._health_stubs]
+		# Only committed voters count towards a majority (never gossip status).
+		tasks = [
+			asyncio.create_task(self._probe_peer_health(peer_id))
+			for peer_id in self._health_stubs
+			if self.is_voter(peer_id)
+		]
 		try:
 			for task in asyncio.as_completed(tasks):
 				if await task:
@@ -210,7 +215,8 @@ class BullyElection(LeadershipMixin):
 			if tasks:
 				await asyncio.gather(*tasks, return_exceptions=True)
 
-		return (reachable_peers + 1) >= majority_count(self._total_cluster_size)
+		me = 1 if self.is_voter(self._node_id) else 0
+		return (reachable_peers + me) >= majority_count(self._total_cluster_size)
 
 	async def _probe_peer_health(self, peer_id: str) -> bool:
 		peer = self._peers[peer_id]
@@ -285,7 +291,15 @@ class BullyElection(LeadershipMixin):
 				self._is_electing = False
 			return
 
-		higher_peers = [peer_id for peer_id in self._stubs if self._peer_is_higher_priority(peer_id)]
+		if not self.is_voter(self._node_id):
+			# Learners never stand for election.
+			async with self._election_lock:
+				self._is_electing = False
+			return
+		higher_peers = [
+			peer_id for peer_id in self._stubs
+			if self._peer_is_higher_priority(peer_id) and self.is_voter(peer_id)
+		]
 		if not higher_peers:
 			logger.info(f"[BULLY] Node {self._node_id} has no higher-priority peers — declaring victory")
 			await self._declare_victory()
@@ -514,11 +528,9 @@ class BullyElection(LeadershipMixin):
 		if self._lock_manager is not None and hasattr(self._lock_manager, "set_role"):
 			self._lock_manager.set_role("primary")
 
-		target_to_node_id = {peer.grpc_address: peer_id for peer_id, peer in self._peers.items()}
-		replica_targets = [
-			peer.grpc_address for peer_id, peer in self._peers.items() if peer_id != self._node_id
-		]
+		replica_targets, voter_targets, target_to_node_id = self.replica_targets_for_promotion()
 		replica_targets += [t for t in self._extra_replica_targets if t not in replica_targets]
+		voter_targets |= {t for t in self._extra_replica_targets}
 		self._dispatcher.set_replicator(
 			Replicator(
 				replica_targets,
@@ -534,6 +546,7 @@ class BullyElection(LeadershipMixin):
 				target_to_node_id=target_to_node_id,
 				on_higher_epoch=self.observe_higher_epoch,
 				links=self._links,
+				voter_targets=voter_targets,
 			)
 			if replica_targets
 			else None

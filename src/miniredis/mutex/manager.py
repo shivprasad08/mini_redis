@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping, Optional, Set
 
 import grpc
 
+from miniredis.peer_channel import open_peer_channel
 from miniredis.cluster import WriteAdmissionGate
 from miniredis.logical_clock import LamportClock, log_lamport_event
 from miniredis.mutex.protocol import FencingToken, LockState
@@ -113,7 +114,7 @@ class RicartAgrawalaManager(BaseLockManager):
         for peer_id, addr in self._peer_addresses.items():
             if peer_id == self._node_id:
                 continue
-            channel = grpc.aio.insecure_channel(addr)
+            channel = open_peer_channel(addr)
             self._channels[peer_id] = channel
             self._stubs[peer_id] = mutex_pb2_grpc.MutexServiceStub(channel)
 
@@ -242,7 +243,7 @@ class RicartAgrawalaManager(BaseLockManager):
         # Recreate stubs for newly discovered peers
         for peer_id, addr in self._peer_addresses.items():
             if peer_id != self._node_id and peer_id not in self._stubs:
-                channel = grpc.aio.insecure_channel(addr)
+                channel = open_peer_channel(addr)
                 self._channels[peer_id] = channel
                 self._stubs[peer_id] = mutex_pb2_grpc.MutexServiceStub(channel)
 
@@ -674,7 +675,7 @@ class CentralizedLockManager(BaseLockManager):
         self._primary_channel: Optional[grpc.aio.Channel] = None
         self._primary_stub: Optional[mutex_pb2_grpc.MutexServiceStub] = None
         if self._role != "primary" and self._primary_address:
-            self._primary_channel = grpc.aio.insecure_channel(self._primary_address)
+            self._primary_channel = open_peer_channel(self._primary_address)
             self._primary_stub = mutex_pb2_grpc.MutexServiceStub(self._primary_channel)
 
         self._msg_sent = 0
@@ -690,7 +691,7 @@ class CentralizedLockManager(BaseLockManager):
             self._primary_address = primary_address
             if self._primary_channel:
                 asyncio.create_task(self._primary_channel.close())
-            self._primary_channel = grpc.aio.insecure_channel(primary_address)
+            self._primary_channel = open_peer_channel(primary_address)
             self._primary_stub = mutex_pb2_grpc.MutexServiceStub(self._primary_channel)
 
     @property

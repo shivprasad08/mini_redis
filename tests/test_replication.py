@@ -179,6 +179,50 @@ async def test_quorum_write_fails_without_majority() -> None:
 
 
 @pytest.mark.asyncio
+async def test_failed_quorum_never_cancels_live_send_or_reuses_sequence() -> None:
+    """Unreachable peers fail instantly (as connection refusal does on Linux).
+
+    Quorum becomes impossible before the live replica answers; the write must
+    still reach it, and the next write must use the next sequence number.
+    """
+    live_store, live_target, live_server = await _start_replica_server()
+    dead = {"127.0.0.1:65530", "127.0.0.1:65531"}
+    store = Store()
+    replicator = Replicator(
+        [live_target, *sorted(dead)],
+        total_cluster_size=4,
+        write_mode="quorum",
+        write_timeout_seconds=1.0,
+        rpc_filter=lambda rpc, target: target not in dead,  # dead peers raise ConnectionError at once
+    )
+    dispatcher = Dispatcher(store, PubSub(pubsub_message_framer), replicator)
+    try:
+        for i in (1, 2):
+            response = await dispatcher.handle_command(
+                Command(name="SET", args=[b"k%d" % i, b"v%d" % i]), writer=object()
+            )
+            assert response == b"-ERR quorum not reached, write not applied\r\n"
+            assert store.get(b"k%d" % i) is None
+            assert live_store.get(b"k%d" % i) == b"v%d" % i, "the in-flight send to the live replica completed"
+            assert replicator.last_sequence() == i, "an applied sequence is never reused"
+    finally:
+        await live_server.stop(grace=0)
+
+
+@pytest.mark.asyncio
+async def test_failed_quorum_releases_sequence_only_when_nobody_applied() -> None:
+    replicator = Replicator(
+        ["127.0.0.1:65530", "127.0.0.1:65531"],
+        total_cluster_size=3,
+        write_mode="quorum",
+        write_timeout_seconds=0.5,
+        rpc_filter=lambda rpc, target: False,
+    )
+    assert not await replicator.propagate_quorum("SET", b"k", b"v")
+    assert replicator.last_sequence() == 0, "definitely not applied anywhere: sequence released"
+
+
+@pytest.mark.asyncio
 async def test_slow_replica_timeout_counts_as_non_ack() -> None:
     fast_store_1, fast_target_1, fast_server_1 = await _start_replica_server()
     fast_store_2, fast_target_2, fast_server_2 = await _start_replica_server()
@@ -407,3 +451,38 @@ async def test_replica_rejects_duplicates_gaps_and_obsolete_epochs() -> None:
     assert new_epoch.success is True
     assert obsolete.success is False
     assert store.get(b"epoch-key") == b"epoch-two"
+
+
+@pytest.mark.asyncio
+async def test_quorum_counts_acks_finished_but_not_yet_consumed(monkeypatch) -> None:
+    """Two peers reject instantly; two ack in the same event-loop tick.
+
+    When the first of the two acks is consumed the second is already done but
+    not yet yielded by as_completed; quorum is still reachable and must be found.
+    """
+    import miniredis.replication.replicator as replicator_module
+
+    replicator = Replicator(
+        ["127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", "127.0.0.1:4"],
+        total_cluster_size=5,
+        write_mode="quorum",
+    )
+    outcomes = {
+        "127.0.0.1:1": replicator_module._REJECTED,
+        "127.0.0.1:2": replicator_module._REJECTED,
+        "127.0.0.1:3": replicator_module._APPLIED,
+        "127.0.0.1:4": replicator_module._APPLIED,
+    }
+    both_acks = asyncio.Event()
+
+    async def fake_ack(stub, req, target):
+        if outcomes[target] == replicator_module._APPLIED:
+            await both_acks.wait()  # both acks complete in the same tick
+        return outcomes[target]
+
+    monkeypatch.setattr(replicator, "_replica_ack", fake_ack)
+    asyncio.get_running_loop().call_later(0.01, both_acks.set)
+    try:
+        assert await replicator.propagate_quorum("SET", b"k", b"v") is True
+    finally:
+        await replicator.aclose()

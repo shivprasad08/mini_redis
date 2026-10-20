@@ -26,6 +26,7 @@ from miniredis.replication.replicator import ReplicaServicer
 from miniredis.replication.proto import replication_pb2_grpc
 from miniredis.server import run_server
 from miniredis.storage import Store
+from tests.conftest import free_topology
 
 
 @dataclass
@@ -127,11 +128,11 @@ async def test_compare_bully_and_ring_election_metrics():
     - Compare message counts and metrics.
     """
     # ── 1. Bully Election Run ──
-    bully_addrs = {
+    bully_addrs = free_topology({
         "node1": ("127.0.0.1:41301", "127.0.0.1:41302"),
         "node2": ("127.0.0.1:41303", "127.0.0.1:41304"),
         "node3": ("127.0.0.1:41305", "127.0.0.1:41306"),
-    }
+    })
     bully_nodes: dict[str, _ComparisonNode] = {}
     bully_metrics: Optional[ElectionMetrics] = None
     try:
@@ -153,11 +154,11 @@ async def test_compare_bully_and_ring_election_metrics():
             await n.stop()
 
     # ── 2. Ring Election Run ──
-    ring_addrs = {
+    ring_addrs = free_topology({
         "node1": ("127.0.0.1:41401", "127.0.0.1:41402"),
         "node2": ("127.0.0.1:41403", "127.0.0.1:41404"),
         "node3": ("127.0.0.1:41405", "127.0.0.1:41406"),
-    }
+    })
     ring_nodes: dict[str, _ComparisonNode] = {}
     ring_metrics: Optional[ElectionMetrics] = None
     try:

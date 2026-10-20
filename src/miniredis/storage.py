@@ -56,6 +56,34 @@ class Store:
         self._expiries: dict[bytes, float] = {}
         self._clock: ClockFn = clock or time.monotonic
         self._fencing_watermarks: dict[bytes, Any] = {}
+        # WATCH support: a per-key change counter plus a generation bumped when
+        # the whole keyspace is replaced (snapshot install).
+        self._versions: dict[bytes, int] = {}
+        self._generation = 0
+
+    def version(self, key: bytes) -> tuple[int, int, bool]:
+        """Opaque version of *key*: changes whenever the key is written,
+        deleted, given a TTL, expires, or the keyspace is replaced."""
+        exists = self.exists(key)
+        return (self._generation, self._versions.get(key, 0), exists)
+
+    def _bump(self, key: bytes) -> None:
+        self._versions[key] = self._versions.get(key, 0) + 1
+
+    def apply_ops(self, ops: list[tuple[str, bytes, bytes]]) -> list[int]:
+        """Apply a transaction's SET/DEL operations in one synchronous step
+        (no await, so no reader can observe a partial transaction).
+        Returns per-operation results: 1 for SET, the deleted count for DEL."""
+        results = []
+        for op, key, value in ops:
+            if op == "SET":
+                self.set(key, value)
+                results.append(1)
+            elif op == "DEL":
+                results.append(self.delete(key))
+            else:
+                raise ValueError(f"unsupported transaction operation {op!r}")
+        return results
 
     # ── public API ──────────────────────────────────────────────────
 
@@ -77,6 +105,7 @@ class Store:
         removed (the key becomes persistent).
         """
         self._data[key] = value
+        self._bump(key)
         if expires_at is not None:
             self._expiries[key] = expires_at
         elif ttl_seconds is not None:
@@ -91,6 +120,7 @@ class Store:
         if key in self._data:
             del self._data[key]
             self._expiries.pop(key, None)
+            self._bump(key)
             return 1
         return 0
 
@@ -104,6 +134,7 @@ class Store:
         if key not in self._data:
             return 0
         self._expiries[key] = self._clock() + ttl_seconds
+        self._bump(key)
         return 1
 
     def expire_at(self, key: bytes, expires_at: float) -> int:
@@ -112,6 +143,7 @@ class Store:
         if key not in self._data:
             return 0
         self._expiries[key] = expires_at
+        self._bump(key)
         return 1
 
     def exists(self, key: bytes) -> bool:
@@ -187,6 +219,7 @@ class Store:
         self._data.clear()
         self._expiries.clear()
         self._fencing_watermarks.clear()
+        self._generation += 1
         for key, value, expires_at in items:
             self.set(key, value, expires_at=expires_at)
         for key, token in (fencing_watermarks or {}).items():

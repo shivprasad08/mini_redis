@@ -21,6 +21,16 @@ PEER_CHANNEL_OPTIONS: tuple[tuple[str, int], ...] = (
 )
 
 
-def open_peer_channel(address: str) -> grpc.aio.Channel:
-    """Open an insecure channel to a cluster peer with bounded reconnect backoff."""
-    return grpc.aio.insecure_channel(address, options=list(PEER_CHANNEL_OPTIONS))
+def open_peer_channel(address: str, *, isolated: bool = False) -> grpc.aio.Channel:
+    """Open an insecure channel to a cluster peer with bounded reconnect backoff.
+
+    gRPC shares subchannels (TCP connections and their reconnect backoff)
+    process-wide between channels with identical options. ``isolated=True``
+    gives the channel its own subchannel pool, so frequent probes of a down
+    peer (gossip) never leave the data-plane connection to that peer in
+    reconnect backoff when it comes back.
+    """
+    options = list(PEER_CHANNEL_OPTIONS)
+    if isolated:
+        options.append(("grpc.use_local_subchannel_pool", 1))
+    return grpc.aio.insecure_channel(address, options=options)

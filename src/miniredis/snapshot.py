@@ -136,6 +136,10 @@ class SnapshotManager:
         self._tombstones: OrderedDict[str, float] = OrderedDict()
         self._results: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
+    def update_peers(self, peers: dict[str, Any]) -> None:
+        """Adopt a membership change; snapshots already running keep their participants."""
+        self._peers = {pid: peer for pid, peer in peers.items() if pid != self.node_id}
+
     # ── queries ──────────────────────────────────────────────────────
 
     def recording_active(self) -> bool:

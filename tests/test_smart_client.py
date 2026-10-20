@@ -48,6 +48,11 @@ async def test_discovers_primary_and_reports_status(cluster) -> None:
 async def test_writes_continue_after_primary_failover(cluster) -> None:
     client = SmartClient(_addresses(cluster), max_attempts=20, backoff=0.25)
     await client.set("before", "1")
+    # Async mode acknowledges before delivery: crash node-a only once the
+    # replicas hold the write, otherwise losing it would be correct behaviour.
+    await _wait_until(
+        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "write replicated"
+    )
     await cluster.stop("node-a")
     await client.set("after", "2")  # retried until the new primary is elected
     assert client.primary == f"127.0.0.1:{cluster.tcp['node-c']}"
@@ -98,6 +103,9 @@ class FlakyPrimary:
         if b"ROLE" in data:
             body = json.dumps({"node_id": "flaky", "role": "primary", "epoch": 1, "accepts_writes": True}).encode()
             writer.write(b"$%d\r\n%s\r\n" % (len(body), body))
+            await writer.drain()
+        elif b"MEMBERS" in data:  # membership discovery (gossip feature), not a read
+            writer.write(b"-ERR membership is not enabled on this node\r\n")
             await writer.drain()
         elif b"SET" in data:
             self.writes += 1

@@ -176,6 +176,18 @@ python -m miniredis.benchmark --host 127.0.0.1 --port 6380 --mode quorum --opera
 
 The JSON and table report attempted, successful, and failed writes; elapsed time; throughput; mean, p50, and p99 latency; and optional post-failover verification counts.
 
+#### Async vs quorum write paths
+
+Each replica is fed by one ordered link that sends one write at a time (see M17), so a replica can absorb at most about one write per round trip (plus `--simulate-latency-ms`).
+
+**`async` mode — flow control.** The primary enqueues the write on every replica link, applies it, and acknowledges the client without waiting for replicas. If a *healthy* replica's link then holds more than **64** queued writes, the write waits for that link to drain below 64, for at most the write timeout (`write_timeout_seconds`, 2 s). The wait happens inside the primary's commit lock, so it throttles all writes on that primary to the speed of its slowest healthy replica.
+- On timeout the write is **not** rejected: it was already queued, so it is applied, acknowledged and still delivered later. Under sustained overload the backlog can therefore keep growing (by at most one write per timeout period); at 10,000 queued writes a link refuses new entries and that replica later repairs the gap by re-sync.
+- A link whose last send failed (dead or partitioned replica) is never waited on, so an unreachable replica does not slow the primary.
+
+**`quorum` mode — failed writes.** A write needs acknowledgements from a majority. As soon as a majority has acknowledged, the client gets `+OK` and the remaining sends keep running in the background (they are not cancelled, so slower replicas still receive the write in order). If a majority becomes impossible, the client gets `-ERR quorum not reached, write not applied` and the primary's store is unchanged, but first every send already in flight is allowed to finish or reach the write timeout — a cancelled send could still have been applied by a replica. The sequence number is given back only if every replica definitely rejected the write (explicit rejection, or the connection was never established); if any replica applied it or its outcome is unknown (timeout), the number stays used so it can never be reused for a different write. This wait also runs inside the commit lock: during a partition where replicas time out rather than refuse, each failed write holds the primary for up to the write timeout.
+
+**`async` mode can lose acknowledged writes.** The client is acknowledged before any replica has the write. If the primary dies before its links deliver it, the write is gone: with `--simulate-latency-ms 500`, a `SET` acknowledged with `+OK` and the primary stopped immediately afterwards is missing (`GET` → nil) on the newly elected primary. Use `quorum` mode when an acknowledged write must survive a primary failure.
+
 ### M13: Lamport Logical Clocks
 
 Replication, heartbeat, election, coordinator, and time-sync gRPC messages carry Lamport timestamps. Each node logs structured lines containing `lamport_event`.
@@ -688,7 +700,7 @@ Fencing is epoch-based and reuses the existing write gate: replicas reject write
 - **Full cluster restart:** with M20 persistence each node replays its ledger and an election picks a leader from the persisted state; with `--no-persistence` all data is lost and the cluster bootstraps again.
 - If a *majority* restarts at once while the only node holding data is unreachable, that majority can bootstrap a fresh cluster. When the old node reconnects, the higher-epoch side wins and the other side's writes are discarded — there is no merge.
 - **No leader leases.** In an asymmetric partition (e.g. only the `node-a`↔`node-c` link fails) the old primary keeps a majority through `node-b` while `node-c` is elected, so for up to about one reconciler interval (1 s) two nodes are write-authorized — always in *different* epochs, never the same one. The stale one fences itself on its first rejected write or the next leadership survey.
-- **`async` mode:** in that window, or before a deposed primary learns of the newer epoch, it can acknowledge client writes that are never replicated; they are discarded when it rejoins.
+- **`async` mode:** in that window, or before a deposed primary learns of the newer epoch, it can acknowledge client writes that are never replicated; they are discarded when it rejoins. More generally, any acknowledged async write that the primary had not yet delivered is lost if the primary fails, and replica backlogs are only throttled, not hard-bounded (see [Async vs quorum write paths](#async-vs-quorum-write-paths)).
 - **`quorum` mode:** once a majority has accepted the newer epoch, a stale primary cannot commit anything (replicas reject it). It is still not Raft: a quorum write acknowledged during the election itself (after the winner's catch-up, before the replicas accept the new epoch) can be lost.
 - **Sustained write load:** asynchronous writes are sent as independent RPCs and can arrive out of order, so a rejoining replica may hit gaps and re-sync repeatedly; it is guaranteed to converge once writes pause, and `STALENESS` reports `LAGGING`/`DIVERGENT_GAP` until then.
 - Exactly one node must be configured `--role primary`. Two misconfigured bootstrap primaries starting together can both bootstrap; the higher epoch wins once their coordinator announcements cross.
@@ -827,6 +839,85 @@ curl http://127.0.0.1:8080/status
 - **Presentation** — 7 guided steps with Back/Next: architecture → write/read → replication → mutual exclusion & deadlock (`python -m pytest -v tests/test_deadlock.py`) → failover → dashboard follows the new leader → persistence & async/quorum.
 
 The page never stops nodes or deletes data. For the failover step run `docker compose stop <current primary>` yourself (optionally with `python scripts/smart_client_demo.py` running); within a few seconds that node shows ✖ DOWN and another becomes ★ PRIMARY. `docker compose start <node>` brings it back as a replica. **Limitations:** one request per connection, no TLS or authentication, values are UTF-8 strings.
+
+---
+
+## Gossip Membership and Dynamic Join/Leave
+
+Implementation: [`src/miniredis/membership/`](src/miniredis/membership/) — `gossip.py` (SWIM), `config.py` (committed voter configuration), `manager.py` (configuration changes, join, leave); `MembershipService` in [`membership.proto`](src/miniredis/membership/proto/membership.proto). Tests: [`tests/test_membership.py`](tests/test_membership.py).
+
+**Gossip (SWIM).** Every `--gossip-interval-ms` (1000) a node pings one random member; if it does not answer, up to 2 other members ping it on its behalf (`PingReq`). Still no answer → **SUSPECT**, and **DEAD** after `--suspicion-timeout-ms` (5000). Updates are piggybacked on pings and acks (each retransmitted ≈3·log₂n times), so they spread epidemically. A node that hears it is suspected refutes it by raising its incarnation; incarnations start from the wall clock, so a restarted node always out-ranks its old record. A node that leaves is **LEFT** (final). Gossip messages carry Lamport timestamps.
+
+**Gossip never changes who votes.** Majority size, quorum writes, Bully/Ring elections, the minority write gate, the leadership reconciler and the replicator all use the **committed voter configuration** (`config_epoch`, voters, learners). It changes only through the primary:
+1. one change at a time (concurrent requests are serialized);
+2. only while the primary reaches a majority of the current voters;
+3. the new configuration (epoch + 1) is sent to every member as PREPARE and committed only if a majority of the old **and** of the new voters acknowledged; otherwise ABORT;
+4. the primary persists and applies it, then sends COMMIT; a member that missed it sees the higher epoch in gossip and fetches it.
+
+The configuration is persisted to `<data-dir>/voters.json` (atomic rename), so a restart keeps it. `--peer` flags still work and are the initial configuration (epoch 0).
+
+**Join.** A node started with `--seed host:grpc-port` and no `--peer` learns the configuration and leader from the seed, is added as a **learner** (it receives replication but does not vote), catches up through the existing `SyncSnapshot` re-sync, and is then promoted to **voter** once its progress matches the primary (re-checked by the primary). **Leave.** `LEAVE` asks the primary to remove the node from the voters, then gossips LEFT. A node started with `--seed` always asks the seeds for the current configuration before trusting its own saved copy, so a node that left and is started again joins again (learner → voter); its new incarnation replaces LEFT in gossip. Gossip uses its own gRPC connections, so probing a down peer never delays replication or elections to that peer when it returns. Reconnect backoff on every node-to-node gRPC channel is capped at 1 s, so a restarted peer is reachable again within about a second.
+
+**Commands:** `MEMBERS` (JSON: every member with status, incarnation, voter/learner, role, config epoch and term, majority), `LEAVE` (this node leaves) and `LEAVE <node-id>` (ask the primary to remove another member, e.g. a dead one). The gateway learns members from `MEMBERS` (its `--nodes` list is only the bootstrap) and serves `GET /members`; the dashboard's Cluster tab shows the membership table (status in words and symbols, voter/learner, config epoch) and logs joins and leaves.
+
+**Demo — a live join:**
+```powershell
+docker compose up --build -d                       # node-a, node-b, node-c + gateway
+docker compose --profile extra up -d node-d        # node-d joins with --seed only
+python -m miniredis.cli_client --port 6383         # node-d's client port
+mini-redis> MEMBERS                                # node-d: learner, then voter; majority 3 of 4
+mini-redis> LEAVE                                  # back to 3 voters, majority 2
+```
+Watch http://127.0.0.1:8080/ — the Membership table shows node-d appear as LEARNER, then VOTER, and the config epoch increase. The configuration is persisted in the node volumes, so the config epoch keeps increasing across demos while the volumes are kept; `docker compose down -v` resets it to the 3-node epoch 0, but also deletes every node's stored ledger.
+
+**Other algorithms.** Ricart–Agrawala asks every member of the committed configuration (voters and learners — a learner can request locks too, so it must be asked); gossip status is not used, because excluding a member that is only *suspected* dead could give two nodes the lock. A dead member therefore makes `LOCK` fail within the RPC timeout (`Participant node-d unreachable`), never hang, until it is removed with `LEAVE node-d`. Chandy–Lamport snapshots likewise include every member (learners included); with a dead member the snapshot ends `FAILED` at its deadline with a reason naming that node. The Ring election ring and the Bully majority are rebuilt from the committed voters on every change (4 voters → majority 3).
+
+**Limitations.** The primary cannot remove itself (`LEAVE` on the primary is refused; fail over first). Graceful shutdown does not leave automatically — send `LEAVE` first. Gossip suspicion does not feed the heartbeat failure detector; primary failure detection still uses heartbeats. **Leader changes during a configuration change.** Every configuration has a *version* `(term, epoch)`: `term` is the election epoch of the leader that created it, `epoch` its sequence number; both are saved in `voters.json`. Nodes adopt only a strictly higher version (COMMIT, gossip anti-entropy, join), so two leaders can never leave two different voter sets under one version. Members also *promise* the highest leader term they have seen (persisted) and refuse PREPARE/COMMIT/ABORT from an older leader, so a deposed primary cannot finish its change. A newly elected primary, before its first change, asks a majority of the voters (QUERY) for their committed and prepared configurations: it adopts the highest committed one, and re-proposes the highest prepared-but-unfinished one under its own term — committed only if a majority of both its old and new voter sets accept it again, otherwise aborted — and only then proceeds. If the old primary returns with a configuration it had committed only locally, that configuration has an older term, so it adopts the new leader's configuration instead of overriding it. **AWS:** `infra/aws/user_data.sh` (Terraform-managed, not changed here) compiles the `.proto` files explicitly and must also compile `src/miniredis/membership/proto/membership.proto` before any new AWS deployment; otherwise the nodes fail at import.
+
+---
+
+## Atomic Multi-Key Transactions (Two-Phase Commit)
+
+Implementation: [`src/miniredis/txn/`](src/miniredis/txn/) — `manager.py` (coordinator, participant, recovery), `ops.py`, `TxnService` in [`txn.proto`](src/miniredis/txn/proto/txn.proto); `MULTI`/`EXEC` in [`dispatcher.py`](src/miniredis/dispatcher.py). Tests: [`tests/test_transactions.py`](tests/test_transactions.py).
+
+```text
+mini-redis> WATCH acct:alice          (optional: EXEC aborts if it changes first)
+mini-redis> MULTI
+mini-redis> SET acct:alice 40         → QUEUED
+mini-redis> SET acct:bob 160          → QUEUED
+mini-redis> EXEC                      → 1) OK 2) OK   or   ERR transaction <txid> aborted: <reason>
+mini-redis> TXSTATUS <txid>           → JSON: decision, votes, state on every node
+```
+
+**Protocol.** The primary is the coordinator; the participants are *every* member of the committed configuration (voters and learners), the coordinator included.
+1. `EXEC` gets txid `<election epoch>-<counter>` and checks WATCHed keys (per-key versions) — a change aborts with `watched key ... changed`.
+2. **PREPARE** to every participant (`TxnService.Prepare`). Each one refuses a stale coordinator epoch or a key locked by another prepared transaction; otherwise it appends a durable `txn` PREPARE record to its ledger (hash-chained like every record), locks the keys and votes YES.
+3. **Decision:** COMMIT only if every participant voted YES within `--txn-timeout-ms` (default 2000) and the coordinator is still the primary of that epoch; otherwise ABORT (`node-x voted NO: ...`, `no vote from node-x within ... ms`, `node-x unreachable`). The decision record is appended and made durable before anything is sent or applied; the client is answered only after that.
+4. **COMMIT** is applied as one `TXN` entry of the normal replication sequence (one sequence number, one ledger op record, one progress-digest step), so `STALENESS`, `SNAPSHOT`, `VERIFY` and replica catch-up treat it like any write; then COMMIT/ABORT goes to every participant. ABORT releases the keys at once; COMMIT keeps them locked on a participant until its `TXN` entry is applied (or it installs a snapshot from a primary that applied it), so the new values appear together.
+
+A locked key refuses `GET`, `EXISTS`, `SET`, `DEL`, `EXPIRE` and `FENCED_SET` with `ERR key 'k' is locked by transaction <txid> (prepared, waiting for its decision)` — nobody ever reads a prepared-but-undecided value. Single-key commands on unlocked keys behave exactly as before.
+
+**2PC is not quorum replication.** Quorum writes need a majority and keep working with a node down; 2PC needs **every** participant: one stopped or partitioned member makes every transaction abort (`node-x unreachable`). It trades availability for atomicity, and it can *block*. A PREPARE that fails because the connection is not up yet is retried until `--txn-timeout-ms`, so a just-restarted node can still vote, and an abort caused by a down node takes up to that timeout.
+
+**Coordinator failure (cooperative termination).** The primary runs a recovery loop: it collects undecided transactions (its own and every participant's `ListInDoubt`) and asks every participant (`Query`):
+* a participant has COMMITTED → COMMIT everywhere (the new primary applies the `TXN` entry in its own epoch);
+* a participant has ABORTED, or never prepared it → ABORT everywhere;
+* all reachable participants are PREPARED and one is unreachable → **IN_DOUBT**: the keys stay locked and the transaction is shown as `IN_DOUBT` until that node returns — 2PC's classic blocking problem;
+* every participant reachable and PREPARED, nobody decided → ABORT.
+
+**Why no transaction is committed on one node and aborted on another.** A participant reports COMMITTED only after the coordinator durably decided COMMIT, which requires every YES vote; a participant that never prepared can no longer vote YES (the recovery query leaves a tombstone), and a reachable old coordinator that has not decided is *fenced* by the query (it can no longer decide COMMIT; the check and the durable decision record are one synchronous step). So the answers recovery acts on cannot change afterwards, and "some COMMITTED" and "some ABORTED / never prepared" can never both be true. Decisions are refused from an older epoch, and restarted participants replay PREPARE/decision records from the ledger (in-doubt keys stay locked). The tests check the invariant after every scenario, including coordinator crashes before deciding (abort), after a partly delivered decision (commit), with the decision only on the crashed coordinator (IN_DOUBT until it returns, then commit), and a participant restarting while prepared.
+
+**Interfaces.** Commands `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`, `TXSTATUS [txid]` (metrics: commits, aborts by reason, in-doubt count; or one transaction's votes, reason and state per node). Smart client: `await client.transaction([("SET", "a", "1"), ("DEL", "b")], watch=["a"])` — retried only if EXEC was definitely not executed; a lost reply raises `UncertainWriteError`. Gateway: `POST /txn` `{"ops": [{"op": "SET", "key", "value"}, {"op": "DEL", "key"}], "watch": [...]}` → 200 committed / 409 aborted with the reason / 504 outcome unknown; `GET /txns`. Dashboard: Transactions table (state in words and symbols, votes per node, reason) on the Cluster tab, a two-key transfer on the Key-Value tab, a 2PC concept card.
+
+**Demo:**
+```powershell
+docker compose up --build -d
+python -m miniredis.cli_client --port 6380      # or the dashboard's "Run transfer"
+docker compose stop node-b                      # next transfer: ABORTED, node-b unreachable
+docker compose start node-b                     # transfers commit again
+```
+
+**Limitations.** Only `SET key value` and `DEL key` can be queued (no TTLs, reads inside the transaction or cross-transaction isolation beyond key locks and WATCH). Every member must be reachable, so 2PC is unavailable during any single-node outage, and an IN_DOUBT transaction keeps its keys locked until the missing participant returns (or is removed from the configuration *and* the transaction is resolved by hand — not automated). Without `--data-dir` (no ledger) a restarted node forgets its PREPARE/decision records, so crash recovery guarantees only hold with persistence. A participant removed from the configuration while a transaction is in doubt is treated as unreachable. Recovery re-applies a committed transaction on a new primary that had it prepared but not applied; this is safe because its keys stayed locked there, but if a replica's decision message is lost *and* it is then caught up by snapshot from a primary that had not applied the transaction yet, its keys stay locked until recovery completes. Transactions are serialized per key only (no deadlock detection is needed because a conflicting PREPARE votes NO instead of waiting).
 
 ---
 

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -43,6 +44,13 @@ from miniredis.health.proto import health_pb2_grpc
 from miniredis.ledger import WriteLedger, replay
 from miniredis.links import LinkGuard, LinkManager
 from miniredis.logical_clock import LamportClock
+from miniredis.membership.config import ConfigMember, VoterConfig, load_config
+from miniredis.membership.gossip import Gossip, cancel_and_wait
+from miniredis.membership.manager import ConfigManager, MembershipServicer
+from miniredis.membership.proto import membership_pb2_grpc
+from miniredis.txn.manager import TxnManager, TxnServicer
+from miniredis.txn.proto import txn_pb2_grpc
+from miniredis.election.leadership import probe_peer_progress
 from miniredis.mutex import CentralizedLockManager, MutexServicer, RicartAgrawalaManager
 from miniredis.mutex.proto import mutex_pb2_grpc
 from miniredis.pubsub import PubSub
@@ -85,21 +93,41 @@ class NodeConfig:
     fsync_interval_ms: Optional[int] = None
     # M17 global snapshots
     snapshot_timeout_ms: int = 5000
+    # Gossip membership. With seeds and no peers the node joins a running
+    # cluster as a learner and asks the primary to promote it to voter.
+    seeds: list[str] = field(default_factory=list)
+    gossip_interval_ms: int = 1000
+    suspicion_timeout_ms: int = 5000
+    advertise_host: Optional[str] = None  # address peers/clients use for this node
+    txn_timeout_ms: int = 2000  # 2PC: votes must arrive within this time, else ABORT
 
 
 class MiniRedisNode:
     """One mini-redis process: servers, replication, election and recovery."""
 
     def __init__(self, config: NodeConfig) -> None:
-        if config.role == "replica" and not config.primary_address:
+        if config.role == "replica" and not config.primary_address and not config.seeds:
             raise ValueError("--primary-address is required when --role=replica")
 
         self._config = config
         self.node_id = config.node_id or f"{config.host}:{config.grpc_port}"
         self.tcp_address = f"{config.host}:{config.port}"
         self.grpc_address = f"{config.host}:{config.grpc_port}"
-        self._peers = {pid: peer for pid, peer in config.peers.items() if pid != self.node_id}
-        self._total_cluster_size = len(self._peers) + 1
+        advertise = config.advertise_host or (
+            socket.gethostname() if config.host in ("0.0.0.0", "", "::") else config.host
+        )
+        self.me = ConfigMember(self.node_id, f"{advertise}:{config.grpc_port}", f"{advertise}:{config.port}")
+        # Initial voter configuration: the --peer list (epoch 0), or the last
+        # committed configuration persisted in the data directory.
+        static = {pid: ConfigMember(pid, p.grpc_address, p.tcp_address) for pid, p in config.peers.items()}
+        initial = VoterConfig(0, {**static, self.node_id: self.me} if (static or not config.seeds) else {}, {})
+        persisted = load_config(config.data_dir)
+        self.initial_config = persisted if persisted is not None and persisted.epoch >= initial.epoch else initial
+        self._peers = {
+            pid: PeerEndpoint(pid, m.grpc_address, m.tcp_address)
+            for pid, m in self.initial_config.members().items() if pid != self.node_id
+        }
+        self._total_cluster_size = max(1, len(self.initial_config.voters))
 
         self.physical_clock = SynchronizedClock(skew_ms=config.clock_skew_ms)
         self.store = Store(clock=self.physical_clock.corrected_time_seconds)
@@ -123,6 +151,7 @@ class MiniRedisNode:
         self._sync_lock = asyncio.Lock()
         self.election: BullyElection | RingElection | None = None
         self._build()
+        self._apply_membership(self.initial_config)
 
     # ── assembly ─────────────────────────────────────────────────────
 
@@ -207,6 +236,54 @@ class MiniRedisNode:
         )
         self.replica_servicer.attach_snapshot_manager(self.snapshots)
         self.dispatcher.set_snapshot_manager(self.snapshots)
+
+        # Membership: committed voter configuration + gossip view.
+        self.membership = ConfigManager(
+            me=self.me,
+            initial=self.initial_config,
+            data_dir=config.data_dir,
+            lamport_clock=self.lamport_clock,
+            is_primary=lambda: election.role == "primary" and self.dispatcher.writes_enabled,
+            leader_id=lambda: self.node_id if election.role == "primary" else election.current_primary_id,
+            has_majority=self._voter_majority_reachable,
+            apply=self._adopt_membership,
+            peer_progress=lambda nid, address: probe_peer_progress(
+                nid, address, self.node_id, self.lamport_clock, 1.0, config.rpc_filter
+            ),
+            local_progress=self.progress.snapshot,
+            rpc_filter=config.rpc_filter,
+            leader_term=lambda: election.election_epoch,
+        )
+        self.gossip = Gossip(
+            self.node_id,
+            self.me.grpc_address,
+            self.me.tcp_address,
+            lamport_clock=self.lamport_clock,
+            interval_seconds=config.gossip_interval_ms / 1000.0,
+            suspicion_timeout_seconds=config.suspicion_timeout_ms / 1000.0,
+            rpc_filter=config.rpc_filter,
+            config_version=lambda: self.membership.config.version,
+            on_config_hint=self.membership.refresh_from,
+        )
+        self._join_task: Optional[asyncio.Task[None]] = None
+        self.dispatcher.set_membership(self.members_report, self.leave)
+
+        # 2PC transactions: participants are every member of the committed configuration.
+        self.txn = TxnManager(
+            node_id=self.node_id,
+            store=self.store,
+            ledger=self.ledger,
+            epoch_provider=lambda: max(election.election_epoch, self.progress.epoch),
+            leader_epoch=lambda: election.election_epoch,
+            is_primary=lambda: election.role == "primary" and self.dispatcher.writes_enabled
+            and self.write_gate.can_serve_writes,
+            members=lambda: self.membership.config.members(),
+            lamport_clock=self.lamport_clock,
+            rpc_filter=config.rpc_filter,
+            timeout_ms=config.txn_timeout_ms,
+        )
+        self.dispatcher.set_txn_manager(self.txn)
+        self.replica_servicer.attach_txn_manager(self.txn)
         self.dispatcher.set_status_provider(self._role_status)
 
         self._reconciler = LeadershipReconciler(
@@ -225,7 +302,7 @@ class MiniRedisNode:
 
     async def _sync_from(self, grpc_address: str, *, require_primary: bool = True) -> bool:
         async with self._sync_lock:
-            return await sync_state_from_primary(
+            synced = await sync_state_from_primary(
                 primary_grpc_address=grpc_address,
                 store=self.store,
                 replica_servicer=self.replica_servicer,
@@ -237,6 +314,89 @@ class MiniRedisNode:
                 ledger=self.ledger,
                 apply_guard=lambda: not self.snapshots.recording_active(),
             )
+        if synced:
+            await self.txn.on_synced(grpc_address)
+        return synced
+
+    # ── membership ───────────────────────────────────────────────────
+
+    def _apply_membership(self, config: VoterConfig) -> None:
+        """Point every safety-relevant component at a committed configuration."""
+        assert self.election is not None and self._reconciler is not None
+        members = {
+            pid: PeerEndpoint(pid, m.grpc_address, m.tcp_address)
+            for pid, m in config.members().items() if pid != self.node_id
+        }
+        voter_ids = set(config.voters)
+        self._peers = members
+        self._total_cluster_size = max(1, len(voter_ids))
+        for pid, peer in members.items():
+            self.links.ensure(pid, peer.grpc_address)
+            self.gossip.add_seed_member(pid, peer.grpc_address, peer.tcp_address)
+        self.election.update_membership(members, voter_ids)
+        self._reconciler.update_membership(members, voter_ids)
+        self.snapshots.update_peers(members)
+        if hasattr(self.lock_manager, "update_peers"):
+            self.lock_manager.update_peers({pid: p.grpc_address for pid, p in members.items()})
+        if self._majority_monitor is not None:
+            self._majority_monitor.update_peers(
+                {pid: p.grpc_address for pid, p in members.items() if pid in voter_ids},
+                self._total_cluster_size,
+                voter=self.node_id in voter_ids,
+            )
+
+    async def _voter_majority_reachable(self) -> bool:
+        """A majority of the committed voters answers (works for Bully and Ring)."""
+        assert self._reconciler is not None
+        return self._reconciler._has_majority(await self._reconciler.survey())
+
+    async def _adopt_membership(self, config: VoterConfig) -> None:
+        self._apply_membership(config)
+
+    def members_report(self) -> dict[str, Any]:
+        """MEMBERS: gossip view joined with the committed voter configuration."""
+        assert self.election is not None
+        config = self.membership.config
+        leader = self.node_id if self.election.role == "primary" else self.election.current_primary_id
+        rows: dict[str, dict[str, Any]] = {}
+        for m in self.gossip.members():
+            rows[m.node_id] = {
+                "node_id": m.node_id, "grpc_address": m.grpc_address, "tcp_address": m.tcp_address,
+                "status": m.status, "incarnation": m.incarnation,
+            }
+        for nid, m in config.members().items():
+            rows.setdefault(nid, {"node_id": nid, "grpc_address": m.grpc_address, "tcp_address": m.tcp_address,
+                                  "status": "UNKNOWN", "incarnation": 0})
+        for nid, row in rows.items():
+            row["voter"] = nid in config.voters
+            row["learner"] = nid in config.learners
+            row["role"] = ("primary" if nid == leader and row["voter"] else "replica" if row["voter"]
+                           else "learner" if row["learner"] else "non-member")
+        return {
+            "node_id": self.node_id,
+            "config_epoch": config.epoch,
+            "config_term": config.term,
+            "voters": sorted(config.voters),
+            "learners": sorted(config.learners),
+            "majority": config.majority,
+            "members": sorted(rows.values(), key=lambda r: r["node_id"]),
+            "config_history": [{"epoch": e, "change": d} for e, d in self.membership.history],
+        }
+
+    async def leave(self, target: Optional[str] = None) -> tuple[bool, str]:
+        """LEAVE: removed from the voters by the primary first, then gossip LEFT.
+
+        ``LEAVE <node-id>`` instead asks the primary to remove another member,
+        e.g. a permanently dead voter that would otherwise keep every
+        Ricart-Agrawala lock and every snapshot failing.
+        """
+        if target is not None and target != self.node_id:
+            return await self.membership.remove_member(target)
+        ok, error = await self.membership.leave()
+        if ok:
+            self.gossip.leave()
+            await self.gossip.probe_once()  # spread LEFT promptly
+        return ok, error
 
     def _role_status(self) -> dict[str, Any]:
         """ROLE command payload (M24 smart-client discovery, M25 /status)."""
@@ -338,6 +498,7 @@ class MiniRedisNode:
             # see the replayed state. Corruption raises and aborts the start.
             records = self.ledger.open()
             epoch, seq = replay(records, self.store, self.progress)
+            self.txn.restore(records)  # prepared transactions keep their keys locked
             self.replica_servicer.reset_state(epoch, seq)
             await self.ledger.start()
             logger.info(
@@ -367,17 +528,27 @@ class MiniRedisNode:
             self._grpc_server,
         )
         election_pb2_grpc.add_ElectionServiceServicer_to_server(election.servicer, self._grpc_server)
+        membership_pb2_grpc.add_MembershipServiceServicer_to_server(
+            MembershipServicer(self.gossip, self.membership, self.lamport_clock), self._grpc_server
+        )
+        txn_pb2_grpc.add_TxnServiceServicer_to_server(TxnServicer(self.txn, self.lamport_clock), self._grpc_server)
         self._grpc_server.add_insecure_port(self.grpc_address)
         await self._grpc_server.start()
         logger.info("gRPC server listening on %s", self.grpc_address)
 
+        voters = self.membership.config.voters
         self._majority_monitor = ClusterMajorityMonitor(
             node_id=self.node_id,
-            peer_health_addresses={pid: peer.grpc_address for pid, peer in self._peers.items()},
+            peer_health_addresses={pid: peer.grpc_address for pid, peer in self._peers.items() if pid in voters},
             total_cluster_size=self._total_cluster_size,
             gate=self.write_gate,
             rpc_filter=config.rpc_filter,
             lamport_clock=self.lamport_clock,
+        )
+        self._majority_monitor.update_peers(
+            {pid: peer.grpc_address for pid, peer in self._peers.items() if pid in voters},
+            self._total_cluster_size,
+            voter=self.node_id in voters,
         )
 
         async def _on_majority_change(state: str) -> None:
@@ -400,6 +571,8 @@ class MiniRedisNode:
             on_disconnect=self.dispatcher.handle_disconnect,
         )
 
+        await self.gossip.start()
+        self.txn.start()  # 2PC cooperative termination (acts only while primary)
         self._lifecycle_task = asyncio.create_task(self._lifecycle())
 
     async def _lifecycle(self) -> None:
@@ -443,6 +616,8 @@ class MiniRedisNode:
         )
         self._established.set()
         await self._reconciler.start()
+        if config.seeds:  # join() confirms membership with the seeds first
+            self._join_task = asyncio.create_task(self.membership.join(config.seeds))
 
     async def wait_established(self, timeout: float) -> None:
         await asyncio.wait_for(self._established.wait(), timeout=timeout)
@@ -457,6 +632,10 @@ class MiniRedisNode:
 
     async def stop(self) -> None:
         """Stop every background task and server (simulates a process exit)."""
+        if self._join_task is not None:
+            await cancel_and_wait(self._join_task)
+        await self.txn.stop()
+        await self.gossip.stop()
         if self._reconciler is not None:
             await self._reconciler.stop()
         if self._lifecycle_task is not None and not self._lifecycle_task.done():

@@ -82,6 +82,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
         self._ledger = ledger  # WriteLedger | None (M20)
         self._link_guard = link_guard  # LinkGuard | None (M17 FIFO links)
         self._snapshot_manager: Optional[Any] = None  # SnapshotManager | None (M17)
+        self._txn_manager: Optional[Any] = None  # TxnManager | None (2PC)
         self._current_epoch = 0
         self._applied_sequence = 0
         self._node_id = node_id or "replica"
@@ -93,6 +94,9 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
 
     def attach_snapshot_manager(self, manager: Optional[Any]) -> None:
         self._snapshot_manager = manager
+
+    def attach_txn_manager(self, manager: Optional[Any]) -> None:
+        self._txn_manager = manager
 
     def reset_state(self, epoch: int, sequence: int) -> None:
         """Reset servicer epoch and sequence after catching up state."""
@@ -234,7 +238,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
         fencing_tok = getattr(request, "fencing_token", "")
 
         record = None
-        if self._ledger is not None and op_type in ("SET", "DEL", "EXPIRE"):
+        if self._ledger is not None and op_type in ("SET", "DEL", "EXPIRE", "TXN"):
             # Write-ahead: persist before mutating the store, with no await in
             # between, so the log and the store never disagree.
             try:
@@ -273,6 +277,14 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
                 self._store.expire_at(key, expires_at)
             else:
                 self._store.expire(key, request.ttl_seconds)
+        elif op_type == "TXN":
+            # A committed 2PC transaction: all of its operations in one step.
+            from miniredis.txn.ops import decode_ops
+
+            txn_ops = decode_ops(request.value)
+            self._store.apply_ops(txn_ops)
+            if self._txn_manager is not None:
+                self._txn_manager.on_applied(request.key, txn_ops)
         else:
             logger.error(f"Unknown operation type received: {op_type}")
             # Unknown operations do not advance progress.
@@ -534,6 +546,25 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
         return replication_pb2.ReleaseSnapshotAck(released=released)
 
 
+# Max writes queued on one healthy replica link before an async write waits.
+ASYNC_LINK_BACKLOG_LIMIT = 64
+
+# Outcome of one quorum replication call.
+_APPLIED = "applied"
+_REJECTED = "rejected"  # replica answered success=False, or nothing was ever sent
+_UNKNOWN = "unknown"    # sent, but no answer: the replica may have applied it
+
+
+def _classify_failure(exc: BaseException) -> str:
+    """Whether a failed call definitely did not reach the replica."""
+    if isinstance(exc, ConnectionError):  # filtered / link closed / backlog full: never sent
+        return _REJECTED
+    if isinstance(exc, grpc.aio.AioRpcError) and exc.code() == grpc.StatusCode.UNAVAILABLE \
+            and "failed to connect" in (exc.details() or "").lower():
+        return _REJECTED  # connection refused: the request never left this node
+    return _UNKNOWN
+
+
 class Replicator:
     """Primary node replicator that propagates writes to replicas."""
 
@@ -553,6 +584,7 @@ class Replicator:
         target_to_node_id: Optional[dict[str, str]] = None,
         on_higher_epoch: Optional[Callable[[int], object]] = None,
         links: Optional[Any] = None,
+        voter_targets: Optional[set[str]] = None,
     ) -> None:
         """
         targets: list of "host:port" strings for replica gRPC servers.
@@ -593,6 +625,35 @@ class Replicator:
         self._links = {
             target: links.for_address(target) for target in targets
         } if links is not None else {}
+        # Only voters' acks count towards quorum; learners receive every write
+        # but never vote. None: every target is a voter (static membership).
+        self._voter_targets = set(targets) if voter_targets is None else set(voter_targets)
+
+    def update_targets(
+        self,
+        targets: list[str],
+        voter_targets: set[str],
+        total_cluster_size: int,
+        target_to_node_id: dict[str, str],
+        links: Optional[Any] = None,
+    ) -> None:
+        """Adopt a committed membership change without resetting the sequence."""
+        for index in [i for i, t in enumerate(self._targets) if t not in targets][::-1]:
+            channel = self._channels.pop(index)
+            self._stubs.pop(index)
+            self._links.pop(self._targets.pop(index), None)
+            asyncio.ensure_future(channel.close())
+        for target in targets:
+            if target not in self._targets:
+                channel = open_peer_channel(target)
+                self._channels.append(channel)
+                self._stubs.append(replication_pb2_grpc.ReplicationServiceStub(channel))
+                self._targets.append(target)
+                if links is not None:
+                    self._links[target] = links.for_address(target)
+        self._voter_targets = set(voter_targets)
+        self._total_cluster_size = total_cluster_size
+        self._target_to_node_id = dict(target_to_node_id)
 
     @property
     def target_to_node_id(self) -> dict[str, str]:
@@ -641,6 +702,11 @@ class Replicator:
                 asyncio.create_task(self._await_link_ack(future, req, target))
             else:
                 asyncio.create_task(self._send_to_replica(stub, req, target))
+        # Flow control: async writes are acknowledged before delivery, so bound
+        # each healthy link's backlog instead of letting replica lag grow.
+        for link in self._links.values():
+            if link is not None and link.backlog > ASYNC_LINK_BACKLOG_LIMIT:
+                await link.wait_for_capacity(ASYNC_LINK_BACKLOG_LIMIT, self._write_timeout_seconds)
 
     async def propagate_quorum(
         self,
@@ -688,47 +754,47 @@ class Replicator:
         )
 
         tasks = []
+        voter_tasks = set()
         for index, stub in enumerate(self._stubs):
             target = self._targets[index]
             if self._links.get(target) is not None:
                 future = self._submit_via_link(target, req)
-                tasks.append(asyncio.create_task(self._link_replica_ack(future, req, target)))
+                task = asyncio.create_task(self._link_replica_ack(future, req, target))
             else:
-                tasks.append(asyncio.create_task(self._replica_ack(stub, req, target)))
+                task = asyncio.create_task(self._replica_ack(stub, req, target))
+            tasks.append(task)
+            if target in self._voter_targets:
+                voter_tasks.add(task)
 
+        # Each task resolves to APPLIED, REJECTED (definitely not applied) or
+        # UNKNOWN (timed out / transport error after sending).
         successes = 0
-        completed = 0
-        quorum_reached = False
-        try:
-            for task in asyncio.as_completed(tasks):
-                if await task:
-                    successes += 1
-                completed += 1
-
+        consumed = 0
+        for task in asyncio.as_completed(list(voter_tasks)):  # learners never vote
+            consumed += 1
+            if await task == _APPLIED:
+                successes += 1
                 if successes >= required_replica_acks:
-                    quorum_reached = True
+                    # Quorum reached: return at once (no slower than before), but
+                    # leave the remaining sends running. Cancelling them could
+                    # leave a slower replica without this write, i.e. with a
+                    # sequence gap it must later repair by re-sync.
                     return True
+            # Count results not yet *consumed*, not tasks not yet *done*: a
+            # finished task may hold an ack that as_completed has not yielded.
+            if successes + (len(voter_tasks) - consumed) < required_replica_acks:
+                break
 
-                remaining = len(tasks) - completed
-                if successes + remaining < required_replica_acks:
-                    return False
-
-            return successes >= required_replica_acks
-        finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-            if not quorum_reached:
-                # With zero successful acknowledgements, no replica has
-                # evidence of this request. Releasing the reservation lets a
-                # retry after a fully blocked partition reuse the next
-                # contiguous sequence. Partial-ACK failures keep the sequence
-                # consumed; silently rewriting those would risk divergence.
-                if successes == 0 and self._sequence == seq:
-                    self._sequence -= 1
+        # Quorum is impossible. Report failure, but never cancel sends already
+        # in flight: a cancelled RPC may still have been applied by a replica.
+        # Each remaining send is bounded by write_timeout_seconds.
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        if all(outcome == _REJECTED for outcome in outcomes) and self._sequence == seq:
+            # No replica applied this sequence, so the next write may reuse it.
+            # Anything applied or unknown keeps it consumed: reusing it could
+            # make a replica that did apply it diverge.
+            self._sequence -= 1
+        return False
 
     async def propagate_write(
         self,
@@ -823,7 +889,12 @@ class Replicator:
             requester_node_id=self._node_id,
             lamport_timestamp=req_ts,
         )
-        resp = await asyncio.wait_for(stub.GetProgress(req), timeout=timeout_seconds)
+        # wait_for_ready: a peer that just restarted may sit in gRPC reconnect
+        # backoff for up to ~1 s; wait (bounded by the deadline) instead of
+        # failing fast with UNAVAILABLE and reporting a live replica UNREACHABLE.
+        resp = await asyncio.wait_for(
+            stub.GetProgress(req, timeout=timeout_seconds, wait_for_ready=True), timeout=timeout_seconds
+        )
         resp_ts = await self._lamport_clock.receive(resp.lamport_timestamp)
         log_lamport_event(
             timestamp=resp_ts,
@@ -910,19 +981,19 @@ class Replicator:
         except Exception as e:
             logger.warning(f"Failed to replicate sequence {req.sequence} to {target}: {_describe_error(e)}")
 
-    async def _link_replica_ack(self, future: "asyncio.Future[Any]", req: replication_pb2.WriteOp, target: str) -> bool:
+    async def _link_replica_ack(self, future: "asyncio.Future[Any]", req: replication_pb2.WriteOp, target: str) -> str:
         try:
-            # shield: abandoning the wait (quorum reached) must not withdraw the
-            # write from the link; it is still delivered in order.
+            # shield: abandoning the wait must not withdraw the write from the
+            # link; it is still delivered in order.
             ack = await asyncio.wait_for(asyncio.shield(future), timeout=self._write_timeout_seconds)
             await self._record_ack(ack)
             self._check_ack_epoch(ack, target)
-            return bool(ack.success)
+            return _APPLIED if ack.success else _REJECTED
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.warning(f"Failed to replicate sequence {req.sequence} to {target}: {_describe_error(e)}")
-            return False
+            return _classify_failure(e)
 
     def _check_ack_epoch(self, ack: replication_pb2.Ack, target: str) -> None:
         """Report a rejection proving that a newer leadership epoch exists."""
@@ -955,7 +1026,7 @@ class Replicator:
         stub: replication_pb2_grpc.ReplicationServiceStub,
         req: replication_pb2.WriteOp,
         target: str,
-    ) -> bool:
+    ) -> str:
         try:
             if self._rpc_filter is not None and not self._rpc_filter("ReplicateWrite", target):
                 raise ConnectionError("partitioned")
@@ -965,19 +1036,12 @@ class Replicator:
             )
             logger.debug(f"Replica {target} acked sequence {ack.applied_sequence}")
             self._check_ack_epoch(ack, target)
-            return bool(ack.success)
-        except asyncio.TimeoutError:
-            logger.warning(
-                f"Failed to replicate sequence {req.sequence} to {target}: timed out"
-            )
-        except grpc.aio.AioRpcError as e:
-            logger.warning(
-                f"Failed to replicate sequence {req.sequence} to {target}: {e.details()}"
-            )
+            return _APPLIED if ack.success else _REJECTED
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            logger.warning(f"Unexpected error replicating to {target}: {e}")
-
-        return False
+            logger.warning(f"Failed to replicate sequence {req.sequence} to {target}: {_describe_error(e)}")
+            return _classify_failure(e)
 
     async def _replicate_with_simulated_latency(
         self,

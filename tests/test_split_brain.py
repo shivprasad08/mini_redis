@@ -55,6 +55,16 @@ class NodeHandle:
     tcp_server: asyncio.AbstractServer
     failure_detector: Optional[FailureDetector] = None
 
+    async def start_background(self) -> None:
+        """Start heartbeat probing. Called only once every node is listening:
+        probing a peer before its server exists puts the process-wide shared
+        gRPC subchannel into reconnect backoff, and later RPCs to that peer
+        then fail instantly with the stale "connection refused" error."""
+        if self.role == "primary":
+            await self.majority_monitor.start()
+        if self.failure_detector is not None:
+            await self.failure_detector.start()
+
     async def stop(self) -> None:
         if self.failure_detector is not None:
             await self.failure_detector.stop()
@@ -191,7 +201,6 @@ async def _start_node(
     )
     if role == "primary":
         majority_monitor.on_state_change(lambda state: election.handle_majority_change(state == "majority"))
-        await majority_monitor.start()
 
     failure_detector: Optional[FailureDetector] = None
     if role == "replica" and primary_node_id is not None and primary_grpc_address is not None:
@@ -209,7 +218,6 @@ async def _start_node(
             if new_state == "dead"
             else None
         )
-        await failure_detector.start()
 
     if role == "primary":
         replicator = Replicator(
@@ -266,6 +274,16 @@ async def _start_cluster(partition: PartitionHarness) -> dict[str, NodeHandle]:
             primary_grpc_address=primary_grpc_address,
         )
 
+    # Every server is listening; only now start heartbeats, then wait until
+    # the cluster is stable (node-a leads with its write gate open and every
+    # replica sees it alive) before the test partitions it.
+    for handle in handles.values():
+        await handle.start_background()
+    await _wait_for(
+        lambda: handles["node-a"].election.role == "primary"
+        and handles["node-a"].dispatcher.write_gate.can_serve_writes
+        and all(h.failure_detector.state == "alive" for h in handles.values() if h.failure_detector)
+    )
     return handles
 
 

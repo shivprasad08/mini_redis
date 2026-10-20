@@ -187,7 +187,8 @@ class RingElection(LeadershipMixin):
 
     def _get_ordered_ring(self) -> list[str]:
         """Return all known cluster nodes in sorted ring order."""
-        all_nodes = sorted(list(self._peers.keys()) + [self._node_id])
+        # The ring is the committed voters only; learners are not on it.
+        all_nodes = sorted({pid for pid in self._peers if self.is_voter(pid)} | {self._node_id})
         return all_nodes
 
     def _get_successor_candidates(self) -> list[str]:
@@ -204,6 +205,8 @@ class RingElection(LeadershipMixin):
 
     async def start_election(self) -> None:
         """Initiate ring election when primary is declared dead."""
+        if not self.is_voter(self._node_id):
+            return  # learners never stand for election
         async with self._election_lock:
             if self._is_electing:
                 return
@@ -569,10 +572,7 @@ class RingElection(LeadershipMixin):
         if self._lock_manager is not None and hasattr(self._lock_manager, "set_role"):
             self._lock_manager.set_role("primary")
 
-        target_to_node_id = {peer.grpc_address: peer_id for peer_id, peer in self._peers.items()}
-        replica_targets = [
-            peer.grpc_address for peer_id, peer in self._peers.items() if peer_id != self._node_id
-        ]
+        replica_targets, voter_targets, target_to_node_id = self.replica_targets_for_promotion()
         replica_targets += [t for t in self._extra_replica_targets if t not in replica_targets]
         previous_replicator = self._dispatcher.replicator
         self._dispatcher.set_replicator(
@@ -590,6 +590,7 @@ class RingElection(LeadershipMixin):
                 target_to_node_id=target_to_node_id,
                 on_higher_epoch=self.observe_higher_epoch,
                 links=self._links,
+                voter_targets=voter_targets | set(self._extra_replica_targets),
             )
             if replica_targets
             else None

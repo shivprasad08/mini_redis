@@ -111,11 +111,12 @@ def test_docker_compose_persists_each_node_ledger_separately():
     """M20: every node has its own named volume for its ledger; none is shared."""
     root = Path(__file__).parent.parent
     content = (root / "docker-compose.yml").read_text(encoding="utf-8")
-    mounts = re.findall(r"-\s+(node-[abc]-data):/data", content)
-    assert sorted(mounts) == ["node-a-data", "node-b-data", "node-c-data"]
-    assert content.count("--data-dir /data") == 3
-    assert content.count("--fsync ${FSYNC_POLICY:-always}") == 3
-    for volume in ("node-a-data:", "node-b-data:", "node-c-data:"):
+    # node-d is the optional joining node (Compose profile "extra"); it gets its own volume too.
+    mounts = re.findall(r"-\s+(node-[abcd]-data):/data", content)
+    assert sorted(mounts) == ["node-a-data", "node-b-data", "node-c-data", "node-d-data"]
+    assert content.count("--data-dir /data") == 4
+    assert content.count("--fsync ${FSYNC_POLICY:-always}") == 4
+    for volume in ("node-a-data:", "node-b-data:", "node-c-data:", "node-d-data:"):
         assert f"  {volume}" in content.split("\nvolumes:\n", 1)[1]
 
     gitignore = (root / ".gitignore").read_text(encoding="utf-8")

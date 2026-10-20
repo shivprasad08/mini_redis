@@ -21,6 +21,17 @@ Supported commands
 * ``SNAPSHOT GET id``          → bulk string (JSON result of a recent snapshot) — M17
 * ``VERIFY``                   → bulk string (JSON ledger verification) or error — M20
 * ``ROLE``                     → bulk string (JSON role / epoch / primary / progress) — M24
+* ``MEMBERS``                  → bulk string (JSON gossip members + voter configuration)
+* ``LEAVE``                    → ``+OK`` once the primary removed this node as a voter
+* ``LEAVE <node-id>``          → ``+OK`` once the primary removed that member (e.g. a dead node)
+* ``WATCH key...`` / ``UNWATCH`` → ``+OK`` (optimistic concurrency for the next EXEC)
+* ``MULTI``                    → ``+OK``; then SET/DEL reply ``+QUEUED``
+* ``EXEC``                     → array of results (2PC committed) or an error naming the abort reason
+* ``DISCARD``                  → ``+OK``, drops the queued transaction
+* ``TXSTATUS [txid]``          → bulk string (JSON transaction metrics / one transaction's state per node)
+
+Keys locked by a prepared, undecided transaction refuse GET/EXISTS and every
+write with ``-ERR key ... is locked by transaction <txid>``.
 * anything else                → ``-ERR unknown command '<name>'``
 
 Commit path (M17/M20)
@@ -56,6 +67,15 @@ from miniredis.pubsub import PubSub
 from miniredis.cluster import WriteAdmissionGate
 from miniredis.ledger import LedgerRecord, LedgerWriteError
 from miniredis.replication.replicator import Replicator
+
+
+class _TxnSession:
+    """Per-connection MULTI/WATCH state."""
+
+    def __init__(self) -> None:
+        self.queue: Optional[list[tuple[str, bytes, bytes]]] = None  # None: not inside MULTI
+        self.watch: dict[bytes, object] = {}
+        self.error = False
 
 
 def pubsub_message_framer(channel: str, message: bytes) -> bytes:
@@ -95,6 +115,10 @@ class Dispatcher:
         self._ledger = None  # WriteLedger | None (M20)
         self._snapshot_manager = None  # SnapshotManager | None (M17)
         self._status_provider = None  # Callable[[], dict] | None (M24 ROLE)
+        self._members_provider = None  # Callable[[], dict] | None (gossip membership)
+        self._leave_handler = None  # async Callable[[], (ok, error)] | None
+        self._txn = None  # TxnManager | None (2PC transactions)
+        self._sessions: dict[object, _TxnSession] = {}
 
     def set_replicator(self, replicator: Optional[Replicator]) -> None:
         """Swap the replication backend at runtime."""
@@ -139,6 +163,56 @@ class Dispatcher:
 
     def set_snapshot_manager(self, manager) -> None:
         self._snapshot_manager = manager
+
+    def set_membership(self, members_provider, leave_handler) -> None:
+        """MEMBERS report and LEAVE action (gossip membership)."""
+        self._members_provider = members_provider
+        self._leave_handler = leave_handler
+
+    def set_txn_manager(self, manager) -> None:
+        """2PC: lock checks, EXEC coordination and TXSTATUS."""
+        self._txn = manager
+        if manager is not None:
+            manager.set_committer(self.apply_transaction)
+
+    def _locked(self, *keys: bytes) -> Optional[bytes]:
+        if self._txn is None:
+            return None
+        for key in keys:
+            holder = self._txn.lock_holder(key)
+            if holder is not None:
+                return encode_error(
+                    f"ERR key '{key.decode('utf-8', errors='replace')}' is locked by transaction {holder} "
+                    "(prepared, waiting for its decision)"
+                )
+        return None
+
+    async def apply_transaction(self, txn) -> list[int]:
+        """Apply a committed transaction as ONE entry of the replication sequence."""
+        from miniredis.txn.manager import TxnUncertain
+        from miniredis.txn.ops import encode_ops
+
+        key, value = txn.txid.encode("utf-8"), encode_ops(txn.ops)
+        async with self._commit_lock:
+            refusal = self._write_refusal()
+            if refusal is not None:
+                raise TxnUncertain(refusal.decode(errors="replace").strip("-\r\n"))
+            if self._replicator is not None:
+                # Every participant already voted YES: replicate in order, no quorum wait.
+                await self._replicator.propagate("TXN", key, value)
+            try:
+                record = self._log_write("TXN", key, value)
+            except LedgerWriteError as exc:
+                raise TxnUncertain(f"commit not persisted: {exc}") from None
+            results = self._store.apply_ops(txn.ops)
+            self._record_progress(record, "TXN", key, value)
+            self._txn.on_applied(txn.txid, txn.ops)
+        if record is not None and self._ledger is not None:
+            try:
+                await self._ledger.wait_durable(record)
+            except LedgerWriteError as exc:
+                raise TxnUncertain(f"commit applied but not durable: {exc}") from None
+        return results
 
     def set_status_provider(self, provider) -> None:
         """M24: callable returning this node's role/epoch/progress for ROLE."""
@@ -241,7 +315,21 @@ class Dispatcher:
             "SNAPSHOT": self._handle_snapshot,
             "VERIFY": self._handle_verify,
             "ROLE": self._handle_role,
+            "MEMBERS": self._handle_members,
+            "LEAVE": self._handle_leave,
+            "MULTI": self._handle_multi,
+            "EXEC": self._handle_exec,
+            "DISCARD": self._handle_discard,
+            "WATCH": self._handle_watch,
+            "UNWATCH": self._handle_unwatch,
+            "TXSTATUS": self._handle_txstatus,
         }
+
+        session = self._sessions.get(writer)
+        if session is not None and session.queue is not None and command.name not in (
+            "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH"
+        ):
+            return self._queue_command(session, command)
 
         handler = dispatch.get(command.name)
         if handler is None:
@@ -255,6 +343,7 @@ class Dispatcher:
     def handle_disconnect(self, writer: asyncio.StreamWriter) -> None:
         """Clean up state associated with a disconnected client."""
         self._pubsub.unsubscribe_all(writer)
+        self._sessions.pop(writer, None)
 
     # ── per-command handlers ────────────────────────────────────────
 
@@ -264,6 +353,9 @@ class Dispatcher:
     def _handle_get(self, command: Command, writer: asyncio.StreamWriter) -> bytes:
         if len(command.args) != 1:
             return encode_error("ERR wrong number of arguments for 'GET' command")
+        locked = self._locked(command.args[0])
+        if locked is not None:
+            return locked
         value = self._store.get(command.args[0])
         return encode_bulk_string(value)
 
@@ -291,7 +383,7 @@ class Dispatcher:
         async with self._commit_lock:
             # Re-checked under the lock: the node may have stepped down while
             # this write waited for an earlier one.
-            refusal = self._write_refusal()
+            refusal = self._write_refusal() or self._locked(key)
             if refusal is not None:
                 return refusal
 
@@ -335,7 +427,7 @@ class Dispatcher:
         key = command.args[0]
         record = None
         async with self._commit_lock:
-            refusal = self._write_refusal()
+            refusal = self._write_refusal() or self._locked(key)
             if refusal is not None:
                 return refusal
 
@@ -370,7 +462,7 @@ class Dispatcher:
         key = command.args[0]
         record = None
         async with self._commit_lock:
-            refusal = self._write_refusal()
+            refusal = self._write_refusal() or self._locked(key)
             if refusal is not None:
                 return refusal
 
@@ -409,6 +501,9 @@ class Dispatcher:
     def _handle_exists(self, command: Command, writer: asyncio.StreamWriter) -> bytes:
         if len(command.args) != 1:
             return encode_error("ERR wrong number of arguments for 'EXISTS' command")
+        locked = self._locked(command.args[0])
+        if locked is not None:
+            return locked
         result = self._store.exists(command.args[0])
         return encode_integer(1 if result else 0)
 
@@ -525,6 +620,24 @@ class Dispatcher:
             return encode_bulk_string(json.dumps(result, indent=2).encode("utf-8"))
         return encode_error("ERR syntax error: SNAPSHOT [GET <snapshot-id>]")
 
+    def _handle_members(self, command: Command, writer: asyncio.StreamWriter) -> bytes:
+        """JSON: every known member with gossip status, voter/learner and config epoch."""
+        if command.args:
+            return encode_error("ERR wrong number of arguments for 'MEMBERS' command")
+        if self._members_provider is None:
+            return encode_error("ERR membership is not enabled on this node")
+        return encode_bulk_string(json.dumps(self._members_provider()).encode("utf-8"))
+
+    async def _handle_leave(self, command: Command, writer: asyncio.StreamWriter) -> bytes:
+        """Leave the cluster (or, with a node id, have the primary remove that member)."""
+        if len(command.args) > 1:
+            return encode_error("ERR wrong number of arguments for 'LEAVE' command")
+        if self._leave_handler is None:
+            return encode_error("ERR membership is not enabled on this node")
+        target = command.args[0].decode(errors="replace") if command.args else None
+        ok, error = await self._leave_handler(target)
+        return encode_simple_string("OK") if ok else encode_error(f"ERR leave refused: {error}")
+
     def _handle_role(self, command: Command, writer: asyncio.StreamWriter) -> bytes:
         """M24: JSON with this node's role, epoch, known primary and replication progress."""
         if command.args:
@@ -617,6 +730,9 @@ class Dispatcher:
         async with self._commit_lock:
             if not self._write_gate.can_serve_writes:
                 return encode_error(f"READONLY {self._write_gate.reason}")
+            locked = self._locked(key)
+            if locked is not None:
+                return locked
 
             # Validate against existing watermark before applying mutation
             current_wm = self._store.get_watermark(key)
@@ -661,3 +777,95 @@ class Dispatcher:
             self._record_progress(record, "SET", key, value, ttl or 0, expiry_deadline_ms)
 
         return await self._acknowledge(record, encode_simple_string("OK"))
+
+    # ── 2PC transactions (MULTI / EXEC) ─────────────────────────────
+
+    def _session(self, writer) -> _TxnSession:
+        session = self._sessions.get(writer)
+        if session is None:
+            session = self._sessions[writer] = _TxnSession()
+        return session
+
+    def _queue_command(self, session: _TxnSession, command: Command) -> bytes:
+        args = command.args
+        if command.name == "SET" and len(args) == 2:
+            session.queue.append(("SET", args[0], args[1]))
+        elif command.name == "DEL" and len(args) == 1:
+            session.queue.append(("DEL", args[0], b""))
+        else:
+            session.error = True
+            return encode_error(
+                f"ERR '{command.name}' cannot be queued: transactions support 'SET key value' and 'DEL key' only"
+            )
+        return encode_simple_string("QUEUED")
+
+    def _handle_multi(self, command: Command, writer) -> bytes:
+        if command.args:
+            return encode_error("ERR wrong number of arguments for 'MULTI' command")
+        session = self._session(writer)
+        if session.queue is not None:
+            return encode_error("ERR MULTI calls can not be nested")
+        session.queue, session.error = [], False
+        return encode_simple_string("OK")
+
+    def _handle_discard(self, command: Command, writer) -> bytes:
+        session = self._sessions.get(writer)
+        if session is None or session.queue is None:
+            return encode_error("ERR DISCARD without MULTI")
+        self._sessions.pop(writer, None)
+        return encode_simple_string("OK")
+
+    def _handle_watch(self, command: Command, writer) -> bytes:
+        if not command.args:
+            return encode_error("ERR wrong number of arguments for 'WATCH' command")
+        session = self._session(writer)
+        if session.queue is not None:
+            return encode_error("ERR WATCH inside MULTI is not allowed")
+        for key in command.args:
+            session.watch.setdefault(key, self._store.version(key))
+        return encode_simple_string("OK")
+
+    def _handle_unwatch(self, command: Command, writer) -> bytes:
+        session = self._sessions.get(writer)
+        if session is not None:
+            session.watch.clear()
+        return encode_simple_string("OK")
+
+    async def _handle_exec(self, command: Command, writer) -> bytes:
+        session = self._sessions.pop(writer, None)
+        if session is None or session.queue is None:
+            return encode_error("ERR EXEC without MULTI")
+        if session.error:
+            return encode_error("EXECABORT Transaction discarded because of previous errors.")
+        if self._txn is None:
+            return encode_error("ERR transactions are not enabled on this node")
+        refusal = self._write_refusal()
+        if refusal is not None:
+            return refusal
+        if not session.queue:
+            return encode_array([])
+        from miniredis.txn.manager import TxnUncertain
+
+        try:
+            outcome = await self._txn.execute(session.queue, session.watch)
+        except TxnUncertain as exc:
+            return encode_error(f"UNCERTAIN {exc}")
+        if outcome["decision"] == "COMMIT":
+            return encode_array([
+                encode_simple_string("OK") if op == "SET" else encode_integer(result)
+                for (op, _, _), result in zip(session.queue, outcome["results"])
+            ])
+        if outcome["decision"] == "UNKNOWN":
+            return encode_error(f"UNCERTAIN transaction {outcome['txid']}: {outcome['reason']}")
+        return encode_error(f"ERR transaction {outcome['txid']} aborted: {outcome['reason']}")
+
+    async def _handle_txstatus(self, command: Command, writer) -> bytes:
+        if len(command.args) > 1:
+            return encode_error("ERR wrong number of arguments for 'TXSTATUS' command")
+        if self._txn is None:
+            return encode_error("ERR transactions are not enabled on this node")
+        if command.args:
+            body = await self._txn.status(command.args[0].decode("utf-8", errors="replace"))
+        else:
+            body = self._txn.report()
+        return encode_bulk_string(json.dumps(body).encode("utf-8"))

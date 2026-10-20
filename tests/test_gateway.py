@@ -114,3 +114,13 @@ async def test_unavailable_cluster_returns_503() -> None:
     finally:
         server.close()
         await server.wait_closed()
+
+
+async def test_members_endpoint(gateway) -> None:
+    _, port = gateway
+    status, body = await http(port, "GET", "/members")
+    assert status == 200 and body["config_epoch"] == 0 and body["majority"] == 2
+    assert {m["node_id"]: m["voter"] for m in body["members"]} == {"node-a": True, "node-b": True, "node-c": True}
+    assert all(m["status"] in ("ALIVE", "UNKNOWN") for m in body["members"])
+    status, html = await http(port, "GET", "/")
+    assert 'fetch("/members"' in html

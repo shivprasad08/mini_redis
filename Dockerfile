@@ -19,6 +19,8 @@ RUN python -m grpc_tools.protoc \
     src/miniredis/election/proto/election.proto \
     src/miniredis/health/proto/health.proto \
     src/miniredis/mutex/proto/mutex.proto \
+    src/miniredis/membership/proto/membership.proto \
+    src/miniredis/txn/proto/txn.proto \
     src/miniredis/replication/proto/replication.proto \
     src/miniredis/time_sync/proto/time.proto
 

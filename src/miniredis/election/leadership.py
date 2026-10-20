@@ -213,6 +213,52 @@ class LeadershipMixin:
     _state_syncer: Optional[StateSyncer] = None
     _leadership_listener: Optional[Callable[[], None]] = None
     _links: Optional[Any] = None  # LinkManager: FIFO links used by replicators (M17)
+    # Committed voter ids (membership config). None: every configured peer votes.
+    _voter_ids: Optional[set[str]] = None
+
+    def is_voter(self, node_id: str) -> bool:
+        return self._voter_ids is None or node_id in self._voter_ids
+
+    def voter_peer_ids(self) -> list[str]:
+        return [pid for pid in self._peers if self.is_voter(pid)]  # type: ignore[attr-defined]
+
+    def update_membership(self, peers: Mapping[str, Any], voter_ids: set[str]) -> None:
+        """Adopt a committed voter configuration: peers to talk to, who votes,
+        and the majority size. Gossip status never reaches this method."""
+        from miniredis.election.proto import election_pb2_grpc
+        from miniredis.health.proto import health_pb2_grpc
+
+        peers = {pid: p for pid, p in peers.items() if pid != self._node_id}  # type: ignore[attr-defined]
+        for pid in [pid for pid in self._channels if pid not in peers]:  # type: ignore[attr-defined]
+            channel = self._channels.pop(pid)  # type: ignore[attr-defined]
+            self._stubs.pop(pid, None)  # type: ignore[attr-defined]
+            getattr(self, "_health_stubs", {}).pop(pid, None)
+            asyncio.ensure_future(channel.close())
+        for pid, peer in peers.items():
+            if pid not in self._channels:  # type: ignore[attr-defined]
+                channel = open_peer_channel(peer.grpc_address)
+                self._channels[pid] = channel  # type: ignore[attr-defined]
+                self._stubs[pid] = election_pb2_grpc.ElectionServiceStub(channel)  # type: ignore[attr-defined]
+                if hasattr(self, "_health_stubs"):
+                    self._health_stubs[pid] = health_pb2_grpc.HealthServiceStub(channel)
+        self._peers = dict(peers)
+        self._voter_ids = set(voter_ids)
+        self._total_cluster_size = max(1, len(voter_ids))
+        replicator = self._dispatcher.replicator  # type: ignore[attr-defined]
+        if replicator is not None and self._role == "primary":  # type: ignore[attr-defined]
+            replicator.update_targets(
+                [p.grpc_address for p in peers.values()],
+                {p.grpc_address for pid, p in peers.items() if pid in voter_ids},
+                self._total_cluster_size,
+                {p.grpc_address: pid for pid, p in peers.items()},
+                self._links,
+            )
+
+    def replica_targets_for_promotion(self) -> tuple[list[str], set[str], dict[str, str]]:
+        peers = {pid: p for pid, p in self._peers.items() if pid != self._node_id}  # type: ignore[attr-defined]
+        targets = [p.grpc_address for p in peers.values()]
+        voters = {p.grpc_address for pid, p in peers.items() if self.is_voter(pid)}
+        return targets, voters, {p.grpc_address: pid for pid, p in peers.items()}
     _step_down_task: Optional["asyncio.Task[None]"] = None
 
     def attach_state_syncer(self, state_syncer: Optional[StateSyncer]) -> None:
@@ -432,8 +478,16 @@ class LeadershipReconciler:
             self._rpc_filter,
         )
 
+    def update_membership(self, peers: Mapping[str, Any], voter_ids: set[str]) -> None:
+        self._peers = {pid: p for pid, p in peers.items() if pid != self._node_id}
+        self._voter_ids = set(voter_ids)
+        self._total_cluster_size = max(1, len(voter_ids))
+
     def _has_majority(self, view: ClusterView) -> bool:
-        return 1 + len(view.responses) >= majority_count(self._total_cluster_size)
+        voters = getattr(self, "_voter_ids", None)
+        reachable = [pid for pid in view.responses if voters is None or pid in voters]
+        me = 1 if voters is None or self._node_id in voters else 0
+        return me + len(reachable) >= majority_count(self._total_cluster_size)
 
     def _reset_counters(self) -> None:
         self._leaderless_checks = 0

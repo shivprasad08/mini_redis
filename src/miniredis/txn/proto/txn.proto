@@ -1,0 +1,80 @@
+syntax = "proto3";
+
+package miniredis.txn;
+
+// Two-phase commit between the primary (coordinator) and every member of the
+// committed configuration (participants).
+service TxnService {
+  rpc Prepare (PrepareRequest) returns (Vote);
+  rpc Decide (DecideRequest) returns (DecideAck);
+  rpc Query (QueryRequest) returns (TxnInfo);
+  rpc ListInDoubt (ListRequest) returns (TxnList);
+}
+
+message TxnOp {
+  string op = 1;      // SET | DEL
+  bytes key = 2;
+  bytes value = 3;
+}
+
+message PrepareRequest {
+  string txid = 1;
+  string coordinator_id = 2;
+  uint64 epoch = 3;   // coordinator's election epoch
+  repeated TxnOp ops = 4;
+  repeated string participants = 5;
+  uint64 lamport_timestamp = 6;
+}
+
+message Vote {
+  bool yes = 1;
+  string reason = 2;
+  string node_id = 3;
+  uint64 lamport_timestamp = 4;
+}
+
+message DecideRequest {
+  string txid = 1;
+  string decision = 2;  // COMMIT | ABORT
+  uint64 epoch = 3;     // sender's election epoch (fencing)
+  string reason = 4;
+  string sender_id = 5;
+  uint64 lamport_timestamp = 6;
+}
+
+message DecideAck {
+  bool ok = 1;
+  string state = 2;
+  uint64 lamport_timestamp = 3;
+}
+
+message QueryRequest {
+  string txid = 1;
+  uint64 epoch = 2;
+  string requester_id = 3;
+  bool resolve = 4;     // a new primary terminating the transaction: fences its old coordinator
+  uint64 lamport_timestamp = 5;
+}
+
+message TxnInfo {
+  string txid = 1;
+  string state = 2;     // UNKNOWN | PREPARED | COMMITTED | ABORTED
+  string coordinator_id = 3;
+  uint64 epoch = 4;
+  repeated TxnOp ops = 5;
+  repeated string participants = 6;
+  string reason = 7;
+  string node_id = 8;
+  bool applied = 9;
+  uint64 lamport_timestamp = 10;
+}
+
+message ListRequest {
+  string requester_id = 1;
+  uint64 lamport_timestamp = 2;
+}
+
+message TxnList {
+  repeated TxnInfo txns = 1;
+  uint64 lamport_timestamp = 2;
+}

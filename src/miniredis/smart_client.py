@@ -18,6 +18,12 @@ Retry rules (``max_attempts`` total tries, exponential backoff):
   server has no request-id deduplication, so the client raises
   ``UncertainWriteError`` instead of re-sending (a retry could apply the
   write twice or overwrite a newer value).
+* **Transactions** (``transaction``: WATCH/MULTI/ops/EXEC on one connection)
+  follow the write rules: retried elsewhere only if EXEC was definitely not
+  executed (connection refused, or "not primary"/"minority" before any 2PC
+  round, and no WATCH keys — a WATCH is only meaningful on the node it was
+  taken on). A lost connection after EXEC was sent, or an ``UNCERTAIN`` reply,
+  raises ``UncertainWriteError``; an abort is returned with its reason.
 """
 
 from __future__ import annotations
@@ -97,6 +103,30 @@ class SmartClient:
         finally:
             writer.close()
 
+    async def _call_many(self, address: str, commands: list[list[bytes]]) -> list[Any]:
+        """Pipeline several commands on one connection (MULTI/EXEC needs that)."""
+        host, port = address.rsplit(":", 1)
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, int(port)), self.timeout)
+        except (OSError, asyncio.TimeoutError) as exc:
+            raise _NotApplied(f"cannot connect to {address}: {exc!r}") from None
+        try:
+            writer.write(b"".join(encode_array([encode_bulk_string(a) for a in cmd]) for cmd in commands))
+            await writer.drain()
+            parser, replies = CommandParser(), []
+            while len(replies) < len(commands):
+                reply = parser.try_parse_response()
+                if reply is not CommandParser._INCOMPLETE:
+                    replies.append(reply)
+                    continue
+                chunk = await asyncio.wait_for(reader.read(65536), self.timeout)
+                if not chunk:
+                    raise ConnectionError(f"{address} closed the connection before replying")
+                parser.feed(chunk)
+            return replies
+        finally:
+            writer.close()
+
     async def role(self, address: str) -> Optional[dict[str, Any]]:
         try:
             reply = await self._call(address, b"ROLE")
@@ -110,7 +140,29 @@ class SmartClient:
 
     # ── discovery ────────────────────────────────────────────────────
 
+    async def members(self) -> Optional[dict[str, Any]]:
+        """MEMBERS from the first reachable node (gossip view + voter config)."""
+        for address in self.nodes:
+            try:
+                reply = await self._call(address, b"MEMBERS")
+            except (_NotApplied, OSError, asyncio.TimeoutError):
+                continue
+            if isinstance(reply, bytes):
+                return json.loads(reply)
+        return None
+
+    async def refresh_members(self) -> None:
+        """Add members learned through gossip; the configured nodes stay as bootstrap."""
+        report = await self.members()
+        if report is None:
+            return
+        for member in report["members"]:
+            address = member.get("tcp_address")
+            if address and member.get("status") not in ("LEFT", "DEAD") and address not in self.nodes:
+                self.nodes.append(address)
+
     async def discover(self) -> str:
+        await self.refresh_members()
         roles = await asyncio.gather(*(self.role(a) for a in self.nodes))
         primaries = [r for r in roles if r and r.get("role") == "primary" and r.get("accepts_writes")]
         if not primaries:
@@ -124,6 +176,7 @@ class SmartClient:
 
     async def status(self) -> dict[str, Any]:
         """Per-node role, health and replication lag (used by the M25 gateway)."""
+        await self.refresh_members()
         roles = await asyncio.gather(*(self.role(a) for a in self.nodes))
         primary = max(
             (r for r in roles if r and r.get("role") == "primary" and r.get("accepts_writes")),
@@ -194,3 +247,60 @@ class SmartClient:
 
     async def delete(self, key: str | bytes) -> int:
         return await self.execute(b"DEL", key, write=True)
+
+    async def transaction(
+        self, ops: Sequence[tuple[str, ...]], watch: Sequence[str] = ()
+    ) -> dict[str, Any]:
+        """Atomic multi-key SET/DEL through 2PC. Returns
+        ``{"committed": True, "results": [...]}`` or ``{"committed": False, "reason": ...}``."""
+        commands: list[list[bytes]] = []
+        if watch:
+            commands.append([b"WATCH", *[w.encode() if isinstance(w, str) else w for w in watch]])
+        commands.append([b"MULTI"])
+        for op in ops:
+            commands.append([a if isinstance(a, bytes) else str(a).encode() for a in op])
+        commands.append([b"EXEC"])
+        last: Optional[Exception] = None
+        for attempt in range(self.max_attempts):
+            if attempt:
+                await asyncio.sleep(min(self.backoff * 2 ** (attempt - 1), 2.0))
+            try:
+                address = self.primary or await self.discover()
+            except ClusterUnavailableError as exc:
+                last = exc
+                continue
+            try:
+                replies = await self._call_many(address, commands)
+            except _NotApplied as exc:
+                last, self.primary = exc, None
+                self.rediscoveries += 1
+                continue
+            except (OSError, asyncio.TimeoutError) as exc:
+                self.primary = None
+                raise UncertainWriteError(
+                    f"EXEC sent to {address} but no reply ({exc!r}); transaction outcome unknown, not retried"
+                ) from None
+            queued = replies[:-1]
+            bad = next((r for r in queued if isinstance(r, ErrorReply)), None)
+            if bad is not None:
+                raise CommandError(bad.message)
+            result = replies[-1]
+            if isinstance(result, ErrorReply):
+                message = result.message
+                if message.startswith("UNCERTAIN"):
+                    raise UncertainWriteError(message)
+                if "aborted:" in message:
+                    txid = message.split("transaction ", 1)[1].split(" ", 1)[0] if "transaction " in message else None
+                    return {"committed": False, "txid": txid, "reason": message.split("aborted: ", 1)[1]}
+                if not watch and any(marker in message for marker in _RETRYABLE_ERRORS):
+                    last, self.primary = CommandError(message), None
+                    self.rediscoveries += 1
+                    continue
+                raise CommandError(message)
+            return {"committed": True, "results": result}
+        raise ClusterUnavailableError(f"gave up after {self.max_attempts} attempts: {last}")
+
+    async def txstatus(self, txid: Optional[str] = None) -> dict[str, Any]:
+        """TXSTATUS from the primary (metrics and recent transactions, or one txid)."""
+        reply = await self.execute(*([b"TXSTATUS"] + ([txid] if txid else [])), write=False)
+        return json.loads(reply)

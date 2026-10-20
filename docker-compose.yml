@@ -136,6 +136,44 @@ services:
       start_period: 2s
     restart: on-failure
 
+  # Optional 4th node: joins the running cluster with --seed only (no --peer):
+  # learner -> catches up -> promoted to voter. Not started by `docker compose up`.
+  #   docker compose --profile extra up -d node-d
+  node-d:
+    profiles: ["extra"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: miniredis-node-d
+    hostname: node-d
+    command: >
+      --role replica
+      --node-id node-d
+      --host 0.0.0.0
+      --port 6380
+      --grpc-port 6381
+      --seed node-a:6381
+      --seed node-b:6381
+      --seed node-c:6381
+      --write-mode ${WRITE_MODE:-async}
+      --mutex-algo ${MUTEX_ALGO:-ricart-agrawala}
+      --election-algo ${ELECTION_ALGO:-bully}
+      --data-dir /data
+      --fsync ${FSYNC_POLICY:-always}
+    volumes:
+      - node-d-data:/data
+    ports:
+      - "${NODE_D_PORT:-6383}:6380"
+    networks:
+      - miniredis-net
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import socket; s = socket.create_connection((\"127.0.0.1\", 6380), timeout=2); s.sendall(b\"*1\\r\\n$$4\\r\\nPING\\r\\n\"); resp = s.recv(1024); assert b\"+PONG\" in resp; s.close()'"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 2s
+    restart: on-failure
+
   # M25: HTTP gateway + dashboard (smart client to the three nodes).
   gateway:
     build:
@@ -167,3 +205,4 @@ volumes:
   node-a-data:
   node-b-data:
   node-c-data:
+  node-d-data:

@@ -8,6 +8,7 @@ from typing import Optional
 
 import grpc
 
+from miniredis.peer_channel import open_peer_channel
 from miniredis.logical_clock import LamportClock, log_lamport_event
 from miniredis.time_sync.clock import SyncSample, SynchronizedClock
 from miniredis.time_sync.proto import time_pb2, time_pb2_grpc
@@ -68,7 +69,7 @@ class TimeSynchronizer:
         self._interval_seconds = interval_seconds
         self._timeout_seconds = timeout_seconds
         self._lamport_clock = lamport_clock or LamportClock()
-        self._channel = grpc.aio.insecure_channel(peer_address)
+        self._channel = open_peer_channel(peer_address)
         self._stub = time_pb2_grpc.TimeServiceStub(self._channel)
         self._task: Optional[asyncio.Task[None]] = None
         self._stop_event = asyncio.Event()
@@ -86,7 +87,7 @@ class TimeSynchronizer:
             return
         old_channel = self._channel
         self._peer_address = peer_address
-        self._channel = grpc.aio.insecure_channel(peer_address)
+        self._channel = open_peer_channel(peer_address)
         self._stub = time_pb2_grpc.TimeServiceStub(self._channel)
         await old_channel.close()
 

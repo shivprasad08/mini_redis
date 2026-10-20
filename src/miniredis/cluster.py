@@ -94,6 +94,20 @@ class ClusterMajorityMonitor:
         self._stop_event = asyncio.Event()
         self._callbacks: list[StateChangeCallback] = []
 
+    def update_peers(self, peer_health_addresses: Mapping[str, str], total_cluster_size: int, voter: bool = True) -> None:
+        """Adopt a committed voter configuration (voters only; learners never count)."""
+        wanted = {pid: a for pid, a in peer_health_addresses.items() if pid != self._node_id}
+        for pid in [pid for pid in self._stubs if pid not in wanted or wanted[pid] != self._peer_health_addresses.get(pid)]:
+            self._stubs.pop(pid)
+        for pid, address in wanted.items():
+            if pid not in self._stubs:
+                channel = open_peer_channel(address)
+                self._channels.append(channel)
+                self._stubs[pid] = health_pb2_grpc.HealthServiceStub(channel)
+        self._peer_health_addresses = dict(wanted)
+        self._total_cluster_size = max(1, total_cluster_size)
+        self._self_votes = 1 if voter else 0
+
     @property
     def state(self) -> MajorityState:
         return self._state
@@ -138,7 +152,7 @@ class ClusterMajorityMonitor:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        has_majority = (reachable_peers + 1) >= majority_count(self._total_cluster_size)
+        has_majority = (reachable_peers + getattr(self, "_self_votes", 1)) >= majority_count(self._total_cluster_size)
         await self._set_state("majority" if has_majority else "minority")
         return has_majority
 

@@ -73,6 +73,30 @@ class PeerLink:
         self._task: Optional[asyncio.Task[None]] = None
         self._next_seq = 0
         self._closed = False
+        self._healthy = True  # outcome of the last send
+        self._progress = asyncio.Event()  # set whenever a send completes
+
+    async def wait_for_capacity(self, limit: int, timeout_seconds: float) -> None:
+        """Flow control: wait (bounded) until at most *limit* messages are queued.
+
+        A stop-and-wait link delivers one message per round trip, so a sender
+        that is acknowledged locally (async replication) can otherwise queue
+        writes without bound: replica lag, memory and the delay of anything
+        queued behind them (e.g. snapshot markers) grow without limit. Never
+        waits on a peer whose last send failed, so a dead replica cannot stall
+        the sender; never waits longer than *timeout_seconds*.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        while self._queue.qsize() > limit and self._healthy and not self._closed:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            self._progress.clear()
+            try:
+                await asyncio.wait_for(self._progress.wait(), remaining)
+            except asyncio.TimeoutError:
+                return
 
     @property
     def backlog(self) -> int:
@@ -120,11 +144,14 @@ class PeerLink:
                     item.future.cancel()
                 raise
             except Exception as exc:  # delivered to the submitter, never raised here
+                self._healthy = False
                 if not item.future.done():
                     item.future.set_exception(exc)
             else:
+                self._healthy = True
                 if not item.future.done():
                     item.future.set_result(response)
+            self._progress.set()
 
     async def _send(self, item: _Outbound) -> Any:
         if self._rpc_filter is not None and not self._rpc_filter(item.rpc_name, self.address):
@@ -172,11 +199,20 @@ class LinkManager:
         self.node_id = node_id
         # A fresh incarnation per process start resets receivers' ordering state.
         self.incarnation = uuid.uuid4().hex
+        self._rpc_filter = rpc_filter
         self._by_peer = {
             peer_id: PeerLink(node_id, peer_id, peer.grpc_address, self.incarnation, rpc_filter)
             for peer_id, peer in peers.items()
             if peer_id != node_id
         }
+
+    def ensure(self, peer_id: str, address: str, rpc_filter: Optional[RpcFilter] = None) -> PeerLink:
+        """Add a link for a member that joined (membership change)."""
+        link = self._by_peer.get(peer_id)
+        if link is None or link.address != address:
+            link = PeerLink(self.node_id, peer_id, address, self.incarnation, rpc_filter or self._rpc_filter)
+            self._by_peer[peer_id] = link
+        return link
 
     def get(self, peer_id: str) -> Optional[PeerLink]:
         return self._by_peer.get(peer_id)

@@ -326,6 +326,24 @@ def main() -> None:
         help="Group-commit window for 'batch' (default 2) or fsync period for 'interval' (default 1000)",
     )
     parser.add_argument(
+        "--seed",
+        action="append",
+        default=[],
+        help="gRPC address (host:port) of a running member; with no --peer the node joins as a learner and is then promoted to voter",
+    )
+    parser.add_argument("--gossip-interval-ms", type=int, default=1000, help="SWIM gossip probe interval")
+    parser.add_argument("--suspicion-timeout-ms", type=int, default=5000, help="SUSPECT -> DEAD after this long")
+    parser.add_argument(
+        "--txn-timeout-ms", type=int, default=2000,
+        help="2PC: every participant must vote within this time, otherwise the transaction aborts",
+    )
+    parser.add_argument(
+        "--advertise-host",
+        type=str,
+        default=None,
+        help="host other members use to reach this node (default: --host, or the hostname when binding 0.0.0.0)",
+    )
+    parser.add_argument(
         "--snapshot-timeout-ms",
         type=int,
         default=5000,
@@ -374,6 +392,11 @@ def main() -> None:
                 fsync_policy=args.fsync,
                 fsync_interval_ms=args.fsync_interval_ms,
                 snapshot_timeout_ms=args.snapshot_timeout_ms,
+                seeds=list(args.seed),
+                gossip_interval_ms=args.gossip_interval_ms,
+                suspicion_timeout_ms=args.suspicion_timeout_ms,
+                advertise_host=args.advertise_host,
+                txn_timeout_ms=args.txn_timeout_ms,
             )
         )
         await node.start()

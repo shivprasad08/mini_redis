@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package miniredis.membership;
+
+// SWIM-style gossip plus voter-configuration changes.
+service MembershipService {
+  rpc Ping (GossipPing) returns (GossipAck);
+  rpc PingReq (PingRequest) returns (GossipAck);
+  rpc GetConfig (ConfigQuery) returns (ConfigMsg);
+  rpc ProposeChange (ChangeRequest) returns (ChangeReply);
+  rpc ApplyConfig (ConfigMsg) returns (ConfigAck);
+}
+
+message MemberState {
+  string node_id = 1;
+  string grpc_address = 2;
+  string tcp_address = 3;
+  string status = 4;        // ALIVE | SUSPECT | DEAD | LEFT
+  uint64 incarnation = 5;
+}
+
+message GossipPing {
+  MemberState sender = 1;
+  repeated MemberState updates = 2;
+  uint64 config_epoch = 3;
+  uint64 lamport_timestamp = 4;
+  uint64 config_term = 5;    // with config_epoch: the sender's configuration version
+}
+
+message GossipAck {
+  MemberState responder = 1;
+  repeated MemberState updates = 2;
+  uint64 config_epoch = 3;
+  bool ok = 4;
+  uint64 lamport_timestamp = 5;
+  uint64 config_term = 6;
+}
+
+message PingRequest {
+  MemberState sender = 1;
+  string target_id = 2;
+  string target_address = 3;
+  repeated MemberState updates = 4;
+  uint64 lamport_timestamp = 5;
+}
+
+message ConfigMember {
+  string node_id = 1;
+  string grpc_address = 2;
+  string tcp_address = 3;
+}
+
+message ConfigMsg {
+  uint64 epoch = 1;
+  repeated ConfigMember voters = 2;
+  repeated ConfigMember learners = 3;
+  string phase = 4;          // "" (query reply) | PREPARE | COMMIT | ABORT | QUERY
+  string leader_id = 5;
+  uint64 lamport_timestamp = 6;
+  uint64 term = 7;           // election epoch of the leader that created this configuration
+  uint64 leader_term = 8;    // election epoch of the sender (PREPARE/COMMIT/ABORT/QUERY)
+}
+
+message ConfigQuery {
+  string requester_id = 1;
+  uint64 lamport_timestamp = 2;
+}
+
+message ChangeRequest {
+  string action = 1;         // ADD_LEARNER | PROMOTE | REMOVE
+  ConfigMember member = 2;
+  uint64 lamport_timestamp = 3;
+}
+
+message ChangeReply {
+  bool ok = 1;
+  string error = 2;
+  ConfigMsg config = 3;
+  string leader_hint = 4;
+  uint64 lamport_timestamp = 5;
+}
+
+message ConfigAck {
+  bool ok = 1;
+  uint64 epoch = 2;
+  uint64 lamport_timestamp = 3;
+  ConfigMsg committed = 4;   // QUERY reply: this member's committed configuration
+  ConfigMsg pending = 5;     // QUERY reply: its prepared, not yet committed one
+  bool has_pending = 6;
+  uint64 promised_term = 7;  // highest leader term this member has promised to
+}

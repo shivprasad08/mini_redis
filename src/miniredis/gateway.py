@@ -8,6 +8,11 @@ Endpoints (JSON):
 * ``GET /kv/{key}``  → 200 ``{"key", "value"}`` | 404 missing key
 * ``PUT /kv/{key}``  body ``{"value": "<string>", "ttl": <optional positive int seconds>}``
                      → 200 ``{"key", "stored": true}``
+* ``GET /members``   → 200 gossip members (ALIVE/SUSPECT/DEAD/LEFT), voter/learner, config epoch
+* ``POST /txn``      body ``{"ops": [{"op": "SET", "key", "value"} | {"op": "DEL", "key"}],
+                     "watch": [optional keys]}`` → 200 ``{"committed": true, "results"}`` |
+                     409 ``{"committed": false, "txid", "reason"}`` (2PC abort) | 504 outcome unknown
+* ``GET /txns``      → 200 transaction metrics and recent transactions (TXSTATUS on the primary)
 * ``GET /status``    → 200 primary, per-node role, health, epoch and replication lag
                      (503 body is the same JSON when no primary is available)
 * ``GET /``          → dashboard (HTML, polls /status every 2 s)
@@ -87,10 +92,24 @@ class Gateway:
 
         if path == "/":
             return (200, "text/html; charset=utf-8", DASHBOARD.encode()) if method == "GET" else _json(405, {"error": "use GET"})
+        if path == "/members":  # gossip membership + committed voter configuration
+            if method != "GET":
+                return _json(405, {"error": "use GET"})
+            report = await self.client.members()
+            return _json(200, report) if report is not None else _json(503, {"error": "no node reachable"})
         if path == "/verify":  # M20: VERIFY on every node (read-only)
             return await self._verify() if method == "GET" else _json(405, {"error": "use GET"})
         if path == "/snapshot":  # M17: a real Chandy-Lamport snapshot (records, never modifies)
             return await self._snapshot() if method == "POST" else _json(405, {"error": "use POST"})
+        if path == "/txn":  # 2PC multi-key transaction
+            return await self._txn(reader, headers) if method == "POST" else _json(405, {"error": "use POST"})
+        if path == "/txns":
+            if method != "GET":
+                return _json(405, {"error": "use GET"})
+            try:
+                return _json(200, await self.client.txstatus())
+            except (ClusterUnavailableError, CommandError) as exc:
+                return _json(503, {"error": str(exc)})
         if path == "/status":
             if method != "GET":
                 return _json(405, {"error": "use GET"})
@@ -128,6 +147,49 @@ class Gateway:
         except CommandError as exc:
             return _json(502, {"error": exc.args[0]})
         return 200, "application/json", reply
+
+    async def _txn(self, reader: asyncio.StreamReader, headers: dict[str, str]) -> tuple[int, str, bytes]:
+        if "content-length" not in headers:
+            return _json(411, {"error": "Content-Length required"})
+        try:
+            length = int(headers["content-length"])
+        except ValueError:
+            return _json(400, {"error": "invalid Content-Length"})
+        if length > MAX_BODY:
+            return _json(413, {"error": f"body larger than {MAX_BODY} bytes"})
+        try:
+            payload = json.loads(await reader.readexactly(length))
+        except (ValueError, asyncio.IncompleteReadError):
+            return _json(400, {"error": "body must be JSON: {\"ops\": [...], \"watch\": [...]}"})
+        if not isinstance(payload, dict) or set(payload) - {"ops", "watch"}:
+            return _json(400, {"error": "body may only contain \"ops\" and \"watch\""})
+        ops, watch = payload.get("ops"), payload.get("watch", [])
+        if not isinstance(ops, list) or not 1 <= len(ops) <= 64:
+            return _json(400, {"error": "\"ops\" must be a list of 1-64 operations"})
+        if not isinstance(watch, list) or not all(isinstance(k, str) and 0 < len(k) <= MAX_KEY for k in watch):
+            return _json(400, {"error": "\"watch\" must be a list of keys"})
+        commands: list[tuple[str, ...]] = []
+        for op in ops:
+            if not isinstance(op, dict) or not isinstance(op.get("key"), str) or not 0 < len(op["key"]) <= MAX_KEY:
+                return _json(400, {"error": "every op needs a \"key\" string"})
+            if op.get("op") == "SET" and isinstance(op.get("value"), str) and set(op) == {"op", "key", "value"}:
+                commands.append(("SET", op["key"], op["value"]))
+            elif op.get("op") == "DEL" and set(op) == {"op", "key"}:
+                commands.append(("DEL", op["key"]))
+            else:
+                return _json(400, {"error": "ops must be {\"op\": \"SET\", \"key\", \"value\"} or {\"op\": \"DEL\", \"key\"}"})
+        try:
+            outcome = await self.client.transaction(commands, watch=watch)
+        except UncertainWriteError as exc:
+            return _json(504, {"error": str(exc), "outcome": "unknown"})
+        except ClusterUnavailableError as exc:
+            return _json(503, {"error": str(exc)})
+        except CommandError as exc:
+            return _json(400, {"error": str(exc)})
+        if outcome["committed"]:
+            results = ["OK" if r == "OK" else r for r in outcome["results"]]
+            return _json(200, {"committed": True, "decision": "COMMIT", "results": results, "primary": self.client.primary})
+        return _json(409, {"committed": False, "decision": "ABORT", "txid": outcome.get("txid"), "reason": outcome["reason"]})
 
     async def _get(self, key: str) -> tuple[int, str, bytes]:
         try:

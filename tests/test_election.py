@@ -23,6 +23,7 @@ from miniredis.replication.replicator import ReplicaServicer
 from miniredis.replication.proto import replication_pb2_grpc
 from miniredis.server import run_server
 from miniredis.storage import Store
+from tests.conftest import free_topology
 
 
 def _make_command(*args: bytes) -> bytes:
@@ -178,11 +179,11 @@ async def _start_node(
 
 @pytest.mark.asyncio
 async def test_primary_death_triggers_highest_priority_replacement() -> None:
-    topology = {
+    topology = free_topology({
         "node-a": ("127.0.0.1:41001", "127.0.0.1:31001"),
         "node-b": ("127.0.0.1:41002", "127.0.0.1:31002"),
         "node-c": ("127.0.0.1:41003", "127.0.0.1:31003"),
-    }
+    })
     peers = _peer_map(topology)
 
     primary = await _start_node(
@@ -240,11 +241,11 @@ async def test_primary_death_triggers_highest_priority_replacement() -> None:
 
 @pytest.mark.asyncio
 async def test_concurrent_elections_converge_on_one_winner() -> None:
-    topology = {
+    topology = free_topology({
         "node-a": ("127.0.0.1:42001", "127.0.0.1:46001"),
         "node-b": ("127.0.0.1:42002", "127.0.0.1:46002"),
         "node-c": ("127.0.0.1:42003", "127.0.0.1:46003"),
-    }
+    })
     peers = _peer_map(topology)
 
     primary = await _start_node(
@@ -296,12 +297,12 @@ async def test_concurrent_elections_converge_on_one_winner() -> None:
 
 @pytest.mark.asyncio
 async def test_late_rejoin_does_not_self_promote_from_stale_state() -> None:
-    topology = {
+    topology = free_topology({
         "node-a": ("127.0.0.1:43001", "127.0.0.1:47001"),
         "node-b": ("127.0.0.1:43002", "127.0.0.1:47002"),
         "node-c": ("127.0.0.1:43003", "127.0.0.1:47003"),
         "node-d": ("127.0.0.1:43004", "127.0.0.1:47004"),
-    }
+    })
     # node-d hasn't joined the cluster yet at election time — only a/b/c
     # form the real cluster whose majority math must be satisfied.
     core_topology = {k: v for k, v in topology.items() if k != "node-d"}

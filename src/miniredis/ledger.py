@@ -15,6 +15,16 @@ One JSON object per line, terminated by ``\\n``. Two kinds:
      "key":<b64>,"value":<b64>,"ttl":<int>,"deadline_ms":<int>,
      "token":<fencing token or "">,"prev":<hex>,"hash":<hex>}
 
+``op`` with ``"op":"TXN"`` is one committed 2PC transaction: ``key`` is the
+txid and ``value`` the JSON list of its SET/DEL operations, applied together.
+
+``txn`` — a two-phase-commit participant/coordinator record (not a replicated
+write; it does not take part in the epoch/sequence ordering)::
+
+    {"v":1,"kind":"txn","phase":"PREPARE"|"COMMIT"|"ABORT","txid":<str>,
+     "coordinator":<node id>,"txepoch":<int>,"participants":[...],
+     "ops":<b64 JSON ops or "">,"reason":<str>,"prev":<hex>,"hash":<hex>}
+
 ``checkpoint`` — a leader snapshot installed by a recovering replica::
 
     {"v":1,"kind":"checkpoint","epoch":E,"seq":S,"digest":<history digest>,
@@ -89,7 +99,7 @@ GENESIS_HASH = hashlib.sha256(b"miniredis-ledger:v1:genesis").hexdigest()
 FSYNC_POLICIES = ("always", "batch", "interval")
 DEFAULT_INTERVAL_MS = {"always": 0, "batch": 2, "interval": 1000}
 LEDGER_FILE = "ledger.jsonl"
-OPS = ("SET", "DEL", "EXPIRE")
+OPS = ("SET", "DEL", "EXPIRE", "TXN")
 
 
 class LedgerError(Exception):
@@ -152,6 +162,8 @@ class ChainState:
 
 _OP_FIELDS = {"v", "kind", "epoch", "seq", "op", "key", "value", "ttl", "deadline_ms", "token", "prev"}
 _CHECKPOINT_FIELDS = {"v", "kind", "epoch", "seq", "digest", "adopt", "items", "watermarks", "prev"}
+_TXN_FIELDS = {"v", "kind", "phase", "txid", "coordinator", "txepoch", "participants", "ops", "reason", "prev"}
+TXN_PHASES = ("PREPARE", "COMMIT", "ABORT")
 
 
 def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
@@ -163,6 +175,8 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
     if payload.get("v") != FORMAT_VERSION:
         raise LedgerCorruptionError(line_no, f"unsupported format version {payload.get('v')!r}")
     kind = payload.get("kind")
+    if kind == "txn":
+        return _check_txn_record(state, line_no, payload, claimed)
     expected_fields = _OP_FIELDS if kind == "op" else _CHECKPOINT_FIELDS if kind == "checkpoint" else None
     if expected_fields is None:
         raise LedgerCorruptionError(line_no, f"unknown record kind {kind!r}")
@@ -201,6 +215,25 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
             raise LedgerCorruptionError(line_no, f"checkpoint moves back to epoch {epoch} < {state.epoch}")
         state.head = payload["adopt"] or claimed
     state.epoch, state.seq = epoch, seq
+    state.records += 1
+    return LedgerRecord(payload, claimed)
+
+
+def _check_txn_record(state: ChainState, line_no: int, payload: dict[str, Any], claimed: str) -> LedgerRecord:
+    """2PC records are hash-chained like every record but leave epoch/seq alone."""
+    if set(payload) != _TXN_FIELDS:
+        raise LedgerCorruptionError(line_no, f"fields {sorted(payload)} do not match a txn record")
+    if record_hash(payload) != claimed:
+        raise LedgerCorruptionError(line_no, "hash does not match record content (modified record)")
+    if payload["prev"] != state.head:
+        raise LedgerCorruptionError(line_no, "previous-hash link broken (record removed, inserted or reordered)")
+    if payload["phase"] not in TXN_PHASES or not isinstance(payload["txid"], str):
+        raise LedgerCorruptionError(line_no, f"invalid txn record phase {payload['phase']!r}")
+    try:
+        unb64(payload["ops"])
+    except (ValueError, TypeError) as exc:
+        raise LedgerCorruptionError(line_no, f"invalid base64 payload: {exc}") from None
+    state.head = claimed
     state.records += 1
     return LedgerRecord(payload, claimed)
 
@@ -450,6 +483,32 @@ class WriteLedger:
         }
         return self._append(payload)
 
+    def append_txn(
+        self,
+        *,
+        phase: str,
+        txid: str,
+        coordinator: str,
+        txepoch: int,
+        participants: list[str],
+        ops: bytes = b"",
+        reason: str = "",
+    ) -> LedgerRecord:
+        """Append a 2PC PREPARE / COMMIT / ABORT record (raises LedgerWriteError)."""
+        payload = {
+            "v": FORMAT_VERSION,
+            "kind": "txn",
+            "phase": phase,
+            "txid": txid,
+            "coordinator": coordinator,
+            "txepoch": int(txepoch),
+            "participants": list(participants),
+            "ops": b64(ops),
+            "reason": reason,
+            "prev": self._state.head,
+        }
+        return self._append(payload)
+
     def append_checkpoint(
         self,
         *,
@@ -580,6 +639,8 @@ def replay(records: list[LedgerRecord], store: Any, progress: Any = None) -> tup
     epoch = seq = 0
     for record in records:
         p = record.payload
+        if p["kind"] == "txn":
+            continue  # 2PC bookkeeping: rebuilt by the transaction manager
         epoch, seq = int(p["epoch"]), int(p["seq"])
         if p["kind"] == "checkpoint":
             store.replace_all(
@@ -603,6 +664,10 @@ def replay(records: list[LedgerRecord], store: Any, progress: Any = None) -> tup
                 store.set(key, value, ttl_seconds=None if expires_at else (ttl or None), expires_at=expires_at)
         elif p["op"] == "DEL":
             store.delete(key)
+        elif p["op"] == "TXN":
+            from miniredis.txn.ops import decode_ops
+
+            store.apply_ops(decode_ops(value))
         elif p["op"] == "EXPIRE":
             if expires_at is not None:
                 store.expire_at(key, expires_at)

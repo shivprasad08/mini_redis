@@ -26,6 +26,7 @@ from miniredis.replication.replicator import ReplicaServicer
 from miniredis.replication.proto import replication_pb2_grpc
 from miniredis.server import run_server
 from miniredis.storage import Store
+from tests.conftest import free_topology
 
 
 def _make_command(*args: bytes) -> bytes:
@@ -214,11 +215,11 @@ async def test_ring_minority_partition_refuses_promotion():
 async def test_ring_election_3_nodes_highest_wins():
     """In a 3-node cluster, when election starts, the highest node wins."""
     # Free dynamic ports
-    addresses = {
+    addresses = free_topology({
         "node1": ("127.0.0.1:41101", "127.0.0.1:41102"),
         "node2": ("127.0.0.1:41103", "127.0.0.1:41104"),
         "node3": ("127.0.0.1:41105", "127.0.0.1:41106"),
-    }
+    })
     peers_for_all = _peer_map(addresses)
 
     nodes: dict[str, RingNodeHandle] = {}
@@ -267,11 +268,11 @@ async def test_ring_election_3_nodes_highest_wins():
 @pytest.mark.asyncio
 async def test_ring_election_skip_failed_node():
     """If the highest node is dead, the ring skips it and elects next highest."""
-    addresses = {
+    addresses = free_topology({
         "node1": ("127.0.0.1:41201", "127.0.0.1:41202"),
         "node2": ("127.0.0.1:41203", "127.0.0.1:41204"),
         "node3": ("127.0.0.1:41205", "127.0.0.1:41206"),
-    }
+    })
     peers_for_all = _peer_map(addresses)
 
     nodes: dict[str, RingNodeHandle] = {}
