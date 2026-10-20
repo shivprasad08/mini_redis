@@ -141,15 +141,18 @@ class SmartClient:
     # ── discovery ────────────────────────────────────────────────────
 
     async def members(self) -> Optional[dict[str, Any]]:
-        """MEMBERS from the first reachable node (gossip view + voter config)."""
-        for address in self.nodes:
+        """MEMBERS from the first reachable node in configured order (gossip view +
+        voter config). All nodes are asked concurrently, so unreachable nodes cost one
+        timeout in total instead of one each."""
+        async def one(address: str) -> Optional[dict[str, Any]]:
             try:
                 reply = await self._call(address, b"MEMBERS")
             except (_NotApplied, OSError, asyncio.TimeoutError):
-                continue
-            if isinstance(reply, bytes):
-                return json.loads(reply)
-        return None
+                return None
+            return json.loads(reply) if isinstance(reply, bytes) else None
+
+        replies = await asyncio.gather(*(one(a) for a in self.nodes))
+        return next((r for r in replies if r is not None), None)
 
     async def refresh_members(self) -> None:
         """Add members learned through gossip; the configured nodes stay as bootstrap."""

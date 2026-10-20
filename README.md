@@ -9,12 +9,21 @@ A distributed key-value store built from scratch in Python using `asyncio`, raw 
 - **Custom RESP-like Protocol**: Hand-rolled, streaming TCP wire protocol parser (no third-party protocol libraries).
 - **In-Memory Store**: Supports `GET`, `SET`, `DEL`, `EXPIRE`, `EXISTS` with lazy TTL expiration.
 - **Pub/Sub Engine**: Channel-based async message broadcasting (`SUBSCRIBE`, `PUBLISH`).
-- **Primary-Replica Replication**: Supports both **Async (fire-and-forget)** and **Quorum** write modes.
+- **Primary-Replica Replication**: **Async** and **Quorum** write modes over per-peer FIFO links, with epoch/sequence fencing, bounded async backlog and capped gRPC reconnect backoff.
 - **Heartbeat & Failure Detection**: Automatic health monitoring over gRPC with configurable failure thresholds.
-- **Leader Election**: Bully algorithm for automatic primary failover when the primary node dies.
-- **Split-Brain Protection**: Cluster majority monitoring and write-admission gates to prevent inconsistent state during network partitions.
+- **Leader Election**: **Bully** or **Chang–Roberts Ring** election; majority required; election epochs fence stale leaders; a restarted old primary rejoins as a replica.
+- **Split-Brain Protection**: Majority monitoring and write-admission gates; a minority side refuses writes.
+- **Lamport Clocks & Clock Sync**: Logical timestamps on every gRPC message; Cristian clock synchronization for TTL deadlines.
+- **Replica Staleness Detection**: `STALENESS` reports per-replica lag, gaps and history-digest divergence.
+- **Distributed Mutual Exclusion & Deadlock Detection**: Ricart–Agrawala or centralized locks with fencing tokens; Chandy–Misra–Haas edge-chasing deadlock detection.
+- **Global Snapshots**: Chandy–Lamport consistent snapshots (`SNAPSHOT`).
+- **Persistent Hash-Chained Ledger**: Write-ahead, fsync policies, replay on restart, `VERIFY`.
+- **Gossip Membership & Dynamic Join/Leave**: SWIM gossip (ALIVE/SUSPECT/DEAD/LEFT); a versioned voter configuration changed one node at a time; `MEMBERS`, `LEAVE`, `LEAVE <node-id>`.
+- **Atomic Multi-Key Transactions (2PC)**: `MULTI`/`EXEC`/`WATCH` over two-phase commit with cooperative termination after a coordinator crash; `TXSTATUS`.
+- **Merkle-Tree Anti-Entropy Repair**: Replicas repair by comparing hash trees and transferring only differing buckets, with full-snapshot fallback; `MERKLE`, `REPAIR`.
+- **Smart Client, HTTP Gateway & Dashboard**: Primary discovery and safe retries; REST endpoints and a live control-center dashboard.
 - **Consistent Hashing Sharding**: Client-side key routing across multiple primary nodes with 150 virtual nodes per physical node.
-- **Docker Compose Cluster**: Package multi-node topology into containerized setup.
+- **Docker Compose Cluster** and **AWS (Terraform) deployment**.
 
 ---
 
@@ -22,29 +31,24 @@ A distributed key-value store built from scratch in Python using `asyncio`, raw 
 
 ### 1. Build and Start Cluster
 
-Build image and launch 4-node cluster (1 Primary `node-a` + 3 Replicas `node-b`, `node-c`, `node-d`):
+Build the image and launch the default cluster: **3 nodes** (`node-a`, `node-b`, `node-c`; `node-a` is the bootstrap primary of a fresh cluster) plus the **HTTP gateway / dashboard**. An optional 4th node, `node-d`, belongs to the `extra` profile and is not started by default (see *Gossip Membership* below).
 
 ```bash
 docker compose up --build -d
-```
-
-Verify running containers:
-
-```bash
 docker compose ps
 ```
+
+Open the dashboard at http://127.0.0.1:8080/ — it shows the current primary, the membership table, transactions and each node's Merkle root. Client ports: `node-a` 6380, `node-b` 6381, `node-c` 6382 (`node-d` 6383 when started).
 
 ---
 
 ### 2. Connect CLI Client from Host Machine
 
-Connect the CLI client directly to the published primary port (`6380`):
+Connect the CLI client to the current primary (the dashboard's ★ PRIMARY card, or `ROLE` on any node; on a fresh cluster it is `node-a` on `6380`):
 
 ```bash
 python -m miniredis.cli_client --port 6380
 ```
-
-Perform KV operations on the primary:
 
 ```text
 mini-redis> SET demo:key "hello-from-docker"
@@ -58,38 +62,34 @@ hello-from-docker
 ### 3. Demo Primary Failure & Automatic Failover (FA-2 Centerpiece)
 
 #### Step A: Tail Logs to Watch Election Live
-Open a terminal window and stream logs from remaining replica nodes:
 
 ```bash
-docker compose logs -f node-b node-c node-d
+docker compose logs -f node-a node-b node-c
 ```
 
 #### Step B: Simulate Primary Failure
-In a separate terminal, simulate node failure of the primary container `node-a`.
+Stop the service that is currently primary (here `node-a`):
 
 - **Graceful Stop**:
   ```bash
   docker compose stop node-a
   ```
-- **Hard Kill** (simulates abrupt crash / power loss, matching `Stop-Process -Force`):
+- **Hard Kill** (simulates abrupt crash / power loss):
   ```bash
   docker compose kill node-a
   ```
 
 #### Step C: Observe Failover & Promotion
-In the log stream (`docker compose logs -f`), observe:
 1. Replicas detect missing heartbeats: `PRIMARY DECLARED DEAD`.
-2. Bully election algorithm triggers among surviving replicas.
-3. Highest priority node (e.g. `node-d`) wins election and promotes itself to `PRIMARY`.
+2. The election runs among the survivors (Bully: the highest live node id wins — `node-c` here).
+3. The dashboard shows the new ★ PRIMARY with a higher epoch.
 
-#### Step D: Verify Data Accessibility After Promotion
-Connect the CLI to the promoted node's published host port (e.g. `node-b` on `6381` or `node-d` on `6383`):
+#### Step D: Verify Data and Rejoin
 
 ```bash
-python -m miniredis.cli_client --port 6381
+python -m miniredis.cli_client --port 6382     # node-c, the new primary
+docker compose start node-a                     # rejoins as a replica of node-c and catches up
 ```
-
-Confirm data persisted across failover:
 
 ```text
 mini-redis> GET demo:key
@@ -98,26 +98,45 @@ hello-from-docker
 
 ---
 
-### 4. Sharded Mode (Consistent Hashing)
+### 4. Gossip Membership, Transactions and Merkle Repair
 
-Connect client in sharded mode across all published node ports:
+```bash
+docker compose --profile extra up -d node-d     # node-d joins: learner, then voter (4 voters, majority 3)
+python -m miniredis.cli_client --port 6383
+```
+```text
+mini-redis> MEMBERS
+mini-redis> LEAVE                                # back to 3 voters
+```
+```text
+mini-redis> MULTI                               # on the primary: an atomic two-key transfer (2PC)
+mini-redis> SET acct:alice 40
+mini-redis> SET acct:bob 160
+mini-redis> EXEC
+mini-redis> MERKLE                              # this node's Merkle root and last repair
+```
+Merkle repair demo (debug commands are off by default): `DEBUG_COMMANDS=1 docker compose up -d`, then on a replica `DEBUG CORRUPT <key> <value>` and `REPAIR` (or the dashboard's **Repair** button). See the sections below for details.
+
+---
+
+### 5. Sharded Mode (Consistent Hashing)
+
+Connect client in sharded mode across the published node ports:
 
 ```bash
 python -m miniredis.cli_client \
   --shard node-a=127.0.0.1:6380 \
   --shard node-b=127.0.0.1:6381 \
-  --shard node-c=127.0.0.1:6382 \
-  --shard node-d=127.0.0.1:6383
+  --shard node-c=127.0.0.1:6382
 ```
 
 ---
 
-### 5. Cluster Teardown
-
-Stop and remove containers, networks, and volumes:
+### 6. Cluster Teardown
 
 ```bash
-docker compose down
+docker compose down        # stop and remove containers and the network; data volumes are kept
+docker compose down -v     # also delete the node volumes (ledgers and saved voter configuration)
 ```
 
 ---
@@ -872,7 +891,7 @@ Watch http://127.0.0.1:8080/ — the Membership table shows node-d appear as LEA
 
 **Other algorithms.** Ricart–Agrawala asks every member of the committed configuration (voters and learners — a learner can request locks too, so it must be asked); gossip status is not used, because excluding a member that is only *suspected* dead could give two nodes the lock. A dead member therefore makes `LOCK` fail within the RPC timeout (`Participant node-d unreachable`), never hang, until it is removed with `LEAVE node-d`. Chandy–Lamport snapshots likewise include every member (learners included); with a dead member the snapshot ends `FAILED` at its deadline with a reason naming that node. The Ring election ring and the Bully majority are rebuilt from the committed voters on every change (4 voters → majority 3).
 
-**Limitations.** The primary cannot remove itself (`LEAVE` on the primary is refused; fail over first). Graceful shutdown does not leave automatically — send `LEAVE` first. Gossip suspicion does not feed the heartbeat failure detector; primary failure detection still uses heartbeats. **Leader changes during a configuration change.** Every configuration has a *version* `(term, epoch)`: `term` is the election epoch of the leader that created it, `epoch` its sequence number; both are saved in `voters.json`. Nodes adopt only a strictly higher version (COMMIT, gossip anti-entropy, join), so two leaders can never leave two different voter sets under one version. Members also *promise* the highest leader term they have seen (persisted) and refuse PREPARE/COMMIT/ABORT from an older leader, so a deposed primary cannot finish its change. A newly elected primary, before its first change, asks a majority of the voters (QUERY) for their committed and prepared configurations: it adopts the highest committed one, and re-proposes the highest prepared-but-unfinished one under its own term — committed only if a majority of both its old and new voter sets accept it again, otherwise aborted — and only then proceeds. If the old primary returns with a configuration it had committed only locally, that configuration has an older term, so it adopts the new leader's configuration instead of overriding it. **AWS:** `infra/aws/user_data.sh` (Terraform-managed, not changed here) compiles the `.proto` files explicitly and must also compile `src/miniredis/membership/proto/membership.proto` before any new AWS deployment; otherwise the nodes fail at import.
+**Limitations.** The primary cannot remove itself (`LEAVE` on the primary is refused; fail over first). Graceful shutdown does not leave automatically — send `LEAVE` first. Gossip suspicion does not feed the heartbeat failure detector; primary failure detection still uses heartbeats. **Leader changes during a configuration change.** Every configuration has a *version* `(term, epoch)`: `term` is the election epoch of the leader that created it, `epoch` its sequence number; both are saved in `voters.json`. Nodes adopt only a strictly higher version (COMMIT, gossip anti-entropy, join), so two leaders can never leave two different voter sets under one version. Members also *promise* the highest leader term they have seen (persisted) and refuse PREPARE/COMMIT/ABORT from an older leader, so a deposed primary cannot finish its change. A newly elected primary, before its first change, asks a majority of the voters (QUERY) for their committed and prepared configurations: it adopts the highest committed one, and re-proposes the highest prepared-but-unfinished one under its own term — committed only if a majority of both its old and new voter sets accept it again, otherwise aborted — and only then proceeds. If the old primary returns with a configuration it had committed only locally, that configuration has an older term, so it adopts the new leader's configuration instead of overriding it. **AWS:** `infra/aws/user_data.sh` (Terraform-managed, not changed here) compiles the `.proto` files explicitly and must also compile `src/miniredis/membership/proto/membership.proto` **and** `src/miniredis/txn/proto/txn.proto` before any new AWS deployment; otherwise the nodes fail at import.
 
 ---
 
@@ -982,7 +1001,7 @@ M23 automates the provisioning of a 3-node cluster across three Availability Zon
   - Administrative SSH (`22`) restricted strictly to the administrator CIDR block (`var.admin_cidr`). Wildcard `0.0.0.0/0` is actively rejected.
 - **EC2 Instances & Cloud-Init**:
   - Deploys 3 **Ubuntu 24.04 LTS (Noble)** instances with static private IPs (`10.0.1.10`, `10.0.2.10`, `10.0.3.10`), which provides native **Python 3.12** matching the project's `>=3.11` runtime requirements.
-  - `user_data.sh` verifies Python version, installs dependencies, compiles all 5 protobuf modules (`election`, `health`, `mutex`, `replication`, `time_sync`), verifies clean package imports, configures systemd service `mini-redis.service`, and starts the server with appropriate peer arguments.
+  - `user_data.sh` verifies Python version, installs dependencies, compiles the 5 original protobuf modules (`election`, `health`, `mutex`, `replication`, `time_sync`) — **before a new deployment it must also compile `membership/proto/membership.proto` and `txn/proto/txn.proto`** (the file is Terraform-managed and was deliberately not changed) — verifies clean package imports, configures systemd service `mini-redis.service`, and starts the server with appropriate peer arguments.
 - **Failover & High Availability**:
   - If any AZ or instance fails, the remaining nodes detect the primary loss via heartbeats, hold an election, and continue serving writes as long as a majority (2/3) exists.
 

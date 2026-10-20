@@ -373,6 +373,23 @@ class RingElection(LeadershipMixin):
                 self._is_electing = False
                 return
 
+            if self._role == "primary":
+                # Already leading: concurrent initiators (e.g. both survivors noticed the
+                # old primary die) can complete a second circuit for this node with a
+                # newer proposed epoch. Re-assert the current epoch instead of moving to
+                # it: re-promoting would restart the replication sequence under a new
+                # epoch and make every replica re-sync for nothing (as Bully does).
+                logger.info(
+                    f"[RING] Already primary under epoch {self._election_epoch}; reasserting it "
+                    f"instead of moving to {election_epoch}"
+                )
+                self._is_electing = False
+                await self._announce_coordinator(
+                    election_epoch=self._election_epoch,
+                    visited_nodes=[self._node_id],
+                )
+                return
+
             # Priority is by node id, not by data: never announce leadership
             # while a reachable peer holds newer state than this node.
             if not await self._catch_up_before_leading():

@@ -316,7 +316,10 @@ async def test_nonzero_simulated_latency_delays_quorum_rpc() -> None:
         assert await replicator.propagate_quorum("SET", b"delayed", b"ok")
         elapsed = time.perf_counter() - started
 
-        assert elapsed >= 0.045
+        # asyncio schedules the 60 ms delay on time.monotonic(), which can fire up to one
+        # clock tick early (15.625 ms on Windows); allow exactly one tick plus 2 ms.
+        tick = max(time.get_clock_info("monotonic").resolution, 0.001)
+        assert elapsed >= 0.060 - tick - 0.002, f"latency not applied: {elapsed * 1000:.1f} ms"
         assert store.get(b"delayed") == b"ok"
     finally:
         await replicator.aclose()
