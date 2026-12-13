@@ -1,0 +1,20 @@
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      # Generated stubs refuse to import under a grpcio/protobuf older than the
+      # grpcio-tools that produced them: the exact grpcio-tools pin in
+      # [build-system].requires and the runtime floors must move in one PR.
+      grpc-protobuf:
+        patterns:
+          - "grpcio"
+          - "grpcio-tools"
+          - "protobuf"
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
