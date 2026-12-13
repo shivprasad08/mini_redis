@@ -15,6 +15,7 @@ a single event loop".)
 from __future__ import annotations
 
 import faulthandler
+import os
 import re
 import signal
 import socket
@@ -67,8 +68,9 @@ def pytest_configure(config: pytest.Config) -> None:
         config.option.timeout_method = "signal" if hasattr(signal, "SIGALRM") else "thread"
 
 
-#: Seconds the process may take to exit after the session ends.
-EXIT_DEADLINE_SECONDS = 60
+#: Seconds the process may take to exit after the session ends (overridable for
+#: tests/known_items/test_harness.py, which proves the watchdog fires).
+EXIT_DEADLINE_SECONDS = float(os.environ.get("MINIREDIS_TEST_EXIT_DEADLINE", "60"))
 
 
 @pytest.hookimpl(tryfirst=True)
