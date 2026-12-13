@@ -57,6 +57,20 @@ extend-exclude = ["*_pb2.py", "*_pb2.pyi", "*_pb2_grpc.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "SIM"]
+ignore = [
+    "E501",    # `ruff format` owns line length; what remains is long strings and comments
+    "SIM102",  # the SIM rules below are style preferences, not bug finders
+    "SIM105",
+    "SIM108",
+    "SIM113",
+    "E731",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests and demo scripts: async helpers with timeout parameters, positional zips over
+# equal-length fixtures, and expressions evaluated for their side effects are intended.
+"tests/**" = ["ASYNC109", "ASYNC110", "ASYNC240", "B018", "B905", "E741"]
+"scripts/**" = ["ASYNC109", "ASYNC240", "B905"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["miniredis"]

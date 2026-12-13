@@ -69,7 +69,7 @@ class BenchmarkResult:
     acknowledged_writes_mismatched: int = 0
 
 
-async def _round_trip(host: str, port: int, payload: bytes, timeout: float) -> bytes:
+async def _round_trip(host: str, port: int, payload: bytes, timeout: float) -> bytes:  # noqa: ASYNC109  # TODO(P2): public API takes a timeout; switch callers to asyncio.timeout()
     reader, writer = await asyncio.open_connection(host, port)
     try:
         writer.write(payload)
@@ -89,7 +89,7 @@ async def run_write_benchmark(
     key_prefix: str,
     mode: str,
     seed: int,
-    timeout: float = 2.0,
+    timeout: float = 2.0,  # noqa: ASYNC109  # TODO(P2): public API takes a timeout; switch callers to asyncio.timeout()
 ) -> tuple[BenchmarkResult, list[AcknowledgedWrite]]:
     if operations < 0:
         raise ValueError("operations must be non-negative")
@@ -142,7 +142,7 @@ async def verify_acknowledged_writes(
     host: str,
     port: int,
     acknowledged: Iterable[AcknowledgedWrite],
-    timeout: float = 2.0,
+    timeout: float = 2.0,  # noqa: ASYNC109  # TODO(P2): public API takes a timeout; switch callers to asyncio.timeout()
 ) -> VerificationResult:
     checked = 0
     missing = 0
@@ -207,7 +207,7 @@ async def _main_async(args: argparse.Namespace) -> None:
 
     print(render_table(result))
     if args.output:
-        Path(args.output).write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")
+        Path(args.output).write_text(json.dumps(asdict(result), indent=2), encoding="utf-8")  # noqa: ASYNC240  # one small file write at the end of a benchmark run
 
 
 def main() -> None:

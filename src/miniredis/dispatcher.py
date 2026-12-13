@@ -55,8 +55,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
-
-logger = logging.getLogger(__name__)
+from typing import Any
 
 from miniredis.cluster import WriteAdmissionGate
 from miniredis.ledger import LedgerRecord, LedgerWriteError
@@ -71,6 +70,8 @@ from miniredis.protocol import (
 from miniredis.pubsub import PubSub
 from miniredis.replication.replicator import Replicator
 from miniredis.storage import Store
+
+logger = logging.getLogger(__name__)
 
 
 class _TxnSession:
@@ -123,7 +124,7 @@ class Dispatcher:
         self._status_provider = None  # Callable[[], dict] | None (M24 ROLE)
         self._members_provider = None  # Callable[[], dict] | None (gossip membership)
         self._leave_handler = None  # async Callable[[], (ok, error)] | None
-        self._txn = None  # TxnManager | None (2PC transactions)
+        self._txn: Any = None  # TxnManager | None (2PC transactions)
         self._merkle_report = None  # Callable[[], dict] | None
         self._repair_runner = None  # async Callable[[], (ok, dict)] | None
         self._debug_commands = False
@@ -656,6 +657,7 @@ class Dispatcher:
         """M24: JSON with this node's role, epoch, known primary and replication progress."""
         if command.args:
             return encode_error("ERR wrong number of arguments for 'ROLE' command")
+        status: dict[str, Any]
         if self._status_provider is not None:
             status = self._status_provider()
         else:
@@ -810,9 +812,9 @@ class Dispatcher:
     def _queue_command(self, session: _TxnSession, command: Command) -> bytes:
         args = command.args
         if command.name == "SET" and len(args) == 2:
-            session.queue.append(("SET", args[0], args[1]))
+            session.queue.append(("SET", args[0], args[1]))  # type: ignore[union-attr]  # TODO(P2): only called inside MULTI
         elif command.name == "DEL" and len(args) == 1:
-            session.queue.append(("DEL", args[0], b""))
+            session.queue.append(("DEL", args[0], b""))  # type: ignore[union-attr]  # TODO(P2): only called inside MULTI
         else:
             session.error = True
             return encode_error(
@@ -875,7 +877,7 @@ class Dispatcher:
             return encode_array(
                 [
                     encode_simple_string("OK") if op == "SET" else encode_integer(result)
-                    for (op, _, _), result in zip(session.queue, outcome["results"])
+                    for (op, _, _), result in zip(session.queue, outcome["results"], strict=False)
                 ]
             )
         if outcome["decision"] == "UNKNOWN":

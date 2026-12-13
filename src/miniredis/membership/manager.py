@@ -152,7 +152,7 @@ class ConfigManager:
             await self._lamport.receive(reply.lamport_timestamp)
             return reply
         finally:
-            await channel.close()
+            await channel.close(grace=None)
 
     async def fetch_config(self, address: str) -> membership_pb2.ConfigMsg | None:
         try:
@@ -249,7 +249,7 @@ class ConfigManager:
 
     async def _broadcast(self, members: dict[str, ConfigMember], msg) -> dict[str, membership_pb2.ConfigAck]:
         replies = await asyncio.gather(*(self._send(m, msg) for m in members.values()))
-        return {nid: r for nid, r in zip(members, replies) if r is not None}
+        return {nid: r for nid, r in zip(members, replies, strict=False) if r is not None}
 
     async def _two_phase(
         self, current: VoterConfig, proposed: VoterConfig, term: int, reason: str

@@ -339,7 +339,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
         if record is not None:
             # Acknowledge only once the configured durability rule is met.
             try:
-                await self._ledger.wait_durable(record)
+                await self._ledger.wait_durable(record)  # type: ignore[union-attr]  # TODO(P2): record implies ledger
             except LedgerWriteError as exc:
                 logger.error(
                     "Replica %s: seq %s applied but not durable: %s", self._node_id, request.sequence, exc
@@ -554,7 +554,9 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             key_count=len(data),
         )
 
-    async def MerkleNodes(self, request, context) -> replication_pb2.MerkleNodesResponse:
+    async def MerkleNodes(
+        self, request, context: grpc.aio.ServicerContext
+    ) -> replication_pb2.MerkleNodesResponse:
         session = self._merkle_session(request.session_id)
         if session is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, "unknown or expired Merkle session")
@@ -565,7 +567,9 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             raw_hashes=[bytes.fromhex(level[i]) for i in request.indexes]
         )
 
-    async def MerkleBucket(self, request, context) -> replication_pb2.MerkleBucketResponse:
+    async def MerkleBucket(
+        self, request, context: grpc.aio.ServicerContext
+    ) -> replication_pb2.MerkleBucketResponse:
         session = self._merkle_session(request.session_id)
         if session is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, "unknown or expired Merkle session")
@@ -752,7 +756,7 @@ class Replicator:
             channel = self._channels.pop(index)
             self._stubs.pop(index)
             self._links.pop(self._targets.pop(index), None)
-            asyncio.ensure_future(channel.close())
+            asyncio.ensure_future(channel.close(grace=None))
         for target in targets:
             if target not in self._targets:
                 channel = open_peer_channel(target)
@@ -880,9 +884,9 @@ class Replicator:
         # UNKNOWN (timed out / transport error after sending).
         successes = 0
         consumed = 0
-        for task in asyncio.as_completed(list(voter_tasks)):  # learners never vote
+        for done in asyncio.as_completed(list(voter_tasks)):  # learners never vote
             consumed += 1
-            if await task == _APPLIED:
+            if await done == _APPLIED:
                 successes += 1
                 if successes >= required_replica_acks:
                     # Quorum reached: return at once (no slower than before), but
@@ -969,7 +973,7 @@ class Replicator:
         """
         tasks = [
             asyncio.create_task(self._query_replica_progress(stub, target, timeout_seconds))
-            for stub, target in zip(self._stubs, self._targets)
+            for stub, target in zip(self._stubs, self._targets, strict=False)
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         return [r if isinstance(r, replication_pb2.ProgressResponse) else None for r in results]
@@ -1165,7 +1169,7 @@ class Replicator:
         self._channels.clear()
         self._stubs.clear()
         if channels:
-            await asyncio.gather(*(channel.close() for channel in channels), return_exceptions=True)
+            await asyncio.gather(*(channel.close(grace=None) for channel in channels), return_exceptions=True)
 
 
 def _describe_error(exc: BaseException) -> str:
@@ -1231,7 +1235,7 @@ async def sync_state_from_primary(
         logger.warning("Failed to sync snapshot from %s: %s", primary_grpc_address, _describe_error(exc))
         return False
     finally:
-        await channel.close()
+        await channel.close(grace=None)
 
     if require_primary and resp.role != "primary":
         logger.warning(
@@ -1301,7 +1305,7 @@ async def sync_state_from_primary(
         txn_merge([(t.txid, t.state, t.applied) for t in resp.txn_states])
     if record is not None:
         try:
-            await ledger.wait_durable(record)
+            await ledger.wait_durable(record)  # type: ignore[union-attr]  # TODO(P2): record implies ledger
         except LedgerWriteError as exc:
             logger.error(
                 "Snapshot from %s installed but checkpoint not durable: %s", primary_grpc_address, exc
@@ -1475,7 +1479,9 @@ async def _merkle_repair(
                     if level == 2:
                         result.buckets_compared = len(indexes)
                     remote_hashes = [h.hex() for h in reply.raw_hashes] or list(reply.hashes)
-                    frontier = [i for i, h in zip(indexes, remote_hashes) if local[level][i] != h]
+                    frontier = [
+                        i for i, h in zip(indexes, remote_hashes, strict=False) if local[level][i] != h
+                    ]
                 differing = frontier
             remote: dict[int, dict[bytes, tuple[bytes, int]]] = {}
             if differing:
@@ -1551,7 +1557,7 @@ async def _merkle_repair(
                 )
             if record is not None:
                 try:
-                    await ledger.wait_durable(record)
+                    await ledger.wait_durable(record)  # type: ignore[union-attr]  # TODO(P2): record implies ledger
                 except LedgerWriteError as exc:
                     logger.error("Merkle repair applied but not durable: %s", exc)
             result.ok = True
@@ -1578,4 +1584,4 @@ async def _merkle_repair(
                 )
             except (TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
                 pass
-        await channel.close()
+        await channel.close(grace=None)

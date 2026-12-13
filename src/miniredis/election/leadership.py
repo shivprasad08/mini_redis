@@ -162,7 +162,7 @@ async def probe_peer_progress(
         logger.debug("GetProgress to %s (%s) failed: %s", peer_id, grpc_address, detail)
         return None
     finally:
-        await channel.close()
+        await channel.close(grace=None)
 
 
 async def survey_cluster(
@@ -189,7 +189,7 @@ async def survey_cluster(
     )
     responses: dict[str, replication_pb2.ProgressResponse] = {}
     unreachable: list[str] = []
-    for (peer_id, _peer), response in zip(peer_items, results):
+    for (peer_id, _peer), response in zip(peer_items, results, strict=False):
         if response is None:
             unreachable.append(peer_id)
         else:
@@ -211,6 +211,7 @@ class LeadershipMixin:
     ``_rpc_filter``, ``_rpc_timeout_seconds``, ``_current_primary_*``).
     """
 
+    _role: str  # annotation only: set by BullyElection / RingElection
     _state_syncer: StateSyncer | None = None
     _leadership_listener: Callable[[], None] | None = None
     _links: Any | None = None  # LinkManager: FIFO links used by replicators (M17)

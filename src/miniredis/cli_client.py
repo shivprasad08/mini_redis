@@ -363,7 +363,7 @@ def _parse_shard(value: str) -> tuple[str, str, int]:
     try:
         port = int(port_str)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"Invalid port in shard: {port_str!r}")
+        raise argparse.ArgumentTypeError(f"Invalid port in shard: {port_str!r}")  # noqa: B904  # TODO(P2): adding 'from' changes the exception's __cause__
     return node_id, host, port
 
 

@@ -141,7 +141,7 @@ class ClusterMajorityMonitor:
                 self._task = None
 
         for channel in self._channels:
-            await channel.close()
+            await channel.close(grace=None)
 
     async def probe_majority(self) -> bool:
         """Probe peers once and update the gate based on current reachability."""

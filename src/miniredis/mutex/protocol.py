@@ -24,7 +24,7 @@ from enum import Enum
 from typing import Any
 
 
-class LockState(str, Enum):
+class LockState(str, Enum):  # noqa: UP042  # StrEnum would change str(LockState.X); keep the wire/log format
     """Ricart-Agrawala node state for a specific lock resource."""
 
     RELEASED = "RELEASED"

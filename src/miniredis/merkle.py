@@ -161,7 +161,7 @@ def differing_buckets(
         indexes = [child for parent in frontier for child in children(level - 1, parent)]
         remote = fetch_level(level, indexes)
         fetched += len(indexes)
-        frontier = [i for i, h in zip(indexes, remote) if local[level][i] != h]
+        frontier = [i for i, h in zip(indexes, remote, strict=False) if local[level][i] != h]
         if not frontier:
             return [], fetched
     return frontier, fetched

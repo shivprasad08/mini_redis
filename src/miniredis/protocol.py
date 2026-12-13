@@ -250,7 +250,9 @@ class CommandParser:
         idx = self._buffer.find(CRLF, start)
         return idx if idx != -1 else None
 
-    def _try_parse_element(self, offset: int = 0) -> tuple[int, bytes | list | int | str] | None:
+    def _try_parse_element(
+        self, offset: int = 0
+    ) -> tuple[int, bytes | list | int | str | ErrorReply | None] | None:
         """Parse one RESP element starting at *offset* inside the buffer.
 
         Returns ``(bytes_consumed_from_offset, parsed_value)`` or
@@ -298,7 +300,7 @@ class CommandParser:
         try:
             return int(line)
         except ValueError:
-            raise ProtocolError(f"Non-numeric length in {type_char} header: {line!r}")
+            raise ProtocolError(f"Non-numeric length in {type_char} header: {line!r}")  # noqa: B904  # TODO(P2): adding 'from' changes the exception's __cause__
 
     # ── type-specific parsers ───────────────────────────────────────
 
@@ -324,7 +326,7 @@ class CommandParser:
         try:
             value = int(line)
         except ValueError:
-            raise ProtocolError(f"Non-numeric integer value: {line!r}")
+            raise ProtocolError(f"Non-numeric integer value: {line!r}")  # noqa: B904  # TODO(P2): adding 'from' changes the exception's __cause__
         return consumed + 1, value
 
     def _parse_bulk_string(self, offset: int) -> tuple[int, bytes | None] | None:

@@ -185,7 +185,7 @@ class PeerLink:
             item = self._queue.get_nowait()
             if item is not None and not item.future.done():
                 item.future.set_exception(ConnectionError(f"link to {self.peer_id} closed"))
-        await self._channel.close()
+        await self._channel.close(grace=None)
 
 
 class LinkManager:

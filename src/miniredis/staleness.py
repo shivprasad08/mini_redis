@@ -196,7 +196,7 @@ def build_cluster_report(
         }
     )
 
-    for target, response in zip(replica_targets, replica_responses):
+    for target, response in zip(replica_targets, replica_responses, strict=False):
         if response is None:
             resolved_id = target_to_node_id.get(target, target) if target_to_node_id else target
             entry = {

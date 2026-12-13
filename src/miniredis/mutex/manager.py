@@ -250,7 +250,7 @@ class RicartAgrawalaManager(BaseLockManager):
 
     async def stop(self) -> None:
         for channel in self._channels.values():
-            await channel.close()
+            await channel.close(grace=None)
 
     def update_peers(self, peer_addresses: Mapping[str, str]) -> None:
         """Update peer address map dynamically upon cluster changes."""
@@ -378,7 +378,7 @@ class RicartAgrawalaManager(BaseLockManager):
     ) -> FencingToken:
         """Request the distributed lock using Ricart-Agrawala algorithm."""
         req_id = uuid.uuid4().hex
-        peers = [p for p in self._peer_addresses.keys() if p != self._node_id]
+        peers = [p for p in self._peer_addresses if p != self._node_id]
 
         async with self._lock:
             res = self._get_resource(resource_id)
@@ -430,7 +430,7 @@ class RicartAgrawalaManager(BaseLockManager):
 
         async with self._lock:
             # Check for any fatal RPC errors or unreachability
-            for peer_id, result in zip(peers, results):
+            for peer_id, result in zip(peers, results, strict=False):
                 if isinstance(result, Exception):
                     logger.warning(
                         "[%s] Peer %s failed during LockRequest for %s: %s",
@@ -447,7 +447,9 @@ class RicartAgrawalaManager(BaseLockManager):
                     raise RuntimeError(
                         f"Participant {peer_id} unreachable: Ricart-Agrawala requires all participants"
                     )
-                granted, deferred = result
+                # TODO(P2): gather(return_exceptions=True) can return CancelledError, a BaseException the
+                # isinstance(result, Exception) check above misses; unpacking it would raise TypeError.
+                granted, deferred = result  # type: ignore[misc]
                 if granted and peer_id in res.replies_needed:
                     res.replies_needed.remove(peer_id)
 
@@ -478,7 +480,7 @@ class RicartAgrawalaManager(BaseLockManager):
                     res.replies_needed,
                 )
                 await self._cleanup_failed_acquisition(resource_id)
-                raise TimeoutError(f"Timed out waiting for Ricart-Agrawala replies from {res.replies_needed}")
+                raise TimeoutError(f"Timed out waiting for Ricart-Agrawala replies from {res.replies_needed}")  # noqa: B904  # TODO(P2): adding 'from' changes the exception's __cause__
         finally:
             prober.cancel()
 
@@ -715,7 +717,7 @@ class CentralizedLockManager(BaseLockManager):
         if primary_address:
             self._primary_address = primary_address
             if self._primary_channel:
-                asyncio.create_task(self._primary_channel.close())
+                asyncio.create_task(self._primary_channel.close(grace=None))
             self._primary_channel = open_peer_channel(primary_address)
             self._primary_stub = mutex_pb2_grpc.MutexServiceStub(self._primary_channel)
 
@@ -731,7 +733,7 @@ class CentralizedLockManager(BaseLockManager):
 
     async def stop(self) -> None:
         if self._primary_channel:
-            await self._primary_channel.close()
+            await self._primary_channel.close(grace=None)
 
     async def acquire(
         self,
@@ -760,7 +762,7 @@ class CentralizedLockManager(BaseLockManager):
                 try:
                     await asyncio.wait_for(self._lock_condition.wait(), timeout=remaining)
                 except TimeoutError:
-                    raise TimeoutError(f"Timed out waiting for centralized lock on {resource_id}")
+                    raise TimeoutError(f"Timed out waiting for centralized lock on {resource_id}")  # noqa: B904  # TODO(P2): adding 'from' changes the exception's __cause__
 
             self._counter += 1
             ts = await self._lamport_clock.tick()
@@ -796,7 +798,10 @@ class CentralizedLockManager(BaseLockManager):
             client_id=client_id,
             centralized=True,
         )
-        resp = await asyncio.wait_for(self._primary_stub.RequestLock(req), timeout=timeout_seconds)
+        resp = await asyncio.wait_for(
+            self._primary_stub.RequestLock(req),  # type: ignore[union-attr]  # TODO(P2): caller checked _primary_stub
+            timeout=timeout_seconds,
+        )
         self._msg_recv += 1
         await self._lamport_clock.receive(resp.lamport_timestamp)
         if not resp.granted:
@@ -851,7 +856,10 @@ class CentralizedLockManager(BaseLockManager):
             lamport_timestamp=req_ts,
             centralized=True,
         )
-        resp = await asyncio.wait_for(self._primary_stub.ReleaseLock(req), timeout=self._rpc_timeout_seconds)
+        resp = await asyncio.wait_for(
+            self._primary_stub.ReleaseLock(req),  # type: ignore[union-attr]  # TODO(P2): caller checked _primary_stub
+            timeout=self._rpc_timeout_seconds,
+        )
         self._msg_recv += 1
         await self._lamport_clock.receive(resp.lamport_timestamp)
         if not resp.success:

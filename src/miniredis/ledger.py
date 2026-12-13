@@ -100,6 +100,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -199,7 +200,7 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
     payload = {k: v for k, v in obj.items() if k != "hash"}
     if payload.get("v") != FORMAT_VERSION:
         raise LedgerCorruptionError(line_no, f"unsupported format version {payload.get('v')!r}")
-    kind = payload.get("kind")
+    kind: Any = payload.get("kind")
     if kind == "txn":
         return _check_txn_record(state, line_no, payload, claimed)
     expected_fields = {"op": _OP_FIELDS, "checkpoint": _CHECKPOINT_FIELDS, "repair": _REPAIR_FIELDS}.get(kind)
@@ -350,9 +351,9 @@ class _DirLock:
     """Exclusive OS-level lock on <dir>/LOCK, released when the process exits."""
 
     def __init__(self, directory: Path) -> None:
-        self._file = open(directory / "LOCK", "a+b")
+        self._file = open(directory / "LOCK", "a+b")  # noqa: SIM115  # handle intentionally outlives this scope (closed in release()/close())
         try:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 import msvcrt
 
                 self._file.seek(0)
@@ -367,7 +368,7 @@ class _DirLock:
 
     def release(self) -> None:
         try:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 import msvcrt
 
                 self._file.seek(0)
@@ -428,7 +429,7 @@ class WriteLedger:
                     torn_path.name,
                 )
             self._state = state
-            self._file = open(self.path, "ab")
+            self._file = open(self.path, "ab")  # noqa: SIM115  # handle intentionally outlives this scope (closed in release()/close())
             self._written_offset = self._durable_offset = self._file.tell()
         except BaseException:
             self._lock.release()

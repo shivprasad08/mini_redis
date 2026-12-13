@@ -115,7 +115,8 @@ class SmartClient:
         try:
             writer.write(b"".join(encode_array([encode_bulk_string(a) for a in cmd]) for cmd in commands))
             await writer.drain()
-            parser, replies = CommandParser(), []
+            parser = CommandParser()
+            replies: list[Any] = []
             while len(replies) < len(commands):
                 reply = parser.try_parse_response()
                 if reply is not CommandParser._INCOMPLETE:
@@ -196,7 +197,7 @@ class SmartClient:
             default=None,
         )
         nodes = []
-        for address, info in zip(self.nodes, roles):
+        for address, info in zip(self.nodes, roles, strict=False):
             if info is None:
                 nodes.append({"address": address, "healthy": False, "role": "unreachable"})
                 continue

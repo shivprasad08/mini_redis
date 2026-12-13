@@ -5,6 +5,7 @@ gRPC MutexService servicer implementation for M16.
 from __future__ import annotations
 
 import logging
+from typing import cast
 
 import grpc
 
@@ -24,7 +25,10 @@ class MutexServicer(mutex_pb2_grpc.MutexServiceServicer):
         lamport_clock: LamportClock | None = None,
     ) -> None:
         self._manager = manager
-        self._lamport_clock = lamport_clock or getattr(manager, "lamport_clock", LamportClock())
+        # TODO(P2): getattr can return None if the manager has lamport_clock=None; cast only states today's assumption.
+        self._lamport_clock = cast(
+            LamportClock, lamport_clock or getattr(manager, "lamport_clock", LamportClock())
+        )
 
     @property
     def manager(self) -> BaseLockManager:

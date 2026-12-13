@@ -184,7 +184,7 @@ class RingElection(LeadershipMixin):
 
     async def aclose(self) -> None:
         for channel in self._channels.values():
-            await channel.close()
+            await channel.close(grace=None)
 
     def _get_ordered_ring(self) -> list[str]:
         """Return all known cluster nodes in sorted ring order."""
@@ -217,7 +217,6 @@ class RingElection(LeadershipMixin):
             self._coordinator_count = 0
             self._retry_skip_count = 0
 
-        election_start_time = time.monotonic()
         election_id = f"ring-{self._node_id}-{int(time.time() * 1000)}"
         proposed_epoch = int(time.time_ns())
         self._participating_election_ids.add(election_id)
@@ -258,7 +257,7 @@ class RingElection(LeadershipMixin):
     ) -> bool:
         """Forward RingElectionMessage to the next reachable successor in the ring."""
         successors = self._get_successor_candidates()
-        for idx, target_id in enumerate(successors):
+        for _idx, target_id in enumerate(successors):
             stub = self._stubs.get(target_id)
             if stub is None:
                 continue
@@ -597,7 +596,7 @@ class RingElection(LeadershipMixin):
             Replicator(
                 replica_targets,
                 total_cluster_size=self._total_cluster_size,
-                write_mode=self._write_mode,
+                write_mode=self._write_mode,  # type: ignore[arg-type]  # TODO(P2): typed NodeConfig.write_mode Literal
                 simulate_latency_ms=self._simulate_latency_ms,
                 write_gate=self._write_gate,
                 rpc_filter=self._rpc_filter,

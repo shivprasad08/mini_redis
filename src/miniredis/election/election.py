@@ -497,7 +497,7 @@ class BullyElection(LeadershipMixin):
         self._stubs.clear()
         self._health_stubs.clear()
         if channels:
-            await asyncio.gather(*(channel.close() for channel in channels), return_exceptions=True)
+            await asyncio.gather(*(channel.close(grace=None) for channel in channels), return_exceptions=True)
 
     async def promote_self(self) -> None:
         """Promote this node to primary and enable client writes."""
@@ -529,7 +529,7 @@ class BullyElection(LeadershipMixin):
             Replicator(
                 replica_targets,
                 total_cluster_size=self._total_cluster_size,
-                write_mode=self._write_mode,
+                write_mode=self._write_mode,  # type: ignore[arg-type]  # TODO(P2): typed NodeConfig.write_mode Literal
                 simulate_latency_ms=self._simulate_latency_ms,
                 write_gate=self._write_gate,
                 rpc_filter=self._rpc_filter,

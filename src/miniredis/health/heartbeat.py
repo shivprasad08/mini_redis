@@ -162,7 +162,7 @@ class FailureDetector:
         self._stub = health_pb2_grpc.HealthServiceStub(self._channel)
         await self._set_state("alive")
 
-        await old_channel.close()
+        await old_channel.close(grace=None)
 
     async def start(self) -> None:
         """Start the background heartbeat loop."""
@@ -186,7 +186,7 @@ class FailureDetector:
             finally:
                 self._task = None
 
-        await self._channel.close()
+        await self._channel.close(grace=None)
 
     async def _run(self) -> None:
         try:

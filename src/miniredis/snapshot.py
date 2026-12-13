@@ -409,7 +409,7 @@ class SnapshotManager:
         except (TimeoutError, grpc.aio.AioRpcError, ConnectionError, ValueError) as exc:
             return {"node_id": peer_id, "status": NODE_UNREACHABLE, "errors": [_describe(exc)]}
         finally:
-            await channel.close()
+            await channel.close(grace=None)
 
     async def _release_everywhere(self, snapshot_id: str) -> None:
         self.release(snapshot_id)
@@ -432,7 +432,7 @@ class SnapshotManager:
             except (TimeoutError, grpc.aio.AioRpcError, ConnectionError):
                 pass  # peers also garbage-collect stale snapshot state on their own
             finally:
-                await channel.close()
+                await channel.close(grace=None)
 
         await asyncio.gather(*(release_remote(p) for p in self._peers))
 

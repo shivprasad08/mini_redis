@@ -172,6 +172,7 @@ class MiniRedisNode:
         config = self._config
         epoch_provider = lambda: self.election.election_epoch if self.election is not None else 0
 
+        self.lock_manager: CentralizedLockManager | RicartAgrawalaManager
         if config.mutex_algo == "centralized":
             self.lock_manager = CentralizedLockManager(
                 node_id=self.node_id,
@@ -470,13 +471,13 @@ class MiniRedisNode:
                 "status": m.status,
                 "incarnation": m.incarnation,
             }
-        for nid, m in config.members().items():
+        for nid, cm in config.members().items():
             rows.setdefault(
                 nid,
                 {
                     "node_id": nid,
-                    "grpc_address": m.grpc_address,
-                    "tcp_address": m.tcp_address,
+                    "grpc_address": cm.grpc_address,
+                    "tcp_address": cm.tcp_address,
                     "status": "UNKNOWN",
                     "incarnation": 0,
                 },
@@ -750,7 +751,7 @@ class MiniRedisNode:
         if config.seeds:  # join() confirms membership with the seeds first
             self._join_task = asyncio.create_task(self.membership.join(config.seeds))
 
-    async def wait_established(self, timeout: float) -> None:
+    async def wait_established(self, timeout: float) -> None:  # noqa: ASYNC109  # TODO(P2): public API takes a timeout; switch callers to asyncio.timeout()
         await asyncio.wait_for(self._established.wait(), timeout=timeout)
 
     async def serve_forever(self) -> None:

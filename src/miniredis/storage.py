@@ -31,12 +31,11 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from miniredis.mutex.protocol import FencingToken, FencingWatermarkError
+
 # Type alias for a clock function — enables deterministic testing
 # without monkey-patching ``time.monotonic`` globally.
 ClockFn = Callable[[], float]
-
-
-from miniredis.mutex.protocol import FencingToken, FencingWatermarkError
 
 
 class Store:
