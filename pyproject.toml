@@ -1,5 +1,10 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+# grpcio-tools generates the gRPC stubs at build time (setup.py build_py hook).
+# Pinned EXACTLY: generated *_pb2_grpc.py raises at import if the runtime grpcio is
+# older than the grpcio-tools that generated it (even by a patch release), and
+# *_pb2.py does the same for protobuf. The runtime floors below must equal this pin.
+# Bump all three together.
+requires = ["setuptools>=77.0.1", "grpcio-tools==1.84.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,14 +14,17 @@ description = "A distributed key-value store"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "grpcio>=1.59.0",
-    "grpcio-tools>=1.59.0",
+    "grpcio>=1.84.0",
+    # Runtime for the generated *_pb2.py; >= the protobuf bundled with grpcio-tools 1.84.
+    "protobuf>=7.35.1,<8",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=7.4.3",
-    "pytest-asyncio>=0.21.1",
+    "pytest-asyncio>=0.24",
+    # Manual stub regeneration (scripts/gen_proto.py); same pin as [build-system].
+    "grpcio-tools==1.84.0",
 ]
 
 [tool.pytest.ini_options]
