@@ -25,6 +25,12 @@ dev = [
     "pytest-asyncio>=0.24",
     # Manual stub regeneration (scripts/gen_proto.py); same pin as [build-system].
     "grpcio-tools==1.84.0",
+    "pytest-cov>=5",
+    "pytest-timeout>=2.3",
+    "ruff==0.17.7",  # keep in step with .pre-commit-config.yaml
+    "mypy>=1.11",
+    "grpc-stubs>=1.53",
+    "pre-commit>=3.7",
 ]
 
 [tool.pytest.ini_options]
@@ -32,6 +38,42 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 # One event loop for the whole session; see tests/conftest.py for why.
 asyncio_default_fixture_loop_scope = "session"
+# Per-test limit so a hung asyncio test fails instead of stalling CI. The method is
+# chosen per OS in tests/conftest.py (signal on POSIX, thread on Windows; the thread
+# method ends the whole pytest process on the first timeout).
+timeout = 120
+markers = [
+    "docker: needs a running Docker daemon; opt-in with MINIREDIS_DOCKER_TESTS=1",
+]
+
+[tool.coverage.run]
+source = ["miniredis"]
+omit = ["*_pb2.py", "*_pb2_grpc.py"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = ["*_pb2.py", "*_pb2.pyi", "*_pb2_grpc.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["miniredis"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src/miniredis"]
+# Generated gRPC modules are untyped: never check them, and treat imports of them as Any.
+exclude = ['_pb2(_grpc)?\.pyi?$']
+check_untyped_defs = true
+# CI runs on Linux; check the POSIX branches everywhere so results match on Windows.
+platform = "linux"
+
+[[tool.mypy.overrides]]
+module = ["miniredis.*.proto.*"]
+follow_imports = "skip"
+ignore_missing_imports = true
 
 [project.scripts]
 miniredis-server = "miniredis.server:main"

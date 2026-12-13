@@ -15,6 +15,7 @@ a single event loop".)
 from __future__ import annotations
 
 import re
+import signal
 import socket
 from typing import Any
 
@@ -50,6 +51,19 @@ def free_topology(topology: dict[str, Any]) -> dict[str, Any]:
         return value
 
     return {key: remap(value) for key, value in topology.items()}
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    """Pick pytest-timeout's method explicitly (before the plugin reads it).
+
+    POSIX: ``signal`` fails only the test that timed out. Windows has no
+    SIGALRM, so ``thread`` is the only option there; it dumps every stack
+    and ends the whole pytest process on the first timeout. An explicit
+    ``--timeout-method`` or ``timeout_method`` ini value still wins.
+    """
+    if getattr(config.option, "timeout_method", None) is None and not config.getini("timeout_method"):
+        config.option.timeout_method = "signal" if hasattr(signal, "SIGALRM") else "thread"
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
