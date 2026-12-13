@@ -323,6 +323,7 @@ class LocalCluster:
         self.faults = FaultInjector({f"127.0.0.1:{self.grpc[nid]}": nid for nid in NODE_IDS})
         self.nodes: dict[str, MiniRedisNode] = {}
         self.max_concurrent_primaries = 0
+        self.seen_write_authorized: set[str] = set()  # nodes the sampler has seen accept writes
         self.overlap_seconds = 0.0  # sampled time with more than one write-authorized primary
         self.same_epoch_overlap = False  # two authorized primaries sharing one epoch: never allowed
         self._monitor: asyncio.Task[None] | None = None
@@ -417,6 +418,7 @@ class LocalCluster:
             authorized = self.write_authorized()
             now = loop.time()
             self.max_concurrent_primaries = max(self.max_concurrent_primaries, len(authorized))
+            self.seen_write_authorized.update(authorized)
             if len(authorized) > 1:
                 self.overlap_seconds += now - last
                 epochs = [self.nodes[n].election.election_epoch for n in authorized]
@@ -551,6 +553,13 @@ async def test_isolated_configured_primary_never_self_promotes(cluster_factory) 
         lambda: cluster.primaries() == ["node-a"] and cluster.follows("node-b", "node-a"),
         timeout=10,
         message="bootstrap once a majority is reachable",
+    )
+    # The counter comes from the background sampler, which counts a node only once its
+    # write gate is open too; wait until it has seen node-a accept writes.
+    await _wait_until(
+        lambda: "node-a" in cluster.seen_write_authorized,
+        timeout=10,
+        message="sampler observed node-a accepting writes",
     )
     assert cluster.max_concurrent_primaries == 1
 
