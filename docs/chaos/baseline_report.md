@@ -47,7 +47,9 @@ acked before the primary gave up. Rechecked with `--quorum-error-as unknown`, th
 history is linearizable, so item (a) is the only cause. On 3 nodes the same schedule
 (seed 1) passed: with 5 nodes a quorum needs 3 of 5 acks, so more writes are half
 acked when a node dies. The nightly judge applies the same recheck: a quorum violation
-explained only by (a) is a warning, any other fails the job.
+explained only by (a) is a warning, any other fails the job. The recheck is temporary
+(`TODO(P5)` in `chaos-nightly.yml`): it is removed once Raft log replication fixes item
+(a), so every quorum violation fails the nightly again.
 
 **V2: async, seeds 1, 2, 7 → item (e), expected.** Every failing window starts within
 about 1 s of a primary kill, restart or isolation (k2 at node-c's kill in seed 1, k2 at

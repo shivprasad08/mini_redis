@@ -77,6 +77,8 @@ jobs:
       # A quorum violation is rechecked with quorum errors as unknown: if that passes,
       # the only cause is item (a) (a write answered "quorum not reached" was applied)
       # and it is a warning; any other quorum violation fails the job.
+      # TODO(P5): remove this recheck once Raft log replication fixes item (a), so that
+      # every quorum violation fails the nightly again.
       # Inconclusive (2) is reported as a warning; a failed run (3) fails the job.
       - name: Judge
         run: |
