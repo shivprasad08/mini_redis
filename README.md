@@ -1,5 +1,9 @@
 # mini-redis
 
+[![CI](https://github.com/shivprasad08/mini_redis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shivprasad08/mini_redis/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/shivprasad08/mini_redis/branch/main/graph/badge.svg)](https://codecov.io/gh/shivprasad08/mini_redis)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 A distributed key-value store built from scratch in Python using `asyncio`, raw TCP framing for client traffic, and `gRPC` for internal node-to-node replication, failure detection, leader election, and cluster management.
 
 ---
@@ -172,6 +176,32 @@ Run the full pytest suite:
 python -m pytest -q
 ```
 
+## P1 — Repo Hygiene, Tooling and CI
+
+Production-hardening milestones use the `P<n>` prefix (P1, P2, ...) so they never collide with
+the feature milestones above.
+
+A fresh clone installs, builds and tests with one command on Windows, Linux and macOS:
+
+```bash
+pip install -e ".[dev]"
+python -m pytest
+```
+
+- **gRPC stubs are generated at install time.** `setup.py` adds a setuptools `build_py` hook that
+  runs `grpc_tools.protoc` on every `src/miniredis/**/proto/*.proto`, for editable installs and
+  wheels alike. The generated `*_pb2.py` / `*_pb2_grpc.py` files stay out of git. `grpcio-tools`
+  is pinned exactly in `[build-system].requires`, and the runtime `grpcio` / `protobuf` floors
+  equal that pin (generated code refuses to import under an older runtime).
+- **Developer tasks** (no `make` needed): `python scripts/dev.py test|lint|fmt|proto`.
+- **Lint and types**: `ruff` (lint + format, line length 110) and `mypy` (`check_untyped_defs`),
+  configured in `pyproject.toml`; `pre-commit install` runs ruff and basic file checks on every commit.
+- **Timeouts**: every test has a 120 s limit (`pytest-timeout`).
+- **CI** (`.github/workflows/ci.yml`): lint; tests on Linux/Windows/macOS × Python 3.11–3.13 with
+  coverage; a wheel install check; a Docker image build.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and commit style.
+
 ---
 
 ## FA-2: Latency Benchmark, Lamport Timeline, and Clock Sync
@@ -329,24 +359,17 @@ The command takes no arguments. It queries every configured replica via a `GetPr
 | `UNREACHABLE` | The `GetProgress` RPC failed or timed out. |
 | `STALE_VIEW` | The primary epoch changed while collecting responses; the report may be incoherent. |
 
-### Protobuf Regeneration (Windows)
+### Protobuf Regeneration
 
-The replication protobuf definitions live in `src/miniredis/replication/proto/replication.proto`. Generated stubs are **not** committed. After editing the `.proto` file, regenerate stubs with:
+Generated stubs are **not** committed. `pip install -e .` generates them automatically (P1 build
+hook). After editing a `.proto` file, regenerate them from the repository root (PowerShell or bash):
 
 ```powershell
-# From the repository root
-python -m grpc_tools.protoc `
-    -I src `
-    --python_out=src `
-    --grpc_python_out=src `
-    src/miniredis/election/proto/election.proto `
-    src/miniredis/health/proto/health.proto `
-    src/miniredis/mutex/proto/mutex.proto `
-    src/miniredis/replication/proto/replication.proto `
-    src/miniredis/time_sync/proto/time.proto
+python scripts/gen_proto.py      # or: python scripts/dev.py proto
 ```
 
-`grpcio-tools` is declared as a project dependency and is installed by `pip install -e .` or `pip install -e ".[dev]"`.
+The script compiles every `.proto` under `src/miniredis/**/proto/`. `grpcio-tools` is part of the
+`dev` extra (`pip install -e ".[dev]"`) and of the build requirements.
 
 ### Unit and Integration Test Commands
 
@@ -394,7 +417,7 @@ Expected results:
 - `test_deployment.py` — 5 tests validating Docker and Terraform deployment configurations.
 - `test_leader_recovery.py` — 26 tests covering safe bootstrap, failover, old-primary rejoin (Bully and Ring, async and quorum), epoch fencing, symmetric and asymmetric partitions, replica repair (gap, stalled lag, divergent digest), write bursts and concurrent startup.
 - `test_docker_failover.py` — 2 opt-in Docker tests (skipped unless `MINIREDIS_DOCKER_TESTS=1`).
-- Full suite — **269 passed, 2 skipped** (all async tests share one session event loop; see `tests/conftest.py`).
+- Full suite — **378 passed, 2 skipped** (all async tests share one session event loop; see `tests/conftest.py`).
 
 ### Three-Node Demonstration
 
