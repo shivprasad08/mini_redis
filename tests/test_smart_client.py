@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from miniredis.protocol import CommandParser
 from miniredis.smart_client import (
     ClusterUnavailableError,
     CommandError,
@@ -109,19 +110,30 @@ class FlakyPrimary:
         self.reads = 0
 
     async def handle(self, reader, writer) -> None:
-        data = await reader.read(65536)
-        if b"ROLE" in data:
+        # Count by the command actually received. A connection that closes before
+        # sending a full command (a probe, a cancelled attempt) is neither a read
+        # nor a write.
+        parser = CommandParser()
+        command = None
+        while command is None:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            parser.feed(chunk)
+            command = parser.try_parse()
+        name = command.name if command is not None else None
+        if name == "ROLE":
             body = json.dumps(
                 {"node_id": "flaky", "role": "primary", "epoch": 1, "accepts_writes": True}
             ).encode()
             writer.write(b"$%d\r\n%s\r\n" % (len(body), body))
             await writer.drain()
-        elif b"MEMBERS" in data:  # membership discovery (gossip feature), not a read
+        elif name == "MEMBERS":  # membership discovery (gossip feature), not a read
             writer.write(b"-ERR membership is not enabled on this node\r\n")
             await writer.drain()
-        elif b"SET" in data:
+        elif name == "SET":
             self.writes += 1
-        else:
+        elif name == "GET":
             self.reads += 1
         writer.close()
 
