@@ -6,7 +6,9 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 
 # Install grpcio and grpcio-tools required for compilation and execution
-RUN pip install --no-cache-dir grpcio>=1.59.0 grpcio-tools>=1.59.0
+# Specifiers are quoted: unquoted, the shell reads ">=1.59.0" as an output redirect and
+# pip installs unpinned packages. Same pins as pyproject.toml ([build-system] + runtime).
+RUN pip install --no-cache-dir "grpcio>=1.84.0" "grpcio-tools==1.84.0" "protobuf>=7.35.1,<8"
 
 # Copy application source including .proto files
 COPY src/ ./src/
