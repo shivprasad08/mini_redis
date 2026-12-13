@@ -15,7 +15,9 @@ instant are two nodes authorized to accept primary writes.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import re
 import socket
 from collections.abc import Callable
 
@@ -251,6 +253,20 @@ def _free_ports(count: int) -> list[int]:
     return ports
 
 
+# _free_ports() releases its ports before a node binds them, so another socket (often an
+# outgoing connection's ephemeral port) can take one in between. Starting a node retries
+# with fresh ports when that happens.
+PORT_ATTEMPTS = 4
+_ADDR_IN_USE = {errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", errno.EADDRINUSE)}
+
+
+def _is_port_conflict(exc: BaseException) -> bool:
+    if isinstance(exc, OSError) and exc.errno in _ADDR_IN_USE:
+        return True
+    # grpc.aio reports a failed bind as RuntimeError("Failed to bind to address ...").
+    return isinstance(exc, RuntimeError) and "Failed to bind" in str(exc)
+
+
 class FaultInjector:
     """Directional per-RPC network faults between named nodes."""
 
@@ -279,6 +295,10 @@ class FaultInjector:
     def heal(self) -> None:
         self._blocked.clear()
 
+    def readdress(self, old_address: str, new_address: str) -> None:
+        """A node moved to a new port (see LocalCluster.start); keep its faults."""
+        self._address_to_node[new_address] = self._address_to_node.pop(old_address)
+
     def filter_for(self, source: str) -> Callable[[str, str], bool]:
         def _allowed(rpc_name: str, target_address: str) -> bool:
             target = self._address_to_node.get(target_address)
@@ -306,6 +326,7 @@ class LocalCluster:
         self.overlap_seconds = 0.0  # sampled time with more than one write-authorized primary
         self.same_epoch_overlap = False  # two authorized primaries sharing one epoch: never allowed
         self._monitor: asyncio.Task[None] | None = None
+        self._started: set[str] = set()  # node ids started at least once
 
     def config(self, node_id: str) -> NodeConfig:
         is_primary = node_id == "node-a"
@@ -330,11 +351,42 @@ class LocalCluster:
         )
 
     async def start(self, *node_ids: str) -> None:
-        new = {nid: MiniRedisNode(self.config(nid)) for nid in node_ids}
-        self.nodes.update(new)
-        await asyncio.gather(*(node.start() for node in new.values()))
+        for attempt in range(1, PORT_ATTEMPTS + 1):
+            new = {nid: MiniRedisNode(self.config(nid)) for nid in node_ids}
+            self.nodes.update(new)
+            results = await asyncio.gather(*(node.start() for node in new.values()), return_exceptions=True)
+            errors = {nid: r for nid, r in zip(new, results, strict=True) if isinstance(r, BaseException)}
+            if not errors:
+                self._started.update(node_ids)
+                break
+            # Undo the whole group: every node of it is rebuilt from the (new) config.
+            for nid in new:
+                self.nodes.pop(nid, None)
+            await asyncio.gather(*(node.stop() for node in new.values()), return_exceptions=True)
+            conflicts = [nid for nid, exc in errors.items() if _is_port_conflict(exc)]
+            if (
+                attempt == PORT_ATTEMPTS
+                or len(conflicts) < len(errors)
+                or not all(self._can_move(nid) for nid in conflicts)
+            ):
+                raise next(iter(errors.values()))
+            for nid in conflicts:
+                self._move_to_new_ports(nid)
         if self._monitor is None:
             self._monitor = asyncio.create_task(self._watch_primaries())
+
+    def _can_move(self, node_id: str) -> bool:
+        """Only a node's first start may move it, and only while no running node was
+        configured with its ports: after a start, peers may know it by gossip too."""
+        if node_id in self._started:
+            return False
+        ports = re.compile(rf"127\.0\.0\.1:({self.tcp[node_id]}|{self.grpc[node_id]})(?!\d)")
+        return not any(ports.search(repr(node._config)) for node in self.nodes.values())
+
+    def _move_to_new_ports(self, node_id: str) -> None:
+        old_grpc = f"127.0.0.1:{self.grpc[node_id]}"
+        self.tcp[node_id], self.grpc[node_id] = _free_ports(2)
+        self.faults.readdress(old_grpc, f"127.0.0.1:{self.grpc[node_id]}")
 
     async def stop(self, node_id: str) -> None:
         await self.nodes.pop(node_id).stop()
@@ -469,6 +521,20 @@ async def test_fresh_bootstrap_initial_primary(cluster_factory, election_algo: s
     )
     assert await cluster.command("node-b", "SET", "x", "y") != b"+OK"
     assert cluster.max_concurrent_primaries == 1
+
+
+async def test_harness_moves_a_node_off_a_port_taken_before_its_first_start(cluster_factory) -> None:
+    cluster = cluster_factory()
+    taken = cluster.tcp["node-b"]
+    squatter = socket.socket()
+    squatter.bind(("127.0.0.1", taken))
+    squatter.listen()
+    try:
+        await _bootstrap(cluster)
+    finally:
+        squatter.close()
+    assert cluster.tcp["node-b"] != taken
+    assert await cluster.command("node-b", "PING") == b"+PONG"
 
 
 async def test_isolated_configured_primary_never_self_promotes(cluster_factory) -> None:
