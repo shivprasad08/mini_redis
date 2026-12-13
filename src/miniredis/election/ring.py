@@ -549,7 +549,8 @@ class RingElection(LeadershipMixin):
                     )
                     await self._lamport_clock.receive(resp.lamport_timestamp)
                     break
-                except Exception:
+                except Exception:  # any RPC failure: try the next successor in the ring
+                    logger.exception("[RING] Failed to forward coordinator to %s; trying next", target_id)
                     continue
 
     # ── Promotion & Demotion Lifecycle ──────────────────────────────

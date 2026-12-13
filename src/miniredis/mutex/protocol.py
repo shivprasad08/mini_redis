@@ -19,9 +19,12 @@ Total ordering:
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class LockState(str, Enum):  # noqa: UP042  # StrEnum would change str(LockState.X); keep the wire/log format
@@ -98,7 +101,8 @@ class FencingToken:
         if not isinstance(other, FencingToken):
             try:
                 other = FencingToken.from_str(other)
-            except Exception:
+            except Exception:  # *other* may be any object; its str() can fail in any way
+                logger.exception("Cannot compare a FencingToken with a %s", type(other).__name__)
                 return NotImplemented
         return self._sort_key() < other._sort_key()
 
@@ -106,7 +110,8 @@ class FencingToken:
         if not isinstance(other, FencingToken):
             try:
                 other = FencingToken.from_str(other)
-            except Exception:
+            except Exception:  # *other* may be any object; its str() can fail in any way
+                logger.exception("Cannot compare a FencingToken with a %s", type(other).__name__)
                 return NotImplemented
         return self._sort_key() <= other._sort_key()
 
@@ -114,7 +119,8 @@ class FencingToken:
         if not isinstance(other, FencingToken):
             try:
                 other = FencingToken.from_str(other)
-            except Exception:
+            except Exception:  # *other* may be any object; its str() can fail in any way
+                logger.exception("Cannot compare a FencingToken with a %s", type(other).__name__)
                 return NotImplemented
         return self._sort_key() > other._sort_key()
 
@@ -122,7 +128,8 @@ class FencingToken:
         if not isinstance(other, FencingToken):
             try:
                 other = FencingToken.from_str(other)
-            except Exception:
+            except Exception:  # *other* may be any object; its str() can fail in any way
+                logger.exception("Cannot compare a FencingToken with a %s", type(other).__name__)
                 return NotImplemented
         return self._sort_key() >= other._sort_key()
 
@@ -130,6 +137,7 @@ class FencingToken:
         if not isinstance(other, FencingToken):
             try:
                 other = FencingToken.from_str(other)
-            except Exception:
+            except Exception:  # *other* may be any object; its str() can fail in any way
+                logger.exception("Cannot compare a FencingToken with a %s", type(other).__name__)
                 return False
         return self._sort_key() == other._sort_key()

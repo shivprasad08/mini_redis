@@ -172,7 +172,7 @@ async def fenced_set(d: Dispatcher, command: Command, writer: asyncio.StreamWrit
 
     try:
         token = FencingToken.from_str(token_str)
-    except Exception:
+    except ValueError:  # from_str on text fails only in int()
         return encode_error("ERR invalid fencing token format")
 
     def plan() -> bytes | WriteIntent:
@@ -191,7 +191,7 @@ async def fenced_set(d: Dispatcher, command: Command, writer: asyncio.StreamWrit
                     return encode_error(
                         f"ERR stale fencing token {token} (current high-water mark is {current_parsed})"
                     )
-            except Exception:
+            except ValueError:  # stored watermarks are FencingTokens; from_str(text) fails only in int()
                 pass
 
         expiry_deadline_ms = 0

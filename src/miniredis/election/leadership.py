@@ -447,8 +447,10 @@ class LeadershipReconciler:
                 task.cancel()
                 try:
                     await task
-                except (asyncio.CancelledError, Exception):
+                except asyncio.CancelledError:
                     pass
+                except Exception:  # stopping anyway; any failure of the task is only reported
+                    logger.exception("Leadership task failed while stopping on %s", self._node_id)
         self._task = None
         self._election_task = None
 

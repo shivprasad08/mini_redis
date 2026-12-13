@@ -154,8 +154,8 @@ async def handle_connection(
         try:
             writer.close()
             await writer.wait_closed()
-        except Exception:
-            pass
+        except Exception:  # the peer may already be gone (reset); nothing to clean up
+            logger.debug("Closing connection %s failed", peer, exc_info=True)
         logger.info("Connection closed: %s", peer)
 
 

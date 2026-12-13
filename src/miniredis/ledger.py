@@ -106,6 +106,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from miniredis.mutex.protocol import FencingWatermarkError
+
 logger = logging.getLogger(__name__)
 
 FORMAT_VERSION = 1
@@ -752,7 +754,7 @@ def replay(records: list[LedgerRecord], store: Any, progress: Any = None) -> tup
             if p["token"]:
                 try:
                     store.fenced_set(key, value, p["token"], expires_at=expires_at)
-                except Exception:
+                except (FencingWatermarkError, ValueError):
                     pass  # the original write was refused the same way
             else:
                 store.set(
