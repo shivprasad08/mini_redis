@@ -1,0 +1,1995 @@
+{
+ "debug": [
+  {
+   "conn": "a",
+   "command": [
+    "DEBUG"
+   ],
+   "reply": "-ERR syntax: DEBUG CORRUPT <key> <value> | DEBUG DROP <key>\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEBUG",
+    "CORRUPT",
+    "k"
+   ],
+   "reply": "-ERR syntax: DEBUG CORRUPT <key> <value> | DEBUG DROP <key>\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEBUG",
+    "corrupt",
+    "k",
+    "bad"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$3\r\nbad\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEBUG",
+    "DROP",
+    "k"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEBUG",
+    "DROP",
+    "k"
+   ],
+   "reply": ":0\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEBUG",
+    "FLUSH"
+   ],
+   "reply": "-ERR syntax: DEBUG CORRUPT <key> <value> | DEBUG DROP <key>\r\n"
+  }
+ ],
+ "del": [
+  {
+   "conn": "a",
+   "command": [
+    "DEL"
+   ],
+   "reply": "-ERR wrong number of arguments for 'DEL' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "a",
+    "b"
+   ],
+   "reply": "-ERR wrong number of arguments for 'DEL' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": ":0\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": ":0\r\n"
+  }
+ ],
+ "exec_commit_not_durable": [
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "a",
+    "1"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "-UNCERTAIN transaction 1-1 committed but not applied here: commit applied but not durable: fsync failed\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "a"
+   ],
+   "reply": "$1\r\n1\r\n"
+  }
+ ],
+ "exec_commit_not_persisted": [
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "a",
+    "1"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "-UNCERTAIN transaction 1-1 committed but not applied here: commit not persisted: disk full\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "a"
+   ],
+   "reply": "-ERR key 'a' is locked by transaction 1-1 (prepared, waiting for its decision)\r\n"
+  }
+ ],
+ "exec_commit_with_replicator": [
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "a",
+    "1"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "a"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "*2\r\n+OK\r\n:1\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "a"
+   ],
+   "reply": "$-1\r\n"
+  }
+ ],
+ "exists": [
+  {
+   "conn": "a",
+   "command": [
+    "EXISTS"
+   ],
+   "reply": "-ERR wrong number of arguments for 'EXISTS' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXISTS",
+    "a",
+    "b"
+   ],
+   "reply": "-ERR wrong number of arguments for 'EXISTS' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXISTS",
+    "k"
+   ],
+   "reply": ":0\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXISTS",
+    "k"
+   ],
+   "reply": ":1\r\n"
+  }
+ ],
+ "expire": [
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE"
+   ],
+   "reply": "-ERR wrong number of arguments for 'EXPIRE' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "k"
+   ],
+   "reply": "-ERR wrong number of arguments for 'EXPIRE' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "k",
+    "ten"
+   ],
+   "reply": "-ERR value is not an integer or out of range\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "k",
+    "0"
+   ],
+   "reply": "-ERR invalid expire time in 'EXPIRE' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "k",
+    "-1"
+   ],
+   "reply": "-ERR invalid expire time in 'EXPIRE' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "missing",
+    "5"
+   ],
+   "reply": ":0\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "k",
+    "5"
+   ],
+   "reply": ":1\r\n"
+  }
+ ],
+ "fenced_set": [
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v"
+   ],
+   "reply": "-ERR wrong number of arguments for 'FENCED_SET' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1",
+    "EX"
+   ],
+   "reply": "-ERR wrong number of arguments for 'FENCED_SET' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1",
+    "PX",
+    "5"
+   ],
+   "reply": "-ERR syntax error: unexpected option 'PX'\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1",
+    "EX",
+    "ten"
+   ],
+   "reply": "-ERR value is not an integer or out of range\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1",
+    "EX",
+    "0"
+   ],
+   "reply": "-ERR invalid expire time in 'FENCED_SET' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "not:a:token:at:all"
+   ],
+   "reply": "-ERR invalid fencing token format\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v2",
+    "1:5:2:n1"
+   ],
+   "reply": "-ERR stale fencing token 1:5:2:n1 (current high-water mark is 1:5:2:n1)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v3",
+    "1:6:3:n1",
+    "EX",
+    "10"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "fk"
+   ],
+   "reply": "$2\r\nv3\r\n"
+  }
+ ],
+ "fenced_set_ledger_fails": [
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1"
+   ],
+   "reply": "-ERR write not persisted: disk full\r\n"
+  }
+ ],
+ "fenced_set_minority": [
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1"
+   ],
+   "reply": "-READONLY cannot reach a majority of the cluster (1/3)\r\n"
+  }
+ ],
+ "fenced_set_not_durable": [
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1"
+   ],
+   "reply": "-ERR write applied but not durable: fsync failed\r\n"
+  }
+ ],
+ "fenced_set_on_replica": [
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1"
+   ],
+   "reply": "+OK\r\n"
+  }
+ ],
+ "fenced_set_stale_watermark": [
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:1:n1"
+   ],
+   "reply": "-ERR stale fencing token 1:5:1:n1 (current high-water mark is 1:5:2:n1)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1"
+   ],
+   "reply": "-ERR stale fencing token 1:5:2:n1 (current high-water mark is 1:5:2:n1)\r\n"
+  }
+ ],
+ "fenced_set_without_quorum": [
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1"
+   ],
+   "reply": "-READONLY quorum write failed: \r\n"
+  }
+ ],
+ "get": [
+  {
+   "conn": "a",
+   "command": [
+    "GET"
+   ],
+   "reply": "-ERR wrong number of arguments for 'GET' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "a",
+    "b"
+   ],
+   "reply": "-ERR wrong number of arguments for 'GET' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "missing"
+   ],
+   "reply": "$-1\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$1\r\nv\r\n"
+  }
+ ],
+ "keys_locked_by_prepared_txn": [
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "held"
+   ],
+   "reply": "-ERR key 'held' is locked by transaction 1-99 (prepared, waiting for its decision)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXISTS",
+    "held"
+   ],
+   "reply": "-ERR key 'held' is locked by transaction 1-99 (prepared, waiting for its decision)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "held",
+    "x"
+   ],
+   "reply": "-ERR key 'held' is locked by transaction 1-99 (prepared, waiting for its decision)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "held"
+   ],
+   "reply": "-ERR key 'held' is locked by transaction 1-99 (prepared, waiting for its decision)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "held",
+    "5"
+   ],
+   "reply": "-ERR key 'held' is locked by transaction 1-99 (prepared, waiting for its decision)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "held",
+    "x",
+    "1:5:2:n1"
+   ],
+   "reply": "-ERR key 'held' is locked by transaction 1-99 (prepared, waiting for its decision)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "held",
+    "y"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "-ERR transaction 1-1 aborted: n1 voted NO: key 'held' is locked by transaction 1-99\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "TXSTATUS"
+   ],
+   "reply": "$755\r\n{\"node_id\": \"n1\", \"metrics\": {\"commits\": 0, \"aborts\": {\"participant_no\": 1}, \"aborts_total\": 1, \"prepared\": 1, \"in_doubt\": 1}, \"locked_keys\": {\"held\": \"1-99\"}, \"recent\": [{\"txid\": \"1-1\", \"state\": \"ABORTED\", \"coordinator\": \"n1\", \"epoch\": 1, \"ops\": [{\"op\": \"SET\", \"key\": \"held\"}], \"participants\": [\"n1\"], \"votes\": {\"n1\": \"NO: key 'held' is locked by transaction 1-99\"}, \"reason\": \"n1 voted NO: key 'held' is locked by transaction 1-99\", \"applied\": false, \"started_ms\": 1700000000000, \"decided_ms\": 1700000000000}, {\"txid\": \"1-99\", \"state\": \"PREPARED\", \"coordinator\": \"node-x\", \"epoch\": 1, \"ops\": [{\"op\": \"SET\", \"key\": \"held\"}], \"participants\": [\"node-x\", \"n1\"], \"votes\": {}, \"reason\": \"\", \"applied\": false, \"started_ms\": 1700000000000, \"decided_ms\": null}]}\r\n"
+  }
+ ],
+ "leave_refused": [
+  {
+   "conn": "a",
+   "command": [
+    "LEAVE"
+   ],
+   "reply": "-ERR leave refused: the primary cannot leave; fail over first\r\n"
+  }
+ ],
+ "locks": [
+  {
+   "conn": "a",
+   "command": [
+    "LOCK"
+   ],
+   "reply": "-ERR wrong number of arguments for 'LOCK' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "LOCK",
+    "a",
+    "b"
+   ],
+   "reply": "-ERR wrong number of arguments for 'LOCK' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "LOCK",
+    "r"
+   ],
+   "reply": "$8\r\n1:5:2:n1\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "UNLOCK"
+   ],
+   "reply": "-ERR wrong number of arguments for 'UNLOCK' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "UNLOCK",
+    "r",
+    "t",
+    "x"
+   ],
+   "reply": "-ERR wrong number of arguments for 'UNLOCK' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "UNLOCK",
+    "r"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "UNLOCK",
+    "r",
+    "1:5:2:n1"
+   ],
+   "reply": "+OK\r\n"
+  }
+ ],
+ "locks_disabled": [
+  {
+   "conn": "a",
+   "command": [
+    "LOCK",
+    "r"
+   ],
+   "reply": "-ERR lock service not available\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "UNLOCK",
+    "r"
+   ],
+   "reply": "-ERR lock service not available\r\n"
+  }
+ ],
+ "locks_fail": [
+  {
+   "conn": "a",
+   "command": [
+    "LOCK",
+    "r"
+   ],
+   "reply": "-ERR lock acquisition failed: Timed out waiting for lock on r\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "UNLOCK",
+    "r",
+    "1:5:2:n1"
+   ],
+   "reply": "-ERR unlock failed: lock on r is not held by 127.0.0.1:50000\r\n"
+  }
+ ],
+ "membership": [
+  {
+   "conn": "a",
+   "command": [
+    "MEMBERS",
+    "x"
+   ],
+   "reply": "-ERR wrong number of arguments for 'MEMBERS' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "MEMBERS"
+   ],
+   "reply": "$51\r\n{\"members\": [{\"node_id\": \"n1\", \"status\": \"ALIVE\"}]}\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "LEAVE",
+    "a",
+    "b"
+   ],
+   "reply": "-ERR wrong number of arguments for 'LEAVE' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "LEAVE"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "LEAVE",
+    "node-d"
+   ],
+   "reply": "+OK\r\n"
+  }
+ ],
+ "membership_disabled": [
+  {
+   "conn": "a",
+   "command": [
+    "MEMBERS"
+   ],
+   "reply": "-ERR membership is not enabled on this node\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "LEAVE"
+   ],
+   "reply": "-ERR membership is not enabled on this node\r\n"
+  }
+ ],
+ "merkle": [
+  {
+   "conn": "a",
+   "command": [
+    "MERKLE",
+    "x"
+   ],
+   "reply": "-ERR wrong number of arguments for 'MERKLE' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "MERKLE"
+   ],
+   "reply": "$32\r\n{\"root\": \"ff00\", \"buckets\": 256}\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "REPAIR",
+    "x"
+   ],
+   "reply": "-ERR wrong number of arguments for 'REPAIR' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "REPAIR"
+   ],
+   "reply": "$47\r\n{\"buckets_differing\": 2, \"keys_transferred\": 5}\r\n"
+  }
+ ],
+ "merkle_disabled": [
+  {
+   "conn": "a",
+   "command": [
+    "MERKLE"
+   ],
+   "reply": "-ERR Merkle repair is not enabled on this node\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "REPAIR"
+   ],
+   "reply": "-ERR Merkle repair is not enabled on this node\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEBUG",
+    "DROP",
+    "k"
+   ],
+   "reply": "-ERR DEBUG commands are disabled (start the node with --enable-debug-commands)\r\n"
+  }
+ ],
+ "multi_commit": [
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "b",
+    "x"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "a",
+    "1"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "b"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "zz"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "*3\r\n+OK\r\n:1\r\n:0\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "a"
+   ],
+   "reply": "$1\r\n1\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "b"
+   ],
+   "reply": "$-1\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "TXSTATUS"
+   ],
+   "reply": "$438\r\n{\"node_id\": \"n1\", \"metrics\": {\"commits\": 1, \"aborts\": {}, \"aborts_total\": 0, \"prepared\": 0, \"in_doubt\": 0}, \"locked_keys\": {}, \"recent\": [{\"txid\": \"1-1\", \"state\": \"COMMITTED\", \"coordinator\": \"n1\", \"epoch\": 1, \"ops\": [{\"op\": \"SET\", \"key\": \"a\"}, {\"op\": \"DEL\", \"key\": \"b\"}, {\"op\": \"DEL\", \"key\": \"zz\"}], \"participants\": [\"n1\"], \"votes\": {\"n1\": \"YES\"}, \"reason\": \"\", \"applied\": true, \"started_ms\": 1700000000000, \"decided_ms\": 1700000000000}]}\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "TXSTATUS",
+    "1-1"
+   ],
+   "reply": "$353\r\n{\"txid\": \"1-1\", \"state\": \"COMMITTED\", \"coordinator\": \"n1\", \"epoch\": 1, \"ops\": [{\"op\": \"SET\", \"key\": \"a\"}, {\"op\": \"DEL\", \"key\": \"b\"}, {\"op\": \"DEL\", \"key\": \"zz\"}], \"participants\": [\"n1\"], \"votes\": {\"n1\": \"YES\"}, \"reason\": \"\", \"applied\": true, \"started_ms\": 1700000000000, \"decided_ms\": 1700000000000, \"decision\": \"COMMITTED\", \"nodes\": {\"n1\": \"COMMITTED\"}}\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "TXSTATUS",
+    "9-9"
+   ],
+   "reply": "$132\r\n{\"txid\": \"9-9\", \"coordinator\": \"\", \"votes\": {}, \"reason\": \"\", \"state\": \"UNKNOWN\", \"decision\": \"UNKNOWN\", \"nodes\": {\"n1\": \"UNKNOWN\"}}\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "TXSTATUS",
+    "a",
+    "b"
+   ],
+   "reply": "-ERR wrong number of arguments for 'TXSTATUS' command\r\n"
+  }
+ ],
+ "multi_discard": [
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "a",
+    "1"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DISCARD"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DISCARD"
+   ],
+   "reply": "-ERR DISCARD without MULTI\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "a"
+   ],
+   "reply": "$-1\r\n"
+  }
+ ],
+ "multi_empty_exec": [
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "*0\r\n"
+  }
+ ],
+ "multi_errors": [
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "-ERR EXEC without MULTI\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DISCARD"
+   ],
+   "reply": "-ERR DISCARD without MULTI\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "MULTI",
+    "x"
+   ],
+   "reply": "-ERR wrong number of arguments for 'MULTI' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "-ERR MULTI calls can not be nested\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "WATCH",
+    "k"
+   ],
+   "reply": "-ERR WATCH inside MULTI is not allowed\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "a",
+    "1"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "b"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "a",
+    "1",
+    "EX",
+    "5"
+   ],
+   "reply": "-ERR 'SET' cannot be queued: transactions support 'SET key value' and 'DEL key' only\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "a"
+   ],
+   "reply": "-ERR 'GET' cannot be queued: transactions support 'SET key value' and 'DEL key' only\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "PING"
+   ],
+   "reply": "-ERR 'PING' cannot be queued: transactions support 'SET key value' and 'DEL key' only\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "-EXECABORT Transaction discarded because of previous errors.\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "-ERR EXEC without MULTI\r\n"
+  }
+ ],
+ "multi_in_minority": [
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "a",
+    "1"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "-ERR minority partition, refusing writes\r\n"
+  }
+ ],
+ "multi_on_replica": [
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "a",
+    "1"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "-ERR node is not primary\r\n"
+  }
+ ],
+ "multi_without_txn": [
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "a",
+    "1"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "-ERR transactions are not enabled on this node\r\n"
+  }
+ ],
+ "ping": [
+  {
+   "conn": "a",
+   "command": [
+    "PING"
+   ],
+   "reply": "+PONG\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "PING",
+    "extra"
+   ],
+   "reply": "+PONG\r\n"
+  }
+ ],
+ "pubsub": [
+  {
+   "conn": "a",
+   "command": [
+    "SUBSCRIBE"
+   ],
+   "reply": "-ERR wrong number of arguments for 'SUBSCRIBE' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SUBSCRIBE",
+    "a",
+    "b"
+   ],
+   "reply": "-ERR wrong number of arguments for 'SUBSCRIBE' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "PUBLISH",
+    "news"
+   ],
+   "reply": "-ERR wrong number of arguments for 'PUBLISH' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "PUBLISH",
+    "news",
+    "nobody"
+   ],
+   "reply": ":0\r\n"
+  },
+  {
+   "conn": "sub",
+   "command": [
+    "SUBSCRIBE",
+    "news"
+   ],
+   "reply": "*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n"
+  },
+  {
+   "conn": "sub",
+   "command": [
+    "SUBSCRIBE",
+    "other"
+   ],
+   "reply": "*3\r\n$9\r\nsubscribe\r\n$5\r\nother\r\n:2\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "PUBLISH",
+    "news",
+    "hello"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "PUBLISH",
+    "news",
+    "bin\u0000\r\nary"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "subscriber_frames": {
+    "sub": [
+     "*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$5\r\nhello\r\n",
+     "*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$9\r\nbin\u0000\r\nary\r\n"
+    ]
+   }
+  }
+ ],
+ "repair_failed": [
+  {
+   "conn": "a",
+   "command": [
+    "REPAIR"
+   ],
+   "reply": "-ERR REPAIR failed: primary unreachable\r\n"
+  }
+ ],
+ "repair_refused": [
+  {
+   "conn": "a",
+   "command": [
+    "REPAIR"
+   ],
+   "reply": "-ERR REPAIR refused: this node is the primary\r\n"
+  }
+ ],
+ "role_default": [
+  {
+   "conn": "a",
+   "command": [
+    "ROLE",
+    "x"
+   ],
+   "reply": "-ERR wrong number of arguments for 'ROLE' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "ROLE"
+   ],
+   "reply": "$43\r\n{\"role\": \"primary\", \"accepts_writes\": true}\r\n"
+  }
+ ],
+ "role_minority": [
+  {
+   "conn": "a",
+   "command": [
+    "ROLE"
+   ],
+   "reply": "$73\r\n{\"role\": \"primary\", \"epoch\": 1, \"node_id\": \"n1\", \"accepts_writes\": false}\r\n"
+  }
+ ],
+ "role_replica": [
+  {
+   "conn": "a",
+   "command": [
+    "ROLE"
+   ],
+   "reply": "$44\r\n{\"role\": \"replica\", \"accepts_writes\": false}\r\n"
+  }
+ ],
+ "role_status": [
+  {
+   "conn": "a",
+   "command": [
+    "ROLE"
+   ],
+   "reply": "$72\r\n{\"role\": \"primary\", \"epoch\": 1, \"node_id\": \"n1\", \"accepts_writes\": true}\r\n"
+  }
+ ],
+ "set_arity_and_options": [
+  {
+   "conn": "a",
+   "command": [
+    "SET"
+   ],
+   "reply": "-ERR wrong number of arguments for 'SET' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k"
+   ],
+   "reply": "-ERR wrong number of arguments for 'SET' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v",
+    "EX"
+   ],
+   "reply": "-ERR wrong number of arguments for 'SET' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v",
+    "EX",
+    "1",
+    "x"
+   ],
+   "reply": "-ERR wrong number of arguments for 'SET' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v",
+    "PX",
+    "10"
+   ],
+   "reply": "-ERR unsupported SET option 'PX'\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v",
+    "EX",
+    "ten"
+   ],
+   "reply": "-ERR value is not an integer or out of range\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v",
+    "EX",
+    "0"
+   ],
+   "reply": "-ERR invalid expire time in 'SET' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v",
+    "EX",
+    "-5"
+   ],
+   "reply": "-ERR invalid expire time in 'SET' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v2",
+    "ex",
+    "10"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$2\r\nv2\r\n"
+  }
+ ],
+ "set_in_minority": [
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-ERR minority partition, refusing writes\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": "-ERR minority partition, refusing writes\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "k",
+    "5"
+   ],
+   "reply": "-ERR minority partition, refusing writes\r\n"
+  }
+ ],
+ "set_on_replica": [
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-ERR node is not primary\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": "-ERR node is not primary\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "k",
+    "5"
+   ],
+   "reply": "-ERR node is not primary\r\n"
+  }
+ ],
+ "set_with_replicator": [
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": ":0\r\n"
+  }
+ ],
+ "snapshot": [
+  {
+   "conn": "a",
+   "command": [
+    "SNAPSHOT"
+   ],
+   "reply": "$120\r\n{\n  \"snapshot_id\": \"snap-n1-0123456789ab\",\n  \"status\": \"COMPLETED\",\n  \"nodes\": {\n    \"n1\": {\n      \"keys\": 1\n    }\n  }\n}\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SNAPSHOT",
+    "GET",
+    "snap-n1-0123456789ab"
+   ],
+   "reply": "$68\r\n{\n  \"snapshot_id\": \"snap-n1-0123456789ab\",\n  \"status\": \"COMPLETED\"\n}\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SNAPSHOT",
+    "get",
+    "snap-n1-ffffffffffff"
+   ],
+   "reply": "-ERR unknown snapshot id\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SNAPSHOT",
+    "GET",
+    "not-an-id"
+   ],
+   "reply": "-ERR invalid snapshot id\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SNAPSHOT",
+    "GET"
+   ],
+   "reply": "-ERR syntax error: SNAPSHOT [GET <snapshot-id>]\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SNAPSHOT",
+    "LIST",
+    "x"
+   ],
+   "reply": "-ERR syntax error: SNAPSHOT [GET <snapshot-id>]\r\n"
+  }
+ ],
+ "snapshot_disabled": [
+  {
+   "conn": "a",
+   "command": [
+    "SNAPSHOT"
+   ],
+   "reply": "-ERR snapshots are not enabled on this node\r\n"
+  }
+ ],
+ "snapshot_failed": [
+  {
+   "conn": "a",
+   "command": [
+    "SNAPSHOT"
+   ],
+   "reply": "-ERR SNAPSHOT snap-n1-0123456789ab FAILED: node-b: INCOMPLETE\r\n"
+  }
+ ],
+ "staleness": [
+  {
+   "conn": "a",
+   "command": [
+    "STALENESS",
+    "x"
+   ],
+   "reply": "-ERR wrong number of arguments for 'STALENESS' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "STALENESS"
+   ],
+   "reply": "$359\r\n{\n  \"primary_node_id\": \"n1\",\n  \"primary_epoch\": 1,\n  \"primary_last_applied_sequence\": 0,\n  \"nodes\": [\n    {\n      \"node_id\": \"n1\",\n      \"role\": \"primary\",\n      \"epoch\": 1,\n      \"last_applied_sequence\": 0,\n      \"history_digest\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\n      \"status\": \"LOCAL_PRIMARY\",\n      \"lag\": 0\n    }\n  ]\n}\r\n"
+  }
+ ],
+ "staleness_on_replica": [
+  {
+   "conn": "a",
+   "command": [
+    "STALENESS"
+   ],
+   "reply": "-ERR STALENESS must be run on the primary node\r\n"
+  }
+ ],
+ "staleness_without_progress": [
+  {
+   "conn": "a",
+   "command": [
+    "STALENESS"
+   ],
+   "reply": "-ERR no replication configured on this node\r\n"
+  }
+ ],
+ "txstatus_disabled": [
+  {
+   "conn": "a",
+   "command": [
+    "TXSTATUS"
+   ],
+   "reply": "-ERR transactions are not enabled on this node\r\n"
+  }
+ ],
+ "unknown_command": [
+  {
+   "conn": "a",
+   "command": [
+    "FOO"
+   ],
+   "reply": "-ERR unknown command 'FOO'\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "foo",
+    "x"
+   ],
+   "reply": "-ERR unknown command 'FOO'\r\n"
+  }
+ ],
+ "verify_bad": [
+  {
+   "conn": "a",
+   "command": [
+    "VERIFY"
+   ],
+   "reply": "-ERR VERIFY FAILED: record 4: hash chain broken\r\n"
+  }
+ ],
+ "verify_disabled": [
+  {
+   "conn": "a",
+   "command": [
+    "VERIFY",
+    "x"
+   ],
+   "reply": "-ERR wrong number of arguments for 'VERIFY' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "VERIFY"
+   ],
+   "reply": "-ERR persistence is disabled on this node\r\n"
+  }
+ ],
+ "verify_ok": [
+  {
+   "conn": "a",
+   "command": [
+    "VERIFY"
+   ],
+   "reply": "$199\r\n{\n  \"ok\": true,\n  \"path\": \"data/n1/ledger.jsonl\",\n  \"records\": 4,\n  \"last_epoch\": 1,\n  \"last_sequence\": 4,\n  \"head_hash\": \"cd\",\n  \"first_invalid_line\": null,\n  \"error\": null,\n  \"torn_tail_bytes\": 0\n}\r\n"
+  }
+ ],
+ "watch": [
+  {
+   "conn": "a",
+   "command": [
+    "WATCH"
+   ],
+   "reply": "-ERR wrong number of arguments for 'WATCH' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "UNWATCH"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "WATCH",
+    "w"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "other",
+   "command": [
+    "SET",
+    "w",
+    "changed"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "a",
+    "1"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "-ERR transaction 1-1 aborted: watched key 'w' changed\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "a"
+   ],
+   "reply": "$-1\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "WATCH",
+    "w"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "UNWATCH"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "other",
+   "command": [
+    "SET",
+    "w",
+    "again"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "a",
+    "2"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "*1\r\n+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "TXSTATUS"
+   ],
+   "reply": "$649\r\n{\"node_id\": \"n1\", \"metrics\": {\"commits\": 1, \"aborts\": {\"watch\": 1}, \"aborts_total\": 1, \"prepared\": 0, \"in_doubt\": 0}, \"locked_keys\": {}, \"recent\": [{\"txid\": \"1-2\", \"state\": \"COMMITTED\", \"coordinator\": \"n1\", \"epoch\": 1, \"ops\": [{\"op\": \"SET\", \"key\": \"a\"}], \"participants\": [\"n1\"], \"votes\": {\"n1\": \"YES\"}, \"reason\": \"\", \"applied\": true, \"started_ms\": 1700000000000, \"decided_ms\": 1700000000000}, {\"txid\": \"1-1\", \"state\": \"ABORTED\", \"coordinator\": \"n1\", \"epoch\": 1, \"ops\": [{\"op\": \"SET\", \"key\": \"a\"}], \"participants\": [\"n1\"], \"votes\": {}, \"reason\": \"watched key 'w' changed\", \"applied\": false, \"started_ms\": 1700000000000, \"decided_ms\": 1700000000000}]}\r\n"
+  }
+ ],
+ "writes_ledger_append_fails": [
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-ERR write not persisted: disk full\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": "-ERR write not persisted: disk full\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "k",
+    "5"
+   ],
+   "reply": "-ERR write not persisted: disk full\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$6\r\nseeded\r\n"
+  }
+ ],
+ "writes_ledger_not_durable": [
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-ERR write applied but not durable: fsync failed\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "k",
+    "5"
+   ],
+   "reply": "-ERR write applied but not durable: fsync failed\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": "-ERR write applied but not durable: fsync failed\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$-1\r\n"
+  }
+ ],
+ "writes_ledger_ok": [
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "k",
+    "5"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": ":1\r\n"
+  }
+ ],
+ "writes_without_progress": [
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": ":1\r\n"
+  }
+ ],
+ "writes_without_quorum": [
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-ERR quorum not reached, write not applied\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": "-ERR quorum not reached, write not applied\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "k",
+    "5"
+   ],
+   "reply": "-ERR quorum not reached, write not applied\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$6\r\nseeded\r\n"
+  }
+ ]
+}
