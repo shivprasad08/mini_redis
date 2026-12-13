@@ -13,15 +13,26 @@ higher source; in the environment their items are separated by ``;``.
 from __future__ import annotations
 
 import argparse
-import math
 import os
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from miniredis.config_settings import SETTINGS, Setting, finite_float, non_negative_finite_float
+
 if TYPE_CHECKING:
     from miniredis.election.election import PeerEndpoint
+
+__all__ = [
+    "SETTINGS",
+    "ConfigError",
+    "NodeConfig",
+    "Setting",
+    "finite_float",
+    "load_config",
+    "non_negative_finite_float",
+]
 
 BootstrapRole = Literal["primary", "replica"]
 WriteMode = Literal["async", "quorum"]
@@ -66,6 +77,7 @@ class NodeConfig:
     txn_timeout_ms: int = 2000  # 2PC: votes must arrive within this time, else ABORT
     merkle_repair: bool = True  # anti-entropy: diff Merkle trees before falling back to a full snapshot
     enable_debug_commands: bool = False  # demo only: DEBUG CORRUPT/DROP change the local store
+    lab_mode: bool = True  # teaching mechanisms on; see miniredis.lab_mode
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -80,193 +92,6 @@ class ConfigError(ValueError):
     """A configuration value is invalid; the message names its source."""
 
 
-def non_negative_finite_float(value: str) -> float:
-    """Parse CLI float options that represent milliseconds."""
-    try:
-        parsed = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("value must be a number") from exc
-    if not math.isfinite(parsed) or parsed < 0:
-        raise argparse.ArgumentTypeError("value must be finite and non-negative")
-    return parsed
-
-
-def finite_float(value: str) -> float:
-    try:
-        parsed = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("value must be a number") from exc
-    if not math.isfinite(parsed):
-        raise argparse.ArgumentTypeError("value must be finite")
-    return parsed
-
-
-@dataclass(frozen=True)
-class Setting:
-    """One externally settable option: its TOML/env key, CLI flag and value kind.
-
-    kind: str | int | float | list | flag (store_true) | negated-flag (store_false
-    under a "--no-..." flag). ``parse`` validates a scalar given as text.
-    """
-
-    key: str
-    flag: str
-    kind: str
-    default: Any
-    help: str
-    choices: tuple[str, ...] | None = None
-    parse: Callable[[str], Any] | None = None
-    optional: bool = False  # None is a valid value (unset)
-
-
-SETTINGS: tuple[Setting, ...] = (
-    Setting("host", "--host", "str", "127.0.0.1", "TCP bind address"),
-    Setting("port", "--port", "int", 6380, "TCP bind port"),
-    Setting("grpc_port", "--grpc-port", "int", 6381, "gRPC bind port"),
-    Setting(
-        "role",
-        "--role",
-        "str",
-        "primary",
-        "Bootstrap hint: 'primary' may initialize a brand-new cluster. On restart the node "
-        "discovers and follows the current leader instead of trusting this flag.",
-        choices=("primary", "replica"),
-    ),
-    Setting("replica_of", "--replica-of", "list", [], "Replica gRPC targets (host:port)"),
-    Setting(
-        "node_id",
-        "--node-id",
-        "str",
-        None,
-        "Stable node identifier (defaults to host:grpc-port)",
-        optional=True,
-    ),
-    Setting(
-        "primary_address",
-        "--primary-address",
-        "str",
-        None,
-        "Primary gRPC address monitored by replicas",
-        optional=True,
-    ),
-    Setting(
-        "primary_node_id",
-        "--primary-node-id",
-        "str",
-        None,
-        "Stable id of the primary node monitored by replicas",
-        optional=True,
-    ),
-    Setting(
-        "peers", "--peer", "list", [], "Known peer in the form node_id,grpc_host:grpc_port,tcp_host:tcp_port"
-    ),
-    Setting(
-        "write_mode",
-        "--write-mode",
-        "str",
-        "async",
-        "Primary write mode: fire-and-forget or quorum",
-        choices=("async", "quorum"),
-    ),
-    Setting(
-        "simulate_latency_ms",
-        "--simulate-latency-ms",
-        "float",
-        0.0,
-        "Per-replication-RPC artificial one-way latency in milliseconds",
-        parse=non_negative_finite_float,
-    ),
-    Setting(
-        "clock_skew_ms",
-        "--clock-skew-ms",
-        "float",
-        0.0,
-        "Simulated physical wall-clock skew for this node in milliseconds",
-        parse=finite_float,
-    ),
-    Setting(
-        "mutex_algo",
-        "--mutex-algo",
-        "str",
-        "ricart-agrawala",
-        "Distributed mutual exclusion algorithm: ricart-agrawala or centralized",
-        choices=("ricart-agrawala", "centralized"),
-    ),
-    Setting(
-        "election_algo",
-        "--election-algo",
-        "str",
-        "bully",
-        "Distributed leader election algorithm: bully or ring (M18)",
-        choices=("bully", "ring"),
-    ),
-    Setting(
-        "data_dir",
-        "--data-dir",
-        "str",
-        None,
-        "M20 ledger directory for this node (default: ./data/<node-id>); must not be shared between nodes",
-        optional=True,
-    ),
-    Setting(
-        "persistence",
-        "--no-persistence",
-        "negated-flag",
-        True,
-        "Disable the M20 ledger and keep data in memory only (pre-M20 behaviour)",
-    ),
-    Setting(
-        "fsync_policy",
-        "--fsync",
-        "str",
-        "always",
-        "M20 durability policy: always (fsync before ack), batch (group fsync before ack), "
-        "interval (ack after OS write, background fsync)",
-        choices=("always", "batch", "interval"),
-    ),
-    Setting(
-        "fsync_interval_ms",
-        "--fsync-interval-ms",
-        "int",
-        None,
-        "Group-commit window for 'batch' (default 2) or fsync period for 'interval' (default 1000)",
-        optional=True,
-    ),
-    Setting(
-        "seeds",
-        "--seed",
-        "list",
-        [],
-        "gRPC address (host:port) of a running member; with no --peer the node joins as a learner and is "
-        "then promoted to voter",
-    ),
-    Setting("gossip_interval_ms", "--gossip-interval-ms", "int", 1000, "SWIM gossip probe interval"),
-    Setting("suspicion_timeout_ms", "--suspicion-timeout-ms", "int", 5000, "SUSPECT -> DEAD after this long"),
-    Setting(
-        "enable_debug_commands",
-        "--enable-debug-commands",
-        "flag",
-        False,
-        "demo only: allow DEBUG CORRUPT/DROP, which change this node's store without replication or a "
-        "ledger record",
-    ),
-    Setting(
-        "txn_timeout_ms",
-        "--txn-timeout-ms",
-        "int",
-        2000,
-        "2PC: every participant must vote within this time, otherwise the transaction aborts",
-    ),
-    Setting(
-        "advertise_host",
-        "--advertise-host",
-        "str",
-        None,
-        "host other members use to reach this node (default: --host, or the hostname when binding 0.0.0.0)",
-        optional=True,
-    ),
-    Setting("snapshot_timeout_ms", "--snapshot-timeout-ms", "int", 5000, "M17 SNAPSHOT completion deadline"),
-)
 _BY_KEY = {s.key: s for s in SETTINGS}
 
 
@@ -283,6 +108,8 @@ def build_parser() -> argparse.ArgumentParser:
             kwargs["action"] = "store_true"
         elif s.kind == "negated-flag":
             kwargs["action"] = "store_false"
+        elif s.kind == "bool":
+            kwargs["action"] = argparse.BooleanOptionalAction
         elif s.kind == "list":
             kwargs["action"] = "append"
             kwargs["metavar"] = s.flag.lstrip("-").replace("-", "_").upper()  # --peer PEER, as before
@@ -296,7 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _from_text(s: Setting, text: str, source: str) -> Any:
     """Convert one environment-variable value."""
-    if s.kind in ("flag", "negated-flag"):
+    if s.kind in ("flag", "negated-flag", "bool"):
         lowered = text.strip().lower()
         if lowered in ("1", "true", "yes", "on"):
             return True
@@ -336,7 +163,7 @@ def _scalar(s: Setting, value: Any, source: str) -> Any:
 
 
 def _from_toml_value(s: Setting, value: Any, source: str) -> Any:
-    if s.kind in ("flag", "negated-flag"):
+    if s.kind in ("flag", "negated-flag", "bool"):
         if not isinstance(value, bool):
             raise ConfigError(f"{source}: expected true or false, got {value!r}")
         return value
@@ -431,9 +258,14 @@ def node_config_from_settings(values: Mapping[str, Any]) -> NodeConfig:
         advertise_host=values["advertise_host"],
         txn_timeout_ms=values["txn_timeout_ms"],
         enable_debug_commands=values["enable_debug_commands"],
+        lab_mode=values["lab_mode"],
     )
 
 
 def load_config(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = None) -> NodeConfig:
     """NodeConfig for ``python -m miniredis.server`` (argv defaults to sys.argv[1:])."""
-    return node_config_from_settings(resolve_settings(argv, environ))
+    from miniredis.lab_mode import check_config
+
+    config = node_config_from_settings(resolve_settings(argv, environ))
+    check_config(config)
+    return config

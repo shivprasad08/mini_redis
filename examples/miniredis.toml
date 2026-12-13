@@ -51,6 +51,9 @@ fsync_policy = "always"         # "always" | "batch" | "interval"               
                                 # interval: fsync period (default 1000)               (--fsync-interval-ms)
 
 # ── teaching and demo knobs ───────────────────────────────────────────────────
+lab_mode = true                 # teaching mechanisms (RA locks, SNAPSHOT, time sync, ring,  (--lab-mode /
+                                # skew, latency, Lamport logs); false needs bully, no skew   --no-lab-mode)
+                                # and no latency -- see the README "Lab mode" section
 simulate_latency_ms = 0.0       # artificial one-way latency per replication RPC (>= 0)  (--simulate-latency-ms)
 clock_skew_ms = 0.0             # simulated wall-clock skew of this node              (--clock-skew-ms)
 enable_debug_commands = false   # allow DEBUG CORRUPT/DROP (demo of anti-entropy repair) (--enable-debug-commands)

@@ -1202,6 +1202,117 @@
    "reply": "-ERR transactions are not enabled on this node\r\n"
   }
  ],
+ "no_lab_mode": [
+  {
+   "conn": "a",
+   "command": [
+    "SNAPSHOT"
+   ],
+   "reply": "-ERR command disabled (enable lab_mode)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SNAPSHOT",
+    "GET",
+    "snap-n1-0123456789ab"
+   ],
+   "reply": "-ERR command disabled (enable lab_mode)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "LOCK",
+    "r"
+   ],
+   "reply": "-ERR command disabled (enable lab_mode)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "LOCK"
+   ],
+   "reply": "-ERR command disabled (enable lab_mode)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "UNLOCK",
+    "r",
+    "tok"
+   ],
+   "reply": "-ERR command disabled (enable lab_mode)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1"
+   ],
+   "reply": "-ERR command disabled (enable lab_mode)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$1\r\nv\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "PING"
+   ],
+   "reply": "+PONG\r\n"
+  }
+ ],
+ "no_lab_mode_centralized": [
+  {
+   "conn": "a",
+   "command": [
+    "SNAPSHOT"
+   ],
+   "reply": "-ERR command disabled (enable lab_mode)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "LOCK",
+    "r"
+   ],
+   "reply": "$8\r\n1:5:2:n1\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "fk"
+   ],
+   "reply": "$1\r\nv\r\n"
+  }
+ ],
  "ping": [
   {
    "conn": "a",

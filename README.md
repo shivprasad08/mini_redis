@@ -194,6 +194,22 @@ python -m miniredis.server --config examples/cluster/node-a.toml --port 7390    
 - Booleans in the environment accept `true/false`, `1/0`, `yes/no`, `on/off`. Other `MINIREDIS_*`
   variables (such as `MINIREDIS_DOCKER_TESTS`) are ignored.
 
+### Lab mode
+
+`lab_mode` (default `true`; `--lab-mode` / `--no-lab-mode`, `MINIREDIS_LAB_MODE`) switches the course
+mechanisms that a production-like deployment does not need. With `--no-lab-mode`:
+
+| Mechanism | With `--no-lab-mode` |
+|---|---|
+| Ricart–Agrawala mutex (`--mutex-algo ricart-agrawala`) | `LOCK`, `UNLOCK`, `FENCED_SET` reply `-ERR command disabled (enable lab_mode)`; the manager is not created. With `--mutex-algo centralized` they keep working. |
+| Chandy–Lamport `SNAPSHOT` | disabled; no snapshot manager |
+| Cristian time sync | not started; TTL deadlines use the local clock |
+| `--clock-skew-ms`, `--simulate-latency-ms`, `--election-algo ring` | a non-default value stops the node at startup |
+| Lamport event logs (`lamport_event ...`) | not written (the clocks still tick) |
+
+gRPC calls to a disabled mechanism fail with `FAILED_PRECONDITION`. Every node of a cluster must use
+the same setting.
+
 ---
 
 ## Running Tests

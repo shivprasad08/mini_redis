@@ -143,7 +143,7 @@ def exists(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) -> byt
     return encode_integer(1 if result else 0)
 
 
-@command("FENCED_SET", arity=-4, flags={"write"})
+@command("FENCED_SET", arity=-4, flags={"write", "mutex"})
 async def fenced_set(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) -> bytes:
     """Perform a protected write validated by a fencing token."""
     # FENCED_SET key value token [EX seconds]

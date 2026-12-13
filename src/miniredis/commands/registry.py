@@ -15,7 +15,9 @@ first, or answers a bad argument count differently, use ``arity=-1``.
 
 Flags (informational, and for lab_mode gating):
 ``write`` mutates the keyspace through the write path; ``readonly`` only reads;
-``admin`` is cluster/operator tooling; ``lab`` is a teaching-only mechanism.
+``admin`` is cluster/operator tooling; ``lab`` is a teaching-only mechanism
+(disabled by ``--no-lab-mode``); ``mutex`` belongs to the lock subsystem (disabled
+by ``--no-lab-mode`` when the lock algorithm is Ricart–Agrawala).
 """
 
 from __future__ import annotations

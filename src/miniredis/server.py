@@ -31,10 +31,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from collections.abc import Awaitable, Callable
 
+from miniredis.config import ConfigError, load_config
 from miniredis.config import finite_float as finite_float  # re-exported: tests and scripts import it here
-from miniredis.config import load_config
 from miniredis.config import non_negative_finite_float as non_negative_finite_float  # re-exported
 from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.protocol import (
@@ -219,7 +220,11 @@ async def run_server(
 def main() -> None:
     """Start the mini-redis server and block until Ctrl+C."""
     # CLI flag > MINIREDIS_<FIELD> environment variable > --config TOML > default.
-    config = load_config()
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
 
     logging.basicConfig(
         level=logging.INFO,

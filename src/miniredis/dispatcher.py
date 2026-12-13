@@ -112,6 +112,7 @@ class Dispatcher:
         self._repair_runner = None  # async Callable[[], (ok, dict)] | None
         self._debug_commands = False
         self._sessions: dict[object, TxnSession] = {}
+        self._disabled: frozenset[str] = frozenset()  # see miniredis.lab_mode
 
     def set_replicator(self, replicator: Replicator | None) -> None:
         """Swap the replication backend at runtime."""
@@ -199,6 +200,10 @@ class Dispatcher:
             uncertain=TxnUncertain,
         )
 
+    def set_disabled_commands(self, names: frozenset[str]) -> None:
+        """Commands that answer ``-ERR command disabled (enable lab_mode)``."""
+        self._disabled = names
+
     def set_status_provider(self, provider) -> None:
         """M24: callable returning this node's role/epoch/progress for ROLE."""
         self._status_provider = provider
@@ -279,6 +284,10 @@ class Dispatcher:
         spec = lookup(command.name)
         if spec is None:
             return encode_error(f"ERR unknown command '{command.name}'")
+        if spec.name in self._disabled:
+            from miniredis.lab_mode import DISABLED_ERROR
+
+            return encode_error(DISABLED_ERROR)
         if not spec.accepts(len(command.args)):
             return encode_error(f"ERR wrong number of arguments for '{command.name}' command")
 

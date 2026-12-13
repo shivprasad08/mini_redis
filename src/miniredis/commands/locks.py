@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from miniredis.dispatcher import Dispatcher
 
 
-@command("LOCK", arity=2, flags=set())
+@command("LOCK", arity=2, flags={"mutex"})
 async def lock(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) -> bytes:
     """Acquire a distributed or centralized lock on a resource."""
     if len(command.args) != 1:
@@ -37,7 +37,7 @@ async def lock(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) ->
         return encode_error(f"ERR lock acquisition failed: {exc}")
 
 
-@command("UNLOCK", arity=-2, flags=set())
+@command("UNLOCK", arity=-2, flags={"mutex"})
 async def unlock(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) -> bytes:
     """Release a held lock on a resource."""
     if len(command.args) not in (1, 2):

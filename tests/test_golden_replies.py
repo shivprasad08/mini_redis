@@ -174,6 +174,7 @@ def build(
     status: bool = False,
     debug: bool = False,
     progress: bool = True,
+    lab: str | None = None,
 ) -> Env:
     store = Store(clock=lambda: NOW)
     gate = WriteAdmissionGate()
@@ -211,6 +212,12 @@ def build(
             return True, {"buckets_differing": 2, "keys_transferred": 5}
 
         dispatcher.set_repair(lambda: {"root": "ff00", "buckets": 256}, run_repair, debug_commands=debug)
+    if lab:
+        from miniredis.config import NodeConfig
+        from miniredis.lab_mode import disabled_commands
+
+        mutex_algo = "centralized" if lab == "off_centralized" else "ricart-agrawala"
+        dispatcher.set_disabled_commands(disabled_commands(NodeConfig(lab_mode=False, mutex_algo=mutex_algo)))
     if status:
         dispatcher.set_status_provider(lambda: {"role": "primary", "epoch": 1, "node_id": "n1"})
     manager = None
@@ -412,6 +419,25 @@ CASES: dict[str, Case] = {
     "fenced_set_not_durable": Case({"ledger": "durable_fails"}, [["FENCED_SET", "fk", "v", TOKEN]]),
     "fenced_set_stale_watermark": Case(
         {}, [["FENCED_SET", "fk", "v", "1:5:1:n1"], ["FENCED_SET", "fk", "v", TOKEN]], setup=fenced_watermark
+    ),
+    # --no-lab-mode: the teaching mechanisms answer a fixed error (miniredis.lab_mode)
+    "no_lab_mode": Case(
+        {"lab": "off", "locks": "ok", "snapshots": "ok"},
+        [
+            ["SNAPSHOT"],
+            ["SNAPSHOT", "GET", "snap-n1-0123456789ab"],
+            ["LOCK", "r"],
+            ["LOCK"],
+            ["UNLOCK", "r", "tok"],
+            ["FENCED_SET", "fk", "v", TOKEN],
+            ["SET", "k", "v"],
+            ["GET", "k"],
+            ["PING"],
+        ],
+    ),
+    "no_lab_mode_centralized": Case(
+        {"lab": "off_centralized", "locks": "ok"},
+        [["SNAPSHOT"], ["LOCK", "r"], ["FENCED_SET", "fk", "v", TOKEN], ["GET", "fk"]],
     ),
     # MULTI / EXEC / DISCARD / WATCH / UNWATCH
     "multi_without_txn": Case({}, [["MULTI"], ["SET", "a", "1"], ["EXEC"]]),
