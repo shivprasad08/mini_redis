@@ -22,7 +22,23 @@ Rates are from the runs recorded here, not a measured distribution, unless state
 
 - `test_replication.py::test_nonzero_simulated_latency_delays_quorum_rpc` and `test_gateway.py::test_unavailable_cluster_returns_503`. If either fails on CI, widen the margin: the test should prove a delay is applied, not its exact size.
 
-## P3 investigation list
+## P3 results
+
+Investigated in P3; see [baseline_report.md](baseline_report.md), section 3 (items (b), (k), (l), (m)):
+
+- The post-session hang is gRPC aio shutdown run by `gc.collect()` in `pytest_unconfigure`
+  after the session loop closed (item (l)); it reproduced in 7 of 30 runs of the join-learner
+  and snapshot write-load tests under load and is the "load-dependent failure" of
+  `test_join_learner_catches_up_then_becomes_voter`. Cause: `Node.stop()` cancels an
+  in-flight peer RPC and closes its channel without waiting for the completion (product
+  code, first fix after P3). `tests/conftest.py` now drains gRPC before the session loop
+  ends: 0 hangs in 60 runs under load.
+- `test_in_flight_writes_are_recorded_as_channel_state` reproduced (1 of 15 under load).
+- The all-nodes-minority symptom: one missed 0.5 s probe round closes the gate, and all
+  in-process nodes share one event loop (item (k)).
+- The ring rejoin cases: wall-clock ring epochs (item (b)).
+
+## P3 investigation list (before P3)
 
 The two test harness races (isolated-primary sampler, `_free_ports()` EADDRINUSE) are fixed and no longer on this list.
 

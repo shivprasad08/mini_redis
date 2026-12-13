@@ -121,7 +121,7 @@ class CentralizedLockManager(BaseLockManager):
                 try:
                     await asyncio.wait_for(self._lock_condition.wait(), timeout=remaining)
                 except TimeoutError:
-                    raise TimeoutError(f"Timed out waiting for centralized lock on {resource_id}")  # noqa: B904  # TODO(P3): adding 'from' changes the exception's __cause__
+                    raise TimeoutError(f"Timed out waiting for centralized lock on {resource_id}")  # noqa: B904  # P3: kept; only the implicit context chain is affected (baseline_report.md)
 
             self._counter += 1
             ts = await self._lamport_clock.tick()
@@ -158,7 +158,7 @@ class CentralizedLockManager(BaseLockManager):
             centralized=True,
         )
         resp = await asyncio.wait_for(
-            self._primary_stub.RequestLock(req),  # type: ignore[union-attr]  # TODO(P3): checked by the caller, but an await (clock tick) sits between; capturing the stub changes the error in that race
+            self._primary_stub.RequestLock(req),  # type: ignore[union-attr]  # P3: never None here: set_role() replaces the stub, never clears it
             timeout=timeout_seconds,
         )
         self._msg_recv += 1
@@ -216,7 +216,7 @@ class CentralizedLockManager(BaseLockManager):
             centralized=True,
         )
         resp = await asyncio.wait_for(
-            self._primary_stub.ReleaseLock(req),  # type: ignore[union-attr]  # TODO(P3): checked by the caller, but an await (clock tick) sits between; capturing the stub changes the error in that race
+            self._primary_stub.ReleaseLock(req),  # type: ignore[union-attr]  # P3: never None here: set_role() replaces the stub, never clears it
             timeout=self._rpc_timeout_seconds,
         )
         self._msg_recv += 1

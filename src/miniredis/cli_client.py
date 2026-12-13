@@ -363,7 +363,7 @@ def _parse_shard(value: str) -> tuple[str, str, int]:
     try:
         port = int(port_str)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"Invalid port in shard: {port_str!r}")  # noqa: B904  # TODO(P3): adding 'from' changes the exception's __cause__
+        raise argparse.ArgumentTypeError(f"Invalid port in shard: {port_str!r}")  # noqa: B904  # P3: kept; only the implicit context chain is affected (baseline_report.md)
     return node_id, host, port
 
 

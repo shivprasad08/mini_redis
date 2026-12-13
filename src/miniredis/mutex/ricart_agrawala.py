@@ -281,8 +281,9 @@ class RicartAgrawalaManager(EdgeChasingMixin, PeerTransportMixin, BaseLockManage
                     raise RuntimeError(
                         f"Participant {peer_id} unreachable: Ricart-Agrawala requires all participants"
                     )
-                # TODO(P3): gather(return_exceptions=True) can return CancelledError, a BaseException the
-                # isinstance(result, Exception) check above misses; unpacking it would raise TypeError. Fixing it changes behavior.
+                # P3 item (g), confirmed (tests/known_items): gather(return_exceptions=True) can return
+                # CancelledError, a BaseException the isinstance(result, Exception) check above misses;
+                # unpacking it raises TypeError and leaves the lock WANTED. Fix scheduled for P12.
                 granted, deferred = result  # type: ignore[misc]
                 if granted and peer_id in res.replies_needed:
                     res.replies_needed.remove(peer_id)
@@ -314,7 +315,7 @@ class RicartAgrawalaManager(EdgeChasingMixin, PeerTransportMixin, BaseLockManage
                     res.replies_needed,
                 )
                 await self._cleanup_failed_acquisition(resource_id)
-                raise TimeoutError(f"Timed out waiting for Ricart-Agrawala replies from {res.replies_needed}")  # noqa: B904  # TODO(P3): adding 'from' changes the exception's __cause__
+                raise TimeoutError(f"Timed out waiting for Ricart-Agrawala replies from {res.replies_needed}")  # noqa: B904  # P3: kept; only the implicit context chain is affected (baseline_report.md)
         finally:
             prober.cancel()
 
