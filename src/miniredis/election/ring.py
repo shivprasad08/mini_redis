@@ -184,7 +184,7 @@ class RingElection(LeadershipMixin):
 
     async def aclose(self) -> None:
         for channel in self._channels.values():
-            await channel.close(grace=None)
+            await channel.close()
 
     def _get_ordered_ring(self) -> list[str]:
         """Return all known cluster nodes in sorted ring order."""

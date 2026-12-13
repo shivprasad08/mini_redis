@@ -88,7 +88,7 @@ class TimeSynchronizer:
         self._peer_address = peer_address
         self._channel = open_peer_channel(peer_address)
         self._stub = time_pb2_grpc.TimeServiceStub(self._channel)
-        await old_channel.close(grace=None)
+        await old_channel.close()
 
     async def start(self) -> None:
         if self._task is not None:
@@ -107,7 +107,7 @@ class TimeSynchronizer:
                 pass
             finally:
                 self._task = None
-        await self._channel.close(grace=None)
+        await self._channel.close()
 
     async def sync_once(self) -> SyncSample:
         send_ms = self._clock.raw_time_ms()

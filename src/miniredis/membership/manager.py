@@ -152,7 +152,7 @@ class ConfigManager:
             await self._lamport.receive(reply.lamport_timestamp)
             return reply
         finally:
-            await channel.close(grace=None)
+            await channel.close()
 
     async def fetch_config(self, address: str) -> membership_pb2.ConfigMsg | None:
         try:

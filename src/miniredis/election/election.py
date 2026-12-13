@@ -497,7 +497,7 @@ class BullyElection(LeadershipMixin):
         self._stubs.clear()
         self._health_stubs.clear()
         if channels:
-            await asyncio.gather(*(channel.close(grace=None) for channel in channels), return_exceptions=True)
+            await asyncio.gather(*(channel.close() for channel in channels), return_exceptions=True)
 
     async def promote_self(self) -> None:
         """Promote this node to primary and enable client writes."""

@@ -250,7 +250,7 @@ class RicartAgrawalaManager(BaseLockManager):
 
     async def stop(self) -> None:
         for channel in self._channels.values():
-            await channel.close(grace=None)
+            await channel.close()
 
     def update_peers(self, peer_addresses: Mapping[str, str]) -> None:
         """Update peer address map dynamically upon cluster changes."""
@@ -717,7 +717,7 @@ class CentralizedLockManager(BaseLockManager):
         if primary_address:
             self._primary_address = primary_address
             if self._primary_channel:
-                asyncio.create_task(self._primary_channel.close(grace=None))
+                asyncio.create_task(self._primary_channel.close())
             self._primary_channel = open_peer_channel(primary_address)
             self._primary_stub = mutex_pb2_grpc.MutexServiceStub(self._primary_channel)
 
@@ -733,7 +733,7 @@ class CentralizedLockManager(BaseLockManager):
 
     async def stop(self) -> None:
         if self._primary_channel:
-            await self._primary_channel.close(grace=None)
+            await self._primary_channel.close()
 
     async def acquire(
         self,

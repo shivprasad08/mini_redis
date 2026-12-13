@@ -759,7 +759,7 @@ class Replicator:
             channel = self._channels.pop(index)
             self._stubs.pop(index)
             self._links.pop(self._targets.pop(index), None)
-            asyncio.ensure_future(channel.close(grace=None))
+            asyncio.ensure_future(channel.close())
         for target in targets:
             if target not in self._targets:
                 channel = open_peer_channel(target)
@@ -1172,7 +1172,7 @@ class Replicator:
         self._channels.clear()
         self._stubs.clear()
         if channels:
-            await asyncio.gather(*(channel.close(grace=None) for channel in channels), return_exceptions=True)
+            await asyncio.gather(*(channel.close() for channel in channels), return_exceptions=True)
 
 
 def _describe_error(exc: BaseException) -> str:
@@ -1238,7 +1238,7 @@ async def sync_state_from_primary(
         logger.warning("Failed to sync snapshot from %s: %s", primary_grpc_address, _describe_error(exc))
         return False
     finally:
-        await channel.close(grace=None)
+        await channel.close()
 
     if require_primary and resp.role != "primary":
         logger.warning(
@@ -1587,4 +1587,4 @@ async def _merkle_repair(
                 )
             except (TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
                 pass
-        await channel.close(grace=None)
+        await channel.close()

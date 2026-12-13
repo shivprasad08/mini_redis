@@ -162,7 +162,7 @@ async def probe_peer_progress(
         logger.debug("GetProgress to %s (%s) failed: %s", peer_id, grpc_address, detail)
         return None
     finally:
-        await channel.close(grace=None)
+        await channel.close()
 
 
 async def survey_cluster(

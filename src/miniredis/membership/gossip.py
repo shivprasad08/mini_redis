@@ -327,4 +327,4 @@ class Gossip:
             await cancel_and_wait(self._task)
             self._task = None
         channels, self._channels = list(self._channels.values()), {}
-        await asyncio.gather(*(c.close(grace=None) for c in channels), return_exceptions=True)
+        await asyncio.gather(*(c.close() for c in channels), return_exceptions=True)
