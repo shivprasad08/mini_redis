@@ -69,8 +69,30 @@ jobs:
 
       - name: Install (editable, dev extras)
         run: pip install -e ".[dev]"
+      # Reports go to $RUNNER_TEMP so the clean-tree check below stays meaningful.
       - name: Test
-        run: pytest --cov=miniredis --cov-report=xml --durations=25
+        run: >-
+          pytest --cov=miniredis --cov-report=xml --durations=25
+          --junitxml="$RUNNER_TEMP/junit.xml"
+          2>&1 | tee "$RUNNER_TEMP/pytest-output.txt"
+      - name: Slowest tests to job summary
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/pytest-output.txt"
+          [ -f "$out" ] || exit 0
+          {
+            echo "### Slowest 25 tests (${{ matrix.os }}, py${{ matrix.python }})"
+            echo '```'
+            awk '/slowest 25 durations/{f=1; next} f && /^=/{exit} f' "$out"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload JUnit XML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ runner.temp }}/junit.xml
+          if-no-files-found: ignore
       - name: Working tree is clean after the run
         run: |
           git status --porcelain
