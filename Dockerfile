@@ -2,32 +2,17 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install runtime and build dependencies
-COPY pyproject.toml README.md ./
-
-# Install grpcio and grpcio-tools required for compilation and execution
-# Specifiers are quoted: unquoted, the shell reads ">=1.59.0" as an output redirect and
-# pip installs unpinned packages. Same pins as pyproject.toml ([build-system] + runtime).
-RUN pip install --no-cache-dir "grpcio>=1.84.0" "grpcio-tools==1.84.0" "protobuf>=7.35.1,<8"
-
-# Copy application source including .proto files
+# Everything the package build needs: metadata, the setup.py build hook and the script
+# it runs, and the sources with their .proto files.
+COPY pyproject.toml setup.py README.md ./
+COPY scripts/gen_proto.py ./scripts/gen_proto.py
 COPY src/ ./src/
 
-# Compile gRPC protobuf definitions directly from .proto files inside the build container
-RUN python -m grpc_tools.protoc \
-    -I src \
-    --python_out=src \
-    --grpc_python_out=src \
-    src/miniredis/election/proto/election.proto \
-    src/miniredis/health/proto/health.proto \
-    src/miniredis/mutex/proto/mutex.proto \
-    src/miniredis/membership/proto/membership.proto \
-    src/miniredis/txn/proto/txn.proto \
-    src/miniredis/replication/proto/replication.proto \
-    src/miniredis/time_sync/proto/time.proto
-
-# Install mini-redis package
-RUN pip install --no-cache-dir --no-deps -e .
+# Non-editable install. The setup.py build_py hook generates the gRPC stubs during the
+# wheel build (grpcio-tools is the pinned [build-system] requirement, installed in pip's
+# isolated build environment), so the installed package ships them; there is no
+# separate protoc step. Runtime grpcio/protobuf come from the project dependencies.
+RUN pip install --no-cache-dir .
 
 # Expose default TCP server port and gRPC replication/election port
 EXPOSE 6380 6381

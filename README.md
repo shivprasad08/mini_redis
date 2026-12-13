@@ -242,7 +242,8 @@ python -m pytest
   configured in `pyproject.toml`; `pre-commit install` runs ruff and basic file checks on every commit.
 - **Timeouts**: every test has a 120 s limit (`pytest-timeout`).
 - **CI** (`.github/workflows/ci.yml`): lint; tests on Linux/Windows/macOS × Python 3.11–3.13 with
-  coverage; a wheel install check; a Docker image build.
+  coverage; a wheel install check; a Docker image build (`pip install .`, stubs from the build
+  hook only) checked by `tests/test_deployment.py -m docker` with `MINIREDIS_DOCKER_TESTS=1`.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and commit style.
 

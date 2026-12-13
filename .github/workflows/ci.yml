@@ -112,5 +112,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build image (no push)
         run: docker build -t mini-redis:ci .
-      - name: Image imports the package
-        run: docker run --rm --entrypoint python mini-redis:ci -c "import miniredis.node; print('ok')"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: pip install -e ".[dev]"
+      - name: Image ships the generated gRPC stubs
+        env:
+          MINIREDIS_DOCKER_TESTS: "1"
+          MINIREDIS_DOCKER_IMAGE: mini-redis:ci
+        run: python -m pytest tests/test_deployment.py -m docker -v

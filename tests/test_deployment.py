@@ -1,21 +1,42 @@
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
+import pytest
 
-def test_dockerfile_structure():
-    """Verify Dockerfile compiles proto files and sets up environment cleanly."""
-    dockerfile_path = Path(__file__).parent.parent / "Dockerfile"
-    assert dockerfile_path.exists(), "Dockerfile must exist"
-    content = dockerfile_path.read_text(encoding="utf-8")
 
-    assert "FROM python:3.11-slim" in content
-    assert "grpc_tools.protoc" in content
-    assert "src/miniredis/election/proto/election.proto" in content
-    assert "src/miniredis/health/proto/health.proto" in content
-    assert "src/miniredis/mutex/proto/mutex.proto" in content
-    assert "src/miniredis/replication/proto/replication.proto" in content
-    assert "src/miniredis/time_sync/proto/time.proto" in content
-    assert 'ENTRYPOINT ["python", "-m", "miniredis.server"]' in content
+@pytest.mark.docker
+@pytest.mark.skipif(
+    os.environ.get("MINIREDIS_DOCKER_TESTS") != "1" or shutil.which("docker") is None,
+    reason="set MINIREDIS_DOCKER_TESTS=1 (and have Docker running) to build and check the image",
+)
+@pytest.mark.timeout(900)  # a cold image build downloads the base image and wheels
+def test_docker_image_ships_the_generated_grpc_stubs():
+    """The image's only stub generation is the setup.py build hook during `pip install .`:
+    the installed (non-editable) package must import its generated modules."""
+    root = Path(__file__).parent.parent
+    image = os.environ.get("MINIREDIS_DOCKER_IMAGE")  # CI passes the image it just built
+    if image is None:
+        image = "mini-redis:stub-check"
+        subprocess.run(["docker", "build", "-t", image, str(root)], check=True)
+    result = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--entrypoint",
+            "python",
+            image,
+            "-c",
+            "import miniredis.replication.proto.replication_pb2 as m; print(m.__file__)",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "site-packages" in result.stdout, result.stdout
 
 
 def test_dockerignore_excludes_unwanted():

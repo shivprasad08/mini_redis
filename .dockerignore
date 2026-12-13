@@ -37,7 +37,8 @@ docs/
 .vscode/
 .idea/
 
-# Exclude generated gRPC files from build context to ensure Dockerfile compiles them cleanly from .proto
+# Generated gRPC files stay out of the build context: the setup.py build hook
+# regenerates them from the .proto files during `pip install .`
 src/miniredis/**/*_pb2.py
 src/miniredis/**/*_pb2.pyi
 src/miniredis/**/*_pb2_grpc.py
