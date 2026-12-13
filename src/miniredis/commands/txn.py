@@ -102,7 +102,7 @@ async def exec_(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) -
         return encode_error("EXECABORT Transaction discarded because of previous errors.")
     if d.txn is None:
         return encode_error("ERR transactions are not enabled on this node")
-    refusal = d.write_refusal()
+    refusal = d.write_path.refusal()
     if refusal is not None:
         return refusal
     if not session.queue:

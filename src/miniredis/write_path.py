@@ -1,0 +1,283 @@
+"""The one path every client write takes on this node.
+
+``WritePath`` owns the commit sequence that SET, DEL, EXPIRE, FENCED_SET and
+committed transactions (EXEC) share::
+
+    commit_lock
+      ├─ plan        command-specific checks: authorization, 2PC key locks,
+      │              fencing watermark, expiry deadline  → a WriteIntent
+      ├─ replicate   Replicator.propagate_write (async or quorum), or the
+      │              ordered Replicator.propagate for a committed transaction
+      ├─ log         write-ahead ledger append (M20)
+      ├─ apply       store mutation
+      └─ progress    replication-progress record
+    acknowledge      outside the lock: wait for the ledger's durability rule
+
+Holding ``commit_lock`` across these steps keeps local commits in sequence
+order (and records the sequence that was actually allocated), and lets a
+Chandy–Lamport recording take the same lock to observe a state that matches
+exactly what was sent. ``Dispatcher.commit_lock`` is this lock.
+
+This class is where a consensus protocol plugs in: when replication moves to
+Raft, ``commit`` becomes the Raft proposal path (propose the intent, wait for
+it to be committed in the log, then apply), and the command handlers do not
+change.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, TypeVar
+
+from miniredis.cluster import WriteAdmissionGate
+from miniredis.ledger import LedgerRecord, LedgerWriteError
+from miniredis.protocol import encode_error
+
+if TYPE_CHECKING:
+    from miniredis.replication.replicator import Replicator
+
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class WriteIntent:
+    """One write, as it is replicated, logged and recorded."""
+
+    op: str
+    key: bytes
+    value: bytes = b""
+    ttl_seconds: int = 0
+    expiry_deadline_ms: int = 0
+    fencing_token: str = ""
+
+
+@dataclass(frozen=True)
+class Applied:
+    """What the store did: the client reply, and whether anything changed
+    (only a change is recorded as replication progress)."""
+
+    reply: bytes
+    changed: bool = True
+
+
+class WriteRejected(Exception):
+    """Raised by an ``apply`` step that refuses the write after it was logged
+    and replicated (replay and replicas reach the same refusal). The reply is
+    returned as is: no progress record and no durability wait."""
+
+    def __init__(self, reply: bytes) -> None:
+        super().__init__(reply)
+        self.reply = reply
+
+
+def quorum_not_reached() -> bytes:
+    return encode_error("ERR quorum not reached, write not applied")
+
+
+class WritePath:
+    """Commit lock, write gate, replicator call, ledger append, progress and ack."""
+
+    def __init__(
+        self,
+        replicator: Replicator | None = None,
+        writes_enabled: bool = True,
+        write_gate: WriteAdmissionGate | None = None,
+        progress=None,  # ReplicationProgress | None
+    ) -> None:
+        self._replicator = replicator
+        self._writes_enabled = writes_enabled
+        self._write_gate = write_gate or WriteAdmissionGate(can_serve_writes=writes_enabled)
+        self._progress = progress
+        self._ledger = None  # WriteLedger | None (M20)
+        self._lock = asyncio.Lock()
+
+    # ── wiring ──────────────────────────────────────────────────────
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        """Held while a write is sequenced, sent, logged and applied."""
+        return self._lock
+
+    @property
+    def replicator(self) -> Replicator | None:
+        return self._replicator
+
+    @replicator.setter
+    def replicator(self, replicator: Replicator | None) -> None:
+        self._replicator = replicator
+
+    @property
+    def writes_enabled(self) -> bool:
+        return self._writes_enabled
+
+    def set_writes_enabled(self, enabled: bool) -> None:
+        self._writes_enabled = enabled
+        if enabled:
+            self._write_gate.allow_writes()
+        else:
+            self._write_gate.block_writes("node is not primary")
+
+    @property
+    def write_gate(self) -> WriteAdmissionGate:
+        return self._write_gate
+
+    @property
+    def progress(self):  # ReplicationProgress | None
+        return self._progress
+
+    @progress.setter
+    def progress(self, progress) -> None:
+        self._progress = progress
+
+    @property
+    def ledger(self):  # WriteLedger | None
+        return self._ledger
+
+    @ledger.setter
+    def ledger(self, ledger) -> None:
+        self._ledger = ledger
+
+    # ── the commit sequence ─────────────────────────────────────────
+
+    def refusal(self) -> bytes | None:
+        """The error for a node that must not accept writes now, else None."""
+        if not self._write_gate.can_serve_writes:
+            return encode_error("ERR minority partition, refusing writes")
+        if not self._writes_enabled:
+            return encode_error("ERR node is not primary")
+        return None
+
+    async def commit(
+        self,
+        plan: Callable[[], bytes | WriteIntent],
+        apply: Callable[[WriteIntent], Applied],
+        quorum_failed: Callable[[], bytes] = quorum_not_reached,
+    ) -> bytes:
+        """Run one client write and return its reply.
+
+        *plan* runs under the commit lock, so its checks see the state the
+        write will be applied to; it returns either the reply to send now
+        (a refusal, or the answer when there is nothing to write) or the
+        :class:`WriteIntent`. *apply* mutates the store and may raise
+        :class:`WriteRejected`. *quorum_failed* builds the reply when the
+        replicator does not confirm the write; it runs after the attempt.
+        """
+        async with self._lock:
+            planned = plan()
+            if isinstance(planned, bytes):
+                return planned
+            intent = planned
+            if self._replicator is not None:
+                # Decided before the store changes, so a failed quorum leaves
+                # the store unchanged and needs no rollback.
+                if not await self._replicator.propagate_write(
+                    intent.op,
+                    intent.key,
+                    intent.value,
+                    ttl_seconds=intent.ttl_seconds,
+                    expiry_deadline_ms=intent.expiry_deadline_ms,
+                    fencing_token=intent.fencing_token,
+                ):
+                    return quorum_failed()
+            try:
+                record = self.log(intent)
+            except LedgerWriteError as exc:
+                return encode_error(f"ERR write not persisted: {exc}")
+            try:
+                applied = apply(intent)
+            except WriteRejected as exc:
+                return exc.reply
+            if applied.changed:
+                self.record_progress(record, intent)
+        return await self.acknowledge(record, applied.reply)
+
+    async def commit_ordered(
+        self,
+        intent: WriteIntent,
+        apply: Callable[[], T],
+        after_progress: Callable[[], None],
+        uncertain: Callable[[str], Exception],
+    ) -> T:
+        """Commit a write every participant already agreed to (a 2PC decision).
+
+        It is sent with the ordered ``Replicator.propagate`` (no quorum wait)
+        and is ONE entry of the replication sequence. Failures raise
+        ``uncertain(reason)`` instead of returning a reply.
+        """
+        async with self._lock:
+            refusal = self.refusal()
+            if refusal is not None:
+                raise uncertain(refusal.decode(errors="replace").strip("-\r\n"))
+            if self._replicator is not None:
+                await self._replicator.propagate(intent.op, intent.key, intent.value)
+            try:
+                record = self.log(intent)
+            except LedgerWriteError as exc:
+                raise uncertain(f"commit not persisted: {exc}") from None
+            result = apply()
+            self.record_progress(record, intent)
+            after_progress()
+        if record is not None and self._ledger is not None:
+            try:
+                await self._ledger.wait_durable(record)
+            except LedgerWriteError as exc:
+                raise uncertain(f"commit applied but not durable: {exc}") from None
+        return result
+
+    # ── steps ───────────────────────────────────────────────────────
+
+    def log(self, intent: WriteIntent) -> LedgerRecord | None:
+        """Append the write about to be applied (raises LedgerWriteError)."""
+        if self._ledger is None:
+            return None
+        if self._replicator is not None:
+            epoch, seq = self._replicator.epoch, self._replicator.last_sequence()
+        else:
+            # No replicas: the ledger itself provides the per-epoch sequence.
+            epoch = self._progress.epoch if self._progress is not None else 0
+            seq = self._ledger.next_local_sequence(epoch)
+        return self._ledger.append_op(
+            epoch=epoch,
+            seq=seq,
+            op=intent.op,
+            key=intent.key,
+            value=intent.value,
+            ttl_seconds=intent.ttl_seconds,
+            deadline_ms=intent.expiry_deadline_ms,
+            token=intent.fencing_token,
+        )
+
+    def record_progress(self, record: LedgerRecord | None, intent: WriteIntent) -> None:
+        if self._progress is None:
+            return
+        if self._replicator is not None:
+            self._replicator.record_primary_applied(
+                epoch=self._replicator.epoch,
+                sequence=self._replicator.last_sequence(),
+                op_type=intent.op,
+                key=intent.key,
+                value=intent.value,
+                ttl_seconds=intent.ttl_seconds,
+                expiry_deadline_ms=intent.expiry_deadline_ms,
+            )
+        elif record is not None:
+            self._progress.record_applied(
+                epoch=record.epoch,
+                sequence=record.seq,
+                op_type=intent.op,
+                key=intent.key.decode("utf-8", errors="replace"),
+                value=intent.value,
+                ttl_seconds=intent.ttl_seconds,
+                expiry_deadline_ms=intent.expiry_deadline_ms,
+            )
+
+    async def acknowledge(self, record: LedgerRecord | None, reply: bytes) -> bytes:
+        """Return *reply* only once the ledger's durability rule is satisfied."""
+        if record is not None and self._ledger is not None:
+            try:
+                await self._ledger.wait_durable(record)
+            except LedgerWriteError as exc:
+                return encode_error(f"ERR write applied but not durable: {exc}")
+        return reply

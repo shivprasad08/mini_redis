@@ -40,13 +40,11 @@ write with ``-ERR key ... is locked by transaction <txid>``.
 
 Commit path (M17/M20)
 ─────────────────────
-Every mutating command runs its critical section under ``commit_lock``:
-authorization re-check → sequence allocation and send to replicas →
-write-ahead ledger append → store mutation → progress record. Holding the
-lock across these steps keeps local commits in sequence order (and records the
-sequence that was actually allocated), and lets a Chandy–Lamport recording
-take the lock to observe a state that matches exactly what was sent. The
-acknowledgement waits (outside the lock) for the ledger's durability rule.
+Every mutating command goes through :class:`miniredis.write_path.WritePath`,
+which runs the critical section under ``commit_lock``: authorization re-check →
+sequence allocation and send to replicas → write-ahead ledger append → store
+mutation → progress record, then waits (outside the lock) for the ledger's
+durability rule. Command handlers live in :mod:`miniredis.commands`.
 """
 
 from __future__ import annotations
@@ -59,7 +57,6 @@ from typing import Any
 from miniredis.cluster import WriteAdmissionGate
 from miniredis.commands import TXN_CONTROL_COMMANDS, lookup
 from miniredis.commands.txn import TxnSession, queue_command
-from miniredis.ledger import LedgerRecord, LedgerWriteError
 from miniredis.protocol import (
     Command,
     encode_array,
@@ -69,6 +66,7 @@ from miniredis.protocol import (
 from miniredis.pubsub import PubSub
 from miniredis.replication.replicator import Replicator
 from miniredis.storage import Store
+from miniredis.write_path import WriteIntent, WritePath
 
 logger = logging.getLogger(__name__)
 
@@ -102,14 +100,9 @@ class Dispatcher:
     ) -> None:
         self._store = store
         self._pubsub = pubsub
-        self._replicator = replicator
-        self._writes_enabled = writes_enabled
-        self._write_gate = write_gate or WriteAdmissionGate(can_serve_writes=writes_enabled)
+        self._write_path = WritePath(replicator, writes_enabled, write_gate, progress)
         self._clock = clock
-        self._progress = progress  # ReplicationProgress | None
         self._lock_manager = lock_manager
-        self._commit_lock = asyncio.Lock()
-        self._ledger = None  # WriteLedger | None (M20)
         self._snapshot_manager = None  # SnapshotManager | None (M17)
         self._status_provider = None  # Callable[[], dict] | None (M24 ROLE)
         self._members_provider = None  # Callable[[], dict] | None (gossip membership)
@@ -122,28 +115,24 @@ class Dispatcher:
 
     def set_replicator(self, replicator: Replicator | None) -> None:
         """Swap the replication backend at runtime."""
-        self._replicator = replicator
+        self._write_path.replicator = replicator
 
     @property
     def replicator(self) -> Replicator | None:
-        return self._replicator
+        return self._write_path.replicator
 
     def set_writes_enabled(self, enabled: bool) -> None:
         """Toggle whether client write commands are accepted."""
-        self._writes_enabled = enabled
-        if enabled:
-            self._write_gate.allow_writes()
-        else:
-            self._write_gate.block_writes("node is not primary")
+        self._write_path.set_writes_enabled(enabled)
 
     @property
     def writes_enabled(self) -> bool:
         """Return whether client write commands are currently permitted."""
-        return self._writes_enabled
+        return self._write_path.writes_enabled
 
     def set_progress(self, progress) -> None:
         """Attach or replace the shared progress tracker."""
-        self._progress = progress
+        self._write_path.progress = progress
 
     def set_lock_manager(self, lock_manager) -> None:
         """Attach or replace the lock manager for M16."""
@@ -151,15 +140,19 @@ class Dispatcher:
 
     @property
     def write_gate(self) -> WriteAdmissionGate:
-        return self._write_gate
+        return self._write_path.write_gate
 
     @property
     def commit_lock(self) -> asyncio.Lock:
-        """Held while a write is sequenced, sent, logged and applied."""
-        return self._commit_lock
+        """Held while a write is sequenced, sent, logged and applied (the WritePath lock)."""
+        return self._write_path.lock
+
+    @property
+    def write_path(self) -> WritePath:
+        return self._write_path
 
     def set_ledger(self, ledger) -> None:
-        self._ledger = ledger
+        self._write_path.ledger = ledger
 
     def set_snapshot_manager(self, manager) -> None:
         self._snapshot_manager = manager
@@ -198,27 +191,13 @@ class Dispatcher:
         from miniredis.txn.manager import TxnUncertain
         from miniredis.txn.ops import encode_ops
 
-        key, value = txn.txid.encode("utf-8"), encode_ops(txn.ops)
-        async with self._commit_lock:
-            refusal = self.write_refusal()
-            if refusal is not None:
-                raise TxnUncertain(refusal.decode(errors="replace").strip("-\r\n"))
-            if self._replicator is not None:
-                # Every participant already voted YES: replicate in order, no quorum wait.
-                await self._replicator.propagate("TXN", key, value)
-            try:
-                record = self.log_write("TXN", key, value)
-            except LedgerWriteError as exc:
-                raise TxnUncertain(f"commit not persisted: {exc}") from None
-            results = self._store.apply_ops(txn.ops)
-            self.record_progress(record, "TXN", key, value)
-            self._txn.on_applied(txn.txid, txn.ops)
-        if record is not None and self._ledger is not None:
-            try:
-                await self._ledger.wait_durable(record)
-            except LedgerWriteError as exc:
-                raise TxnUncertain(f"commit applied but not durable: {exc}") from None
-        return results
+        intent = WriteIntent("TXN", txn.txid.encode("utf-8"), encode_ops(txn.ops))
+        return await self._write_path.commit_ordered(
+            intent,
+            apply=lambda: self._store.apply_ops(txn.ops),
+            after_progress=lambda: self._txn.on_applied(txn.txid, txn.ops),
+            uncertain=TxnUncertain,
+        )
 
     def set_status_provider(self, provider) -> None:
         """M24: callable returning this node's role/epoch/progress for ROLE."""
@@ -240,11 +219,11 @@ class Dispatcher:
 
     @property
     def progress(self):  # ReplicationProgress | None
-        return self._progress
+        return self._write_path.progress
 
     @property
     def ledger(self):  # WriteLedger | None
-        return self._ledger
+        return self._write_path.ledger
 
     @property
     def lock_manager(self):  # BaseLockManager | None
@@ -286,85 +265,6 @@ class Dispatcher:
     def sessions(self) -> dict[object, TxnSession]:
         """Per-connection MULTI/WATCH state, keyed by the connection's writer."""
         return self._sessions
-
-    # ── commit helpers ──────────────────────────────────────────────
-
-    def write_refusal(self) -> bytes | None:
-        if not self._write_gate.can_serve_writes:
-            return encode_error("ERR minority partition, refusing writes")
-        if not self._writes_enabled:
-            return encode_error("ERR node is not primary")
-        return None
-
-    def log_write(
-        self,
-        op: str,
-        key: bytes,
-        value: bytes = b"",
-        ttl_seconds: int = 0,
-        expiry_deadline_ms: int = 0,
-        fencing_token: str = "",
-    ) -> LedgerRecord | None:
-        """Append the write about to be applied (raises LedgerWriteError)."""
-        if self._ledger is None:
-            return None
-        if self._replicator is not None:
-            epoch, seq = self._replicator.epoch, self._replicator.last_sequence()
-        else:
-            # No replicas: the ledger itself provides the per-epoch sequence.
-            epoch = self._progress.epoch if self._progress is not None else 0
-            seq = self._ledger.next_local_sequence(epoch)
-        return self._ledger.append_op(
-            epoch=epoch,
-            seq=seq,
-            op=op,
-            key=key,
-            value=value,
-            ttl_seconds=ttl_seconds,
-            deadline_ms=expiry_deadline_ms,
-            token=fencing_token,
-        )
-
-    def record_progress(
-        self,
-        record: LedgerRecord | None,
-        op: str,
-        key: bytes,
-        value: bytes = b"",
-        ttl_seconds: int = 0,
-        expiry_deadline_ms: int = 0,
-    ) -> None:
-        if self._progress is None:
-            return
-        if self._replicator is not None:
-            self._replicator.record_primary_applied(
-                epoch=self._replicator.epoch,
-                sequence=self._replicator.last_sequence(),
-                op_type=op,
-                key=key,
-                value=value,
-                ttl_seconds=ttl_seconds,
-                expiry_deadline_ms=expiry_deadline_ms,
-            )
-        elif record is not None:
-            self._progress.record_applied(
-                epoch=record.epoch,
-                sequence=record.seq,
-                op_type=op,
-                key=key.decode("utf-8", errors="replace"),
-                value=value,
-                ttl_seconds=ttl_seconds,
-                expiry_deadline_ms=expiry_deadline_ms,
-            )
-
-    async def acknowledge(self, record: LedgerRecord | None, reply: bytes) -> bytes:
-        """Return *reply* only once the ledger's durability rule is satisfied."""
-        if record is not None and self._ledger is not None:
-            try:
-                await self._ledger.wait_durable(record)
-            except LedgerWriteError as exc:
-                return encode_error(f"ERR write applied but not durable: {exc}")
-        return reply
 
     # ── public entry points ─────────────────────────────────────────
 

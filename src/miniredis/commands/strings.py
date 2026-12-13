@@ -10,7 +10,6 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from miniredis.commands.registry import command
-from miniredis.ledger import LedgerWriteError
 from miniredis.protocol import (
     Command,
     encode_bulk_string,
@@ -18,6 +17,7 @@ from miniredis.protocol import (
     encode_integer,
     encode_simple_string,
 )
+from miniredis.write_path import Applied, WriteIntent, WriteRejected
 
 if TYPE_CHECKING:
     from miniredis.dispatcher import Dispatcher
@@ -56,43 +56,27 @@ async def set_(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) ->
         if ttl <= 0:
             return encode_error("ERR invalid expire time in 'SET' command")
 
-    async with d.commit_lock:
+    def plan() -> bytes | WriteIntent:
         # Re-checked under the lock: the node may have stepped down while
         # this write waited for an earlier one.
-        refusal = d.write_refusal() or d.locked(key)
+        refusal = d.write_path.refusal() or d.locked(key)
         if refusal is not None:
             return refusal
-
         expiry_deadline_ms = (
             int(d.clock() * 1000) + (ttl * 1000) if ttl is not None and d.clock is not None else 0
         )
+        return WriteIntent("SET", key, value, ttl or 0, expiry_deadline_ms)
 
-        if d.replicator:
-            # Quorum mode is decided before the primary mutates local state so
-            # a failed quorum leaves the store unchanged and avoids rollback.
-            if not await d.replicator.propagate_write(
-                "SET",
-                key,
-                value,
-                ttl or 0,
-                expiry_deadline_ms=expiry_deadline_ms,
-            ):
-                return encode_error("ERR quorum not reached, write not applied")
-
-        try:
-            record = d.log_write("SET", key, value, ttl or 0, expiry_deadline_ms)
-        except LedgerWriteError as exc:
-            return encode_error(f"ERR write not persisted: {exc}")
+    def apply(intent: WriteIntent) -> Applied:
         d.store.set(
             key,
             value,
             ttl_seconds=ttl,
-            expires_at=(expiry_deadline_ms / 1000.0 if expiry_deadline_ms else None),
+            expires_at=(intent.expiry_deadline_ms / 1000.0 if intent.expiry_deadline_ms else None),
         )
-        # Record the primary's local application in the progress tracker.
-        d.record_progress(record, "SET", key, value, ttl or 0, expiry_deadline_ms)
+        return Applied(encode_simple_string("OK"))
 
-    return await d.acknowledge(record, encode_simple_string("OK"))
+    return await d.write_path.commit(plan, apply)
 
 
 @command("DEL", arity=2, flags={"write"})
@@ -101,28 +85,20 @@ async def del_(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) ->
         return encode_error("ERR wrong number of arguments for 'DEL' command")
 
     key = command.args[0]
-    record = None
-    async with d.commit_lock:
-        refusal = d.write_refusal() or d.locked(key)
+
+    def plan() -> bytes | WriteIntent:
+        refusal = d.write_path.refusal() or d.locked(key)
         if refusal is not None:
             return refusal
+        if not d.store.exists(key):
+            return encode_integer(0)  # nothing to replicate, log or record
+        return WriteIntent("DEL", key)
 
-        existed = d.store.exists(key)
-        if existed and d.replicator:
-            # The write is only committed locally after quorum succeeds.
-            if not await d.replicator.propagate_write("DEL", key):
-                return encode_error("ERR quorum not reached, write not applied")
+    def apply(intent: WriteIntent) -> Applied:
+        count = d.store.delete(key)
+        return Applied(encode_integer(count), changed=bool(count))
 
-        if existed:
-            try:
-                record = d.log_write("DEL", key)
-            except LedgerWriteError as exc:
-                return encode_error(f"ERR write not persisted: {exc}")
-        count = d.store.delete(key) if existed else 0
-        if existed and count:
-            d.record_progress(record, "DEL", key)
-
-    return await d.acknowledge(record, encode_integer(count))
+    return await d.write_path.commit(plan, apply)
 
 
 @command("EXPIRE", arity=3, flags={"write"})
@@ -138,41 +114,22 @@ async def expire(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) 
         return encode_error("ERR invalid expire time in 'EXPIRE' command")
 
     key = command.args[0]
-    record = None
-    async with d.commit_lock:
-        refusal = d.write_refusal() or d.locked(key)
+
+    def plan() -> bytes | WriteIntent:
+        refusal = d.write_path.refusal() or d.locked(key)
         if refusal is not None:
             return refusal
-
-        existed = d.store.exists(key)
+        if not d.store.exists(key):
+            return encode_integer(0)  # nothing to replicate, log or record
         expiry_deadline_ms = int(d.clock() * 1000) + (seconds * 1000) if d.clock is not None else 0
+        return WriteIntent("EXPIRE", key, b"", seconds, expiry_deadline_ms)
 
-        if existed and d.replicator:
-            # Preserve the async-vs-quorum difference at the commit point.
-            if not await d.replicator.propagate_write(
-                "EXPIRE",
-                key,
-                ttl_seconds=seconds,
-                expiry_deadline_ms=expiry_deadline_ms,
-            ):
-                return encode_error("ERR quorum not reached, write not applied")
+    def apply(intent: WriteIntent) -> Applied:
+        deadline_ms = intent.expiry_deadline_ms
+        result = d.store.expire_at(key, deadline_ms / 1000.0) if deadline_ms else d.store.expire(key, seconds)
+        return Applied(encode_integer(result), changed=bool(result))
 
-        if existed:
-            try:
-                record = d.log_write("EXPIRE", key, b"", seconds, expiry_deadline_ms)
-            except LedgerWriteError as exc:
-                return encode_error(f"ERR write not persisted: {exc}")
-        result = (
-            d.store.expire_at(key, expiry_deadline_ms / 1000.0)
-            if existed and expiry_deadline_ms
-            else d.store.expire(key, seconds)
-            if existed
-            else 0
-        )
-        if existed and result:
-            d.record_progress(record, "EXPIRE", key, b"", seconds, expiry_deadline_ms)
-
-    return await d.acknowledge(record, encode_integer(result))
+    return await d.write_path.commit(plan, apply)
 
 
 @command("EXISTS", arity=2, flags={"readonly"})
@@ -218,7 +175,7 @@ async def fenced_set(d: Dispatcher, command: Command, writer: asyncio.StreamWrit
     except Exception:
         return encode_error("ERR invalid fencing token format")
 
-    async with d.commit_lock:
+    def plan() -> bytes | WriteIntent:
         if not d.write_gate.can_serve_writes:
             return encode_error(f"READONLY {d.write_gate.reason}")
         locked = d.locked(key)
@@ -240,36 +197,24 @@ async def fenced_set(d: Dispatcher, command: Command, writer: asyncio.StreamWrit
         expiry_deadline_ms = 0
         if ttl is not None and d.clock is not None:
             expiry_deadline_ms = int((d.clock() + ttl) * 1000)
+        return WriteIntent("SET", key, value, ttl or 0, expiry_deadline_ms, str(token))
 
-        if d.replicator is not None:
-            quorum_ok = await d.replicator.propagate_write(
-                "SET",
-                key,
-                value,
-                ttl_seconds=ttl or 0,
-                expiry_deadline_ms=expiry_deadline_ms,
-                fencing_token=str(token),
-            )
-            if not quorum_ok:
-                return encode_error(f"READONLY quorum write failed: {d.write_gate.reason}")
-
-        try:
-            record = d.log_write("SET", key, value, ttl or 0, expiry_deadline_ms, str(token))
-        except LedgerWriteError as exc:
-            return encode_error(f"ERR write not persisted: {exc}")
+    def apply(intent: WriteIntent) -> Applied:
         try:
             d.store.fenced_set(
                 key,
                 value,
                 token,
                 ttl_seconds=ttl,
-                expires_at=(expiry_deadline_ms / 1000.0 if expiry_deadline_ms else None),
+                expires_at=(intent.expiry_deadline_ms / 1000.0 if intent.expiry_deadline_ms else None),
             )
         except FencingWatermarkError as exc:
             # Logged and replicated: replay and replicas reach the same refusal.
-            return encode_error(f"ERR {exc}")
+            raise WriteRejected(encode_error(f"ERR {exc}")) from None
+        return Applied(encode_simple_string("OK"))
 
-        # Record primary applied write in progress tracker
-        d.record_progress(record, "SET", key, value, ttl or 0, expiry_deadline_ms)
-
-    return await d.acknowledge(record, encode_simple_string("OK"))
+    return await d.write_path.commit(
+        plan,
+        apply,
+        quorum_failed=lambda: encode_error(f"READONLY quorum write failed: {d.write_gate.reason}"),
+    )
