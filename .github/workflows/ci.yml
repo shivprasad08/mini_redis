@@ -1,13 +1,14 @@
 name: CI
 
 on:
-  # Every branch, so work branches get CI before a PR exists.
   push:
+    branches: [main, "hardening/**"]
   pull_request:
   workflow_dispatch:
 
+# A newer push cancels the older run on the same branch.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
