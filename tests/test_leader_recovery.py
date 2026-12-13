@@ -19,7 +19,7 @@ import errno
 import json
 import re
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 
 import grpc
 import pytest
@@ -241,15 +241,25 @@ def test_confirmed_leader_requires_self_reported_primary_in_newest_epoch() -> No
 # ──────────────────────────────────────────────────────────────────────
 
 
-def _free_ports(count: int) -> list[int]:
+def _free_ports(count: int, exclude: Collection[int] = ()) -> list[int]:
+    """*count* distinct free ports, none of them in *exclude*.
+
+    Every socket stays bound until all ports are picked, so one call never returns
+    a port twice; ports in *exclude* (already handed out) are skipped.
+    """
     sockets = []
-    for _ in range(count):
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        sockets.append(sock)
-    ports = [sock.getsockname()[1] for sock in sockets]
-    for sock in sockets:
-        sock.close()
+    ports: list[int] = []
+    try:
+        while len(ports) < count:
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            sockets.append(sock)
+            port = sock.getsockname()[1]
+            if port not in exclude:
+                ports.append(port)
+    finally:
+        for sock in sockets:
+            sock.close()
     return ports
 
 
@@ -314,10 +324,15 @@ class FaultInjector:
 
 
 class LocalCluster:
-    def __init__(self, election_algo: str = "bully", write_mode: str = "async") -> None:
-        ports = _free_ports(2 * len(NODE_IDS))
-        self.tcp = {nid: ports[i] for i, nid in enumerate(NODE_IDS)}
-        self.grpc = {nid: ports[i + len(NODE_IDS)] for i, nid in enumerate(NODE_IDS)}
+    def __init__(
+        self, election_algo: str = "bully", write_mode: str = "async", extra_node_ids: tuple[str, ...] = ()
+    ) -> None:
+        # One _free_ports() call for every node, extra ones included: separate calls can
+        # hand out a port that an earlier call already released to another node.
+        all_ids = (*NODE_IDS, *extra_node_ids)
+        ports = _free_ports(2 * len(all_ids))
+        self.tcp = {nid: ports[i] for i, nid in enumerate(all_ids)}
+        self.grpc = {nid: ports[i + len(all_ids)] for i, nid in enumerate(all_ids)}
         self.election_algo = election_algo
         self.write_mode = write_mode
         self.faults = FaultInjector({f"127.0.0.1:{self.grpc[nid]}": nid for nid in NODE_IDS})
@@ -392,7 +407,8 @@ class LocalCluster:
 
     def _move_to_new_ports(self, node_id: str) -> None:
         old_grpc = f"127.0.0.1:{self.grpc[node_id]}"
-        self.tcp[node_id], self.grpc[node_id] = _free_ports(2)
+        assigned = {*self.tcp.values(), *self.grpc.values()}
+        self.tcp[node_id], self.grpc[node_id] = _free_ports(2, exclude=assigned)
         self.faults.readdress(old_grpc, f"127.0.0.1:{self.grpc[node_id]}")
 
     async def stop(self, node_id: str) -> None:

@@ -33,9 +33,7 @@ class MemberCluster(LocalCluster):
     """Three configured voters plus an optional node-d that joins with --seed only."""
 
     def __init__(self, data_dir: Path | None = None, **kwargs) -> None:
-        super().__init__(**kwargs)
-        extra_tcp, extra_grpc = _free_ports(2)
-        self.tcp["node-d"], self.grpc["node-d"] = extra_tcp, extra_grpc
+        super().__init__(extra_node_ids=("node-d",), **kwargs)
         self.faults = FaultInjector({f"127.0.0.1:{self.grpc[n]}": n for n in ALL})
         self.data_dir = data_dir
 
@@ -93,6 +91,15 @@ async def mcluster(tmp_path: Path):
     yield make
     for cluster in clusters:
         await cluster.close()
+
+
+def test_harness_gives_every_node_its_own_ports() -> None:
+    """node-d's ports come from the same _free_ports() call as the core nodes' ports,
+    so no port is handed out twice (CI runs 49132940326 and 49135763746)."""
+    for _ in range(20):
+        cluster = MemberCluster()
+        ports = [*cluster.tcp.values(), *cluster.grpc.values()]
+        assert len(ports) == 2 * len(ALL) and len(set(ports)) == len(ports)
 
 
 async def _join_d(cluster: MemberCluster) -> None:
