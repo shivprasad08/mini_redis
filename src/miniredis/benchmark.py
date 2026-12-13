@@ -69,7 +69,7 @@ class BenchmarkResult:
     acknowledged_writes_mismatched: int = 0
 
 
-async def _round_trip(host: str, port: int, payload: bytes, timeout: float) -> bytes:  # noqa: ASYNC109  # TODO(P2): public API takes a timeout; switch callers to asyncio.timeout()
+async def _round_trip(host: str, port: int, payload: bytes, timeout: float) -> bytes:  # noqa: ASYNC109  # the timeout parameter is intentional public API
     reader, writer = await asyncio.open_connection(host, port)
     try:
         writer.write(payload)
@@ -89,7 +89,7 @@ async def run_write_benchmark(
     key_prefix: str,
     mode: str,
     seed: int,
-    timeout: float = 2.0,  # noqa: ASYNC109  # TODO(P2): public API takes a timeout; switch callers to asyncio.timeout()
+    timeout: float = 2.0,  # noqa: ASYNC109  # the timeout parameter is intentional public API
 ) -> tuple[BenchmarkResult, list[AcknowledgedWrite]]:
     if operations < 0:
         raise ValueError("operations must be non-negative")
@@ -142,7 +142,7 @@ async def verify_acknowledged_writes(
     host: str,
     port: int,
     acknowledged: Iterable[AcknowledgedWrite],
-    timeout: float = 2.0,  # noqa: ASYNC109  # TODO(P2): public API takes a timeout; switch callers to asyncio.timeout()
+    timeout: float = 2.0,  # noqa: ASYNC109  # the timeout parameter is intentional public API
 ) -> VerificationResult:
     checked = 0
     missing = 0

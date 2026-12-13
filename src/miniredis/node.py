@@ -732,7 +732,7 @@ class MiniRedisNode:
         if config.seeds:  # join() confirms membership with the seeds first
             self._join_task = asyncio.create_task(self.membership.join(config.seeds))
 
-    async def wait_established(self, timeout: float) -> None:  # noqa: ASYNC109  # TODO(P2): public API takes a timeout; switch callers to asyncio.timeout()
+    async def wait_established(self, timeout: float) -> None:  # noqa: ASYNC109  # the timeout parameter is intentional public API
         await asyncio.wait_for(self._established.wait(), timeout=timeout)
 
     async def serve_forever(self) -> None:

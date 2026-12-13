@@ -322,7 +322,7 @@ async def serve(
     host: str,
     port: int,
     max_attempts: int = 10,
-    timeout: float = 2.0,  # noqa: ASYNC109  # TODO(P2): public API takes a timeout; switch callers to asyncio.timeout()
+    timeout: float = 2.0,  # noqa: ASYNC109  # the timeout parameter is intentional public API
 ) -> asyncio.AbstractServer:
     # Default retry budget (~10 s with backoff) rides through a primary election.
     gateway = Gateway(SmartClient(nodes, timeout=timeout, max_attempts=max_attempts, backoff=0.25))
