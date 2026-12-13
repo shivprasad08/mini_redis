@@ -28,16 +28,20 @@ async def scripted_server(reply: Callable[[str], bytes | None]) -> asyncio.Serve
     hang up without answering; ``b""`` to stay silent."""
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # Close the transport on every exit: Python 3.12's Server.wait_closed() waits
+        # for each connection, and returning on EOF alone leaves it open.
         parser = CommandParser()
-        while chunk := await reader.read(65536):
-            parser.feed(chunk)
-            while (command := parser.try_parse()) is not None:
-                answer = reply(command.name)
-                if answer is None:
-                    writer.close()
-                    return
-                writer.write(answer)
-                await writer.drain()
+        try:
+            while chunk := await reader.read(65536):
+                parser.feed(chunk)
+                while (command := parser.try_parse()) is not None:
+                    answer = reply(command.name)
+                    if answer is None:
+                        return
+                    writer.write(answer)
+                    await writer.drain()
+        finally:
+            writer.close()
 
     return await asyncio.start_server(handle, "127.0.0.1", 0)
 
