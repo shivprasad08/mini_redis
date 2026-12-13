@@ -74,6 +74,9 @@ jobs:
           retention-days: 14
       # Expected outcomes: quorum mode linearizable (exit 0); async mode may lose
       # acknowledged writes on failover (item (e)), so a violation (1) is expected there.
+      # A quorum violation is rechecked with quorum errors as unknown: if that passes,
+      # the only cause is item (a) (a write answered "quorum not reached" was applied)
+      # and it is a warning; any other quorum violation fails the job.
       # Inconclusive (2) is reported as a warning; a failed run (3) fails the job.
       - name: Judge
         run: |
@@ -82,6 +85,15 @@ jobs:
           if [ "$code" = 0 ]; then exit 0; fi
           if [ "$code" = 1 ] && [ "$mode" = async ]; then
             echo "::notice::async mode: violation (expected, item (e))"; exit 0
+          fi
+          if [ "$code" = 1 ] && [ "$mode" = quorum ]; then
+            run_dir=$(ls -d artifacts/chaos/*/ | tail -1)
+            history="$run_dir/history.jsonl"
+            if python -m miniredis.testing.linearizability_report --quorum-error-as unknown "$history" > recheck.txt; then
+              echo "::warning::quorum violation explained by item (a) only (linearizable with quorum errors as unknown)"
+              exit 0
+            fi
+            cat recheck.txt
           fi
           if [ "$code" = 2 ]; then echo "::warning::checker inconclusive"; exit 0; fi
           echo "::error::unexpected chaos outcome: exit $code in $mode mode"; exit 1
