@@ -41,8 +41,9 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 # Per-test limit so a hung asyncio test fails instead of stalling CI. The method is
 # chosen per OS in tests/conftest.py (signal on POSIX, thread on Windows; the thread
-# method ends the whole pytest process on the first timeout).
-timeout = 120
+# method ends the whole pytest process on the first timeout). The slowest test takes
+# about 12 s on the slowest CI runner, so 60 s leaves a wide margin.
+timeout = 60
 markers = [
     "docker: needs a running Docker daemon; opt-in with MINIREDIS_DOCKER_TESTS=1",
 ]
