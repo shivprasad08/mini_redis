@@ -21,10 +21,16 @@ Rates are from the runs recorded here, not a measured distribution, unless state
 | `test_membership.py::test_join_refused_without_majority`, `test_membership.py::test_election_with_four_voters[ring]` | CI run 49132940326 (on a755e9b), ubuntu-latest / py3.11; CI run 49135763746 (on 79cdb83), ubuntu-latest / py3.13 | 1 cell of 9 in each run | Test harness issue. `OSError: [Errno 98] ... address already in use` when node-d starts. The retry's note in run 49135763746: `gave up on attempt 1/4: ... conflicts=['node-d'], movable={'node-d': False}`. `MemberCluster.__init__` picks node-d's ports with its own `_free_ports(2)` call after `LocalCluster` has picked and released the core nodes' ports, so node-d can be handed a port a core node is configured with. The core node binds it first; the retry then refuses to move node-d, because a running node's config holds that port | **Fixed (test harness issue).** `LocalCluster` now picks every node's ports, node-d included, in one `_free_ports()` call that keeps each socket bound until all are picked, and the start retry skips ports already assigned in the cluster. Covered by `test_harness_gives_every_node_its_own_ports`. 30/30 of each test under full-suite load, 0 bind conflicts |
 | `test_transactions.py::test_removed_participant_does_not_lock_keys_forever`, `test_transactions.py::test_snapshot_fallback_past_a_missed_commit_releases_its_keys` | CI run 49135763746 (on 79cdb83), windows-latest / py3.12 | 1 cell of 9 (both tests in it) | `assert b'-ERR leave ...: not primary' == b'+OK'` and `assert b'-ERR minority partition, refusing writes' == b'+OK'`; every node logged `lost cluster majority` around the failures. Same symptom as item (k) | No change; item (k) |
 
-The snapshot write-load test (item (k)) did **not** fail on CI run 49132940326 (passed in 8
-cells; the windows-latest / py3.12 job ended at the recorder hang before reaching it) nor on CI run 49135763746 (9 of 9 cells). The local full-suite failure before a755e9b was in a coverage run and
-its assertion was not captured. If it fails on CI again, its assertion goes here to
-confirm or rule out (k).
+The snapshot write-load test (item (k)) did not fail on CI runs 49132940326 (passed in 8
+cells; the windows-latest / py3.12 job ended at the recorder hang before reaching it) and
+49135763746 (9 of 9 cells). It failed on CI run 49137965870 (on c758507), windows-latest /
+py3.11, 1 cell of 9: the writer's `SET` on node-a got `-ERR minority partition, refusing
+writes` (`assert b'-ERR minority partition, refusing writes' == b'+OK'`,
+test_snapshot.py:309, raised at `writes = await task`, test_snapshot.py:322). The captured
+log shows node-a and node-c `lost cluster majority`, a failed time synchronization and two
+`PRIMARY SUSPECTED DOWN`, with no partition injected. This confirms item (k), symptom (2):
+the write gate closes on every node after one missed probe round; no marker error was
+reported this time.
 
 ## Watch list (timing-sensitive, not yet seen failing)
 
