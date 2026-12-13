@@ -29,7 +29,6 @@ dev = [
     "pytest-timeout>=2.3",
     "ruff==0.17.7",  # keep in step with .pre-commit-config.yaml
     "mypy>=1.11",
-    "grpc-stubs>=1.53",
     "pre-commit>=3.7",
 ]
 
@@ -83,6 +82,11 @@ exclude = ['_pb2(_grpc)?\.pyi?$']
 check_untyped_defs = true
 # CI runs on Linux; check the POSIX branches everywhere so results match on Windows.
 platform = "linux"
+
+# grpcio ships no type information (grpc-stubs is out of date): treat it as Any.
+[[tool.mypy.overrides]]
+module = ["grpc", "grpc.*"]
+ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = ["miniredis.*.proto.*"]

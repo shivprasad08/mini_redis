@@ -48,7 +48,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn, Protocol
 
 import grpc
 
@@ -64,6 +64,13 @@ from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 from miniredis.storage import Store
 
 logger = logging.getLogger(__name__)
+
+
+class _AbortingContext(Protocol):
+    """Typing only: grpc.aio.ServicerContext.abort() always raises (grpcio has no type hints)."""
+
+    async def abort(self, code: Any, details: str = ...) -> NoReturn: ...
+
 
 # Default timeout for GetProgress RPCs (seconds).
 _PROGRESS_RPC_TIMEOUT = 2.0
@@ -554,9 +561,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             key_count=len(data),
         )
 
-    async def MerkleNodes(
-        self, request, context: grpc.aio.ServicerContext
-    ) -> replication_pb2.MerkleNodesResponse:
+    async def MerkleNodes(self, request, context: _AbortingContext) -> replication_pb2.MerkleNodesResponse:
         session = self._merkle_session(request.session_id)
         if session is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, "unknown or expired Merkle session")
@@ -567,9 +572,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             raw_hashes=[bytes.fromhex(level[i]) for i in request.indexes]
         )
 
-    async def MerkleBucket(
-        self, request, context: grpc.aio.ServicerContext
-    ) -> replication_pb2.MerkleBucketResponse:
+    async def MerkleBucket(self, request, context: _AbortingContext) -> replication_pb2.MerkleBucketResponse:
         session = self._merkle_session(request.session_id)
         if session is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, "unknown or expired Merkle session")
