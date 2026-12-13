@@ -98,7 +98,8 @@ jobs:
           git status --porcelain
           test -z "$(git status --porcelain)"
       - name: Upload coverage
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        # Also after test failures, so one flaky test doesn't block the upload.
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' && matrix.python == '3.12' }}
         uses: codecov/codecov-action@v5
         with:
           files: coverage.xml
