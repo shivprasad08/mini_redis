@@ -45,6 +45,7 @@ from typing import Any
 import grpc
 
 from miniredis.cluster import WriteAdmissionGate, majority_count
+from miniredis.config import WriteMode
 from miniredis.dispatcher import Dispatcher
 from miniredis.election.leadership import LeadershipMixin, next_epoch
 from miniredis.election.metrics import ElectionMetrics
@@ -71,7 +72,7 @@ class RingElection(LeadershipMixin):
         failure_detector: FailureDetector | None = None,
         write_gate: WriteAdmissionGate | None = None,
         role: str = "replica",
-        write_mode: str = "async",
+        write_mode: WriteMode = "async",
         rpc_timeout_seconds: float = 0.5,
         rpc_filter: Callable[[str, str], bool] | None = None,
         simulate_latency_ms: float = 0.0,
@@ -596,7 +597,7 @@ class RingElection(LeadershipMixin):
             Replicator(
                 replica_targets,
                 total_cluster_size=self._total_cluster_size,
-                write_mode=self._write_mode,  # type: ignore[arg-type]  # TODO(P2): typed NodeConfig.write_mode Literal
+                write_mode=self._write_mode,
                 simulate_latency_ms=self._simulate_latency_ms,
                 write_gate=self._write_gate,
                 rpc_filter=self._rpc_filter,

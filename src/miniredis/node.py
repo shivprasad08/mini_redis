@@ -29,13 +29,12 @@ import asyncio
 import logging
 import socket
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import Any
 
 import grpc
 
 from miniredis.cluster import ClusterMajorityMonitor, WriteAdmissionGate
+from miniredis.config import NodeConfig
 from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.election.election import BullyElection, PeerEndpoint
 from miniredis.election.leadership import LeadershipReconciler, probe_peer_progress
@@ -69,44 +68,6 @@ from miniredis.txn.manager import TxnManager, TxnServicer
 from miniredis.txn.proto import txn_pb2_grpc
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class NodeConfig:
-    """Everything needed to run one node (mirrors the CLI flags)."""
-
-    node_id: str | None = None
-    host: str = "127.0.0.1"
-    port: int = 6380
-    grpc_port: int = 6381
-    role: str = "primary"  # bootstrap hint only — see module docstring
-    replica_of: list[str] = field(default_factory=list)
-    primary_address: str | None = None
-    primary_node_id: str | None = None
-    peers: dict[str, PeerEndpoint] = field(default_factory=dict)
-    write_mode: str = "async"
-    simulate_latency_ms: float = 0.0
-    clock_skew_ms: float = 0.0
-    mutex_algo: str = "ricart-agrawala"
-    election_algo: str = "bully"
-    reconcile_interval_seconds: float = 1.0
-    # Test hook for simulating network faults: (rpc_name, target_address) -> allowed.
-    rpc_filter: Callable[[str, str], bool] | None = None
-    # M20 persistence: None disables the ledger (in-memory only, as before).
-    data_dir: str | None = None
-    fsync_policy: str = "always"
-    fsync_interval_ms: int | None = None
-    # M17 global snapshots
-    snapshot_timeout_ms: int = 5000
-    # Gossip membership. With seeds and no peers the node joins a running
-    # cluster as a learner and asks the primary to promote it to voter.
-    seeds: list[str] = field(default_factory=list)
-    gossip_interval_ms: int = 1000
-    suspicion_timeout_ms: int = 5000
-    advertise_host: str | None = None  # address peers/clients use for this node
-    txn_timeout_ms: int = 2000  # 2PC: votes must arrive within this time, else ABORT
-    merkle_repair: bool = True  # anti-entropy: diff Merkle trees before falling back to a full snapshot
-    enable_debug_commands: bool = False  # demo only: DEBUG CORRUPT/DROP change the local store
 
 
 class MiniRedisNode:
