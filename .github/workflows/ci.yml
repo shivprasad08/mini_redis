@@ -1,8 +1,8 @@
 name: CI
 
 on:
+  # Every branch, so work branches get CI before a PR exists.
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
