@@ -20,7 +20,9 @@ from miniredis.smart_client import SmartClient, SmartClientError
 
 
 async def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--nodes", default="127.0.0.1:6380,127.0.0.1:6381,127.0.0.1:6382")
     parser.add_argument("--count", type=int, default=30)
     args = parser.parse_args()
@@ -31,7 +33,9 @@ async def main() -> None:
         try:
             await client.set(f"demo:{n}", str(n))
             check = await client.get(f"demo:{n}")
-            print(f"write demo:{n} -> {client.primary}  read back {check!r}  ({time.monotonic() - started:.2f}s)")
+            print(
+                f"write demo:{n} -> {client.primary}  read back {check!r}  ({time.monotonic() - started:.2f}s)"
+            )
         except SmartClientError as exc:
             print(f"write demo:{n} FAILED: {exc}")
         await asyncio.sleep(1)

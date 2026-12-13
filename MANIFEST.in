@@ -1,0 +1,5 @@
+include setup.py
+include scripts/gen_proto.py
+recursive-include src/miniredis *.proto
+include src/miniredis/dashboard.html
+global-exclude *_pb2.py *_pb2.pyi *_pb2_grpc.py

@@ -18,15 +18,12 @@ Covers:
 
 from __future__ import annotations
 
-import hashlib
 import json
 
-import pytest
-
-from miniredis.replication.progress import ReplicationProgress, ProgressSnapshot, _canonical_op
-
+from miniredis.replication.progress import ReplicationProgress, _canonical_op
 
 # ── helpers ──────────────────────────────────────────────────────────
+
 
 def make_tracker(node_id="test-node", role="replica", epoch=0):
     return ReplicationProgress(node_id=node_id, role=role, epoch=epoch)
@@ -37,6 +34,7 @@ def apply_seq(tracker, epoch, seq, op_type="SET", key="k", value=b"v"):
 
 
 # ── initial state ─────────────────────────────────────────────────────
+
 
 def test_initial_state():
     t = make_tracker(node_id="n1", role="replica", epoch=0)
@@ -54,6 +52,7 @@ def test_initial_state():
 
 
 # ── sequential writes ─────────────────────────────────────────────────
+
 
 def test_sequential_writes_advance_sequence():
     t = make_tracker(epoch=1)
@@ -77,6 +76,7 @@ def test_fingerprint_changes_per_write():
 
 # ── duplicate handling ────────────────────────────────────────────────
 
+
 def test_duplicate_write_is_ignored():
     t = make_tracker(epoch=1)
     apply_seq(t, 1, 1)
@@ -97,6 +97,7 @@ def test_already_applied_sequence_ignored():
 
 
 # ── sequence gaps ─────────────────────────────────────────────────────
+
 
 def test_gap_is_recorded():
     t = make_tracker(epoch=1)
@@ -156,6 +157,7 @@ def test_reset_gap():
 
 # ── out-of-order writes ───────────────────────────────────────────────
 
+
 def test_out_of_order_write_is_treated_as_gap():
     t = make_tracker(epoch=1)
     apply_seq(t, 1, 2)  # seq 2 before seq 1 — gap
@@ -165,6 +167,7 @@ def test_out_of_order_write_is_treated_as_gap():
 
 
 # ── epoch transitions ─────────────────────────────────────────────────
+
 
 def test_advance_epoch_resets_sequence():
     t = make_tracker(epoch=1)
@@ -223,6 +226,7 @@ def test_update_role_same_epoch_no_seq_reset():
 
 # ── obsolete epoch writes ─────────────────────────────────────────────
 
+
 def test_obsolete_epoch_write_not_applied():
     t = make_tracker(epoch=3)
     t.record_applied(2, 1, "SET", "k", b"v")
@@ -241,6 +245,7 @@ def test_obsolete_epoch_does_not_change_digest():
 
 
 # ── deterministic fingerprints ────────────────────────────────────────
+
 
 def test_identical_histories_produce_identical_fingerprints():
     t1 = make_tracker(epoch=1)
@@ -297,6 +302,7 @@ def test_order_matters_for_fingerprint():
 
 # ── canonical op helper ───────────────────────────────────────────────
 
+
 def test_canonical_op_is_deterministic():
     b1 = _canonical_op(1, 5, "SET", "mykey", b"myval", 60, 1000000)
     b2 = _canonical_op(1, 5, "SET", "mykey", b"myval", 60, 1000000)
@@ -320,6 +326,7 @@ def test_canonical_op_normalises_op_type():
 
 # ── set_role ──────────────────────────────────────────────────────────
 
+
 def test_set_role():
     t = make_tracker(role="replica")
     t.set_role("primary")
@@ -327,6 +334,7 @@ def test_set_role():
 
 
 # ── snapshot immutability ─────────────────────────────────────────────
+
 
 def test_snapshot_is_immutable():
     t = make_tracker(epoch=1)

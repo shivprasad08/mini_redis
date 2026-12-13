@@ -10,7 +10,6 @@ from __future__ import annotations
 import pytest
 
 from miniredis.protocol import (
-    Command,
     CommandParser,
     ProtocolError,
     encode_array,
@@ -19,7 +18,6 @@ from miniredis.protocol import (
     encode_integer,
     encode_simple_string,
 )
-
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # Encoding tests
@@ -79,10 +77,12 @@ class TestEncodeBulkString:
 
 class TestEncodeArray:
     def test_basic(self) -> None:
-        result = encode_array([
-            encode_bulk_string(b"foo"),
-            encode_bulk_string(b"bar"),
-        ])
+        result = encode_array(
+            [
+                encode_bulk_string(b"foo"),
+                encode_bulk_string(b"bar"),
+            ]
+        )
         assert result == b"*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n"
 
     def test_empty(self) -> None:
@@ -92,11 +92,13 @@ class TestEncodeArray:
         assert encode_array(None) == b"*-1\r\n"
 
     def test_mixed_types(self) -> None:
-        result = encode_array([
-            encode_simple_string("OK"),
-            encode_integer(3),
-            encode_bulk_string(b"data"),
-        ])
+        result = encode_array(
+            [
+                encode_simple_string("OK"),
+                encode_integer(3),
+                encode_bulk_string(b"data"),
+            ]
+        )
         assert result == b"*3\r\n+OK\r\n:3\r\n$4\r\ndata\r\n"
 
 

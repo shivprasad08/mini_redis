@@ -29,80 +29,46 @@ import asyncio
 import logging
 import socket
 import time
-from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any
 
 import grpc
 
+from miniredis import lab_mode
 from miniredis.cluster import ClusterMajorityMonitor, WriteAdmissionGate
+from miniredis.config import NodeConfig
 from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.election.election import BullyElection, PeerEndpoint
-from miniredis.election.leadership import LeadershipReconciler
+from miniredis.election.leadership import LeadershipReconciler, probe_peer_progress
 from miniredis.election.proto import election_pb2_grpc
 from miniredis.election.ring import RingElection
 from miniredis.health.heartbeat import FailureDetector, HealthServicer
 from miniredis.health.proto import health_pb2_grpc
 from miniredis.ledger import WriteLedger, replay
 from miniredis.links import LinkGuard, LinkManager
-from miniredis.logical_clock import LamportClock
+from miniredis.logical_clock import LamportClock, set_lamport_event_logging
 from miniredis.membership.config import ConfigMember, VoterConfig, load_config
 from miniredis.membership.gossip import Gossip, cancel_and_wait
 from miniredis.membership.manager import ConfigManager, MembershipServicer
 from miniredis.membership.proto import membership_pb2_grpc
-from miniredis.txn.manager import TxnManager, TxnServicer
-from miniredis.txn.proto import txn_pb2_grpc
-from miniredis.election.leadership import probe_peer_progress
 from miniredis.mutex import CentralizedLockManager, MutexServicer, RicartAgrawalaManager
 from miniredis.mutex.proto import mutex_pb2_grpc
 from miniredis.pubsub import PubSub
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer, merkle_repair_from_primary, sync_state_from_primary
+from miniredis.replication.replicator import (
+    ReplicaServicer,
+    merkle_repair_from_primary,
+    sync_state_from_primary,
+)
 from miniredis.snapshot import SnapshotManager
 from miniredis.storage import Store
 from miniredis.time_sync.clock import SynchronizedClock
 from miniredis.time_sync.proto import time_pb2_grpc
 from miniredis.time_sync.service import TimeServicer, TimeSynchronizer
+from miniredis.txn.manager import TxnManager, TxnServicer
+from miniredis.txn.proto import txn_pb2_grpc
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class NodeConfig:
-    """Everything needed to run one node (mirrors the CLI flags)."""
-
-    node_id: Optional[str] = None
-    host: str = "127.0.0.1"
-    port: int = 6380
-    grpc_port: int = 6381
-    role: str = "primary"  # bootstrap hint only — see module docstring
-    replica_of: list[str] = field(default_factory=list)
-    primary_address: Optional[str] = None
-    primary_node_id: Optional[str] = None
-    peers: dict[str, PeerEndpoint] = field(default_factory=dict)
-    write_mode: str = "async"
-    simulate_latency_ms: float = 0.0
-    clock_skew_ms: float = 0.0
-    mutex_algo: str = "ricart-agrawala"
-    election_algo: str = "bully"
-    reconcile_interval_seconds: float = 1.0
-    # Test hook for simulating network faults: (rpc_name, target_address) -> allowed.
-    rpc_filter: Optional[Callable[[str, str], bool]] = None
-    # M20 persistence: None disables the ledger (in-memory only, as before).
-    data_dir: Optional[str] = None
-    fsync_policy: str = "always"
-    fsync_interval_ms: Optional[int] = None
-    # M17 global snapshots
-    snapshot_timeout_ms: int = 5000
-    # Gossip membership. With seeds and no peers the node joins a running
-    # cluster as a learner and asks the primary to promote it to voter.
-    seeds: list[str] = field(default_factory=list)
-    gossip_interval_ms: int = 1000
-    suspicion_timeout_ms: int = 5000
-    advertise_host: Optional[str] = None  # address peers/clients use for this node
-    txn_timeout_ms: int = 2000  # 2PC: votes must arrive within this time, else ABORT
-    merkle_repair: bool = True  # anti-entropy: diff Merkle trees before falling back to a full snapshot
-    enable_debug_commands: bool = False  # demo only: DEBUG CORRUPT/DROP change the local store
 
 
 class MiniRedisNode:
@@ -111,9 +77,11 @@ class MiniRedisNode:
     def __init__(self, config: NodeConfig) -> None:
         if config.role == "replica" and not config.primary_address and not config.seeds:
             raise ValueError("--primary-address is required when --role=replica")
+        lab_mode.check_config(config)
 
         self._config = config
         self.node_id = config.node_id or f"{config.host}:{config.grpc_port}"
+        set_lamport_event_logging(self.node_id, config.lab_mode)
         self.tcp_address = f"{config.host}:{config.port}"
         self.grpc_address = f"{config.host}:{config.grpc_port}"
         advertise = config.advertise_host or (
@@ -123,12 +91,17 @@ class MiniRedisNode:
         # Initial voter configuration: the --peer list (epoch 0), or the last
         # committed configuration persisted in the data directory.
         static = {pid: ConfigMember(pid, p.grpc_address, p.tcp_address) for pid, p in config.peers.items()}
-        initial = VoterConfig(0, {**static, self.node_id: self.me} if (static or not config.seeds) else {}, {})
+        initial = VoterConfig(
+            0, {**static, self.node_id: self.me} if (static or not config.seeds) else {}, {}
+        )
         persisted = load_config(config.data_dir)
-        self.initial_config = persisted if persisted is not None and persisted.epoch >= initial.epoch else initial
+        self.initial_config = (
+            persisted if persisted is not None and persisted.epoch >= initial.epoch else initial
+        )
         self._peers = {
             pid: PeerEndpoint(pid, m.grpc_address, m.tcp_address)
-            for pid, m in self.initial_config.members().items() if pid != self.node_id
+            for pid, m in self.initial_config.members().items()
+            if pid != self.node_id
         }
         self._total_cluster_size = max(1, len(self.initial_config.voters))
 
@@ -136,7 +109,7 @@ class MiniRedisNode:
         self.store = Store(clock=self.physical_clock.corrected_time_seconds)
         self.lamport_clock = LamportClock()
         self.progress = ReplicationProgress(node_id=self.node_id, role="replica", epoch=0)
-        self.ledger: Optional[WriteLedger] = (
+        self.ledger: WriteLedger | None = (
             WriteLedger(config.data_dir, config.fsync_policy, config.fsync_interval_ms)
             if config.data_dir
             else None
@@ -145,11 +118,11 @@ class MiniRedisNode:
         self.write_gate = WriteAdmissionGate(can_serve_writes=False)
         self.write_gate.block_writes("joining cluster, leader not established yet")
 
-        self._grpc_server: Optional[grpc.aio.Server] = None
-        self._tcp_server: Optional[asyncio.AbstractServer] = None
-        self._majority_monitor: Optional[ClusterMajorityMonitor] = None
-        self._reconciler: Optional[LeadershipReconciler] = None
-        self._lifecycle_task: Optional[asyncio.Task[None]] = None
+        self._grpc_server: grpc.aio.Server | None = None
+        self._tcp_server: asyncio.AbstractServer | None = None
+        self._majority_monitor: ClusterMajorityMonitor | None = None
+        self._reconciler: LeadershipReconciler | None = None
+        self._lifecycle_task: asyncio.Task[None] | None = None
         self._established = asyncio.Event()
         self._sync_lock = asyncio.Lock()
         self.repairs: list[dict[str, Any]] = []  # recent catch-ups: merkle repairs and full snapshots
@@ -163,7 +136,10 @@ class MiniRedisNode:
         config = self._config
         epoch_provider = lambda: self.election.election_epoch if self.election is not None else 0
 
-        if config.mutex_algo == "centralized":
+        self.lock_manager: CentralizedLockManager | RicartAgrawalaManager | None
+        if lab_mode.ricart_agrawala_disabled(config):
+            self.lock_manager = None  # LOCK/UNLOCK/FENCED_SET are disabled
+        elif config.mutex_algo == "centralized":
             self.lock_manager = CentralizedLockManager(
                 node_id=self.node_id,
                 role="replica",
@@ -227,19 +203,22 @@ class MiniRedisNode:
         election.attach_links(self.links)
         self.dispatcher.set_ledger(self.ledger)
 
-        self.snapshots = SnapshotManager(
-            node_id=self.node_id,
-            peers=self._peers,
-            links=self.links,
-            capture_state=self._capture_snapshot_state,
-            epoch_provider=lambda: election.election_epoch,
-            commit_lock=self.dispatcher.commit_lock,
-            lamport_clock=self.lamport_clock,
-            default_timeout_ms=config.snapshot_timeout_ms,
-            rpc_filter=config.rpc_filter,
-        )
-        self.replica_servicer.attach_snapshot_manager(self.snapshots)
-        self.dispatcher.set_snapshot_manager(self.snapshots)
+        self.dispatcher.set_disabled_commands(lab_mode.disabled_commands(config))
+        self.snapshots: SnapshotManager | None = None
+        if config.lab_mode:
+            self.snapshots = SnapshotManager(
+                node_id=self.node_id,
+                peers=self._peers,
+                links=self.links,
+                capture_state=self._capture_snapshot_state,
+                epoch_provider=lambda: election.election_epoch,
+                commit_lock=self.dispatcher.commit_lock,
+                lamport_clock=self.lamport_clock,
+                default_timeout_ms=config.snapshot_timeout_ms,
+                rpc_filter=config.rpc_filter,
+            )
+            self.replica_servicer.attach_snapshot_manager(self.snapshots)
+            self.dispatcher.set_snapshot_manager(self.snapshots)
 
         # Membership: committed voter configuration + gossip view.
         self.membership = ConfigManager(
@@ -269,7 +248,7 @@ class MiniRedisNode:
             config_version=lambda: self.membership.config.version,
             on_config_hint=self.membership.refresh_from,
         )
-        self._join_task: Optional[asyncio.Task[None]] = None
+        self._join_task: asyncio.Task[None] | None = None
         self.dispatcher.set_membership(self.members_report, self.leave)
 
         # 2PC transactions: participants are every member of the committed configuration.
@@ -279,8 +258,11 @@ class MiniRedisNode:
             ledger=self.ledger,
             epoch_provider=lambda: max(election.election_epoch, self.progress.epoch),
             leader_epoch=lambda: election.election_epoch,
-            is_primary=lambda: election.role == "primary" and self.dispatcher.writes_enabled
-            and self.write_gate.can_serve_writes,
+            is_primary=lambda: (
+                election.role == "primary"
+                and self.dispatcher.writes_enabled
+                and self.write_gate.can_serve_writes
+            ),
             members=lambda: self.membership.config.members(),
             lamport_clock=self.lamport_clock,
             rpc_filter=config.rpc_filter,
@@ -339,7 +321,7 @@ class MiniRedisNode:
                 node_id=self.node_id,
                 rpc_filter=self._config.rpc_filter,
                 ledger=self.ledger,
-                apply_guard=lambda: not self.snapshots.recording_active(),
+                apply_guard=lambda: not self._snapshot_recording(),
                 undecided_holder=self.txn.undecided_holder,
                 txn_merge=self.txn.merge_snapshot_states,
             )
@@ -369,7 +351,7 @@ class MiniRedisNode:
                     node_id=self.node_id,
                     rpc_filter=self._config.rpc_filter,
                     ledger=self.ledger,
-                    apply_guard=lambda: not self.snapshots.recording_active(),
+                    apply_guard=lambda: not self._snapshot_recording(),
                     undecided_holder=self.txn.undecided_holder,
                     txn_merge=self.txn.merge_snapshot_states,
                 )
@@ -377,7 +359,11 @@ class MiniRedisNode:
                 if result.ok:
                     await self.txn.on_synced(grpc_address)
                     return True
-                logger.warning("Merkle repair from %s failed (%s); falling back to a full snapshot", grpc_address, result.reason)
+                logger.warning(
+                    "Merkle repair from %s failed (%s); falling back to a full snapshot",
+                    grpc_address,
+                    result.reason,
+                )
             synced = await sync_state_from_primary(
                 primary_grpc_address=grpc_address,
                 store=self.store,
@@ -388,12 +374,18 @@ class MiniRedisNode:
                 require_primary=require_primary,
                 rpc_filter=self._config.rpc_filter,
                 ledger=self.ledger,
-                apply_guard=lambda: not self.snapshots.recording_active(),
+                apply_guard=lambda: not self._snapshot_recording(),
                 txn_merge=self.txn.merge_snapshot_states,
             )
             if require_primary:
-                self._record_repair({"ok": synced, "method": "full_snapshot", "keys": len(self.store.snapshot_items()),
-                                     "sequence": self.progress.snapshot().last_applied_sequence})
+                self._record_repair(
+                    {
+                        "ok": synced,
+                        "method": "full_snapshot",
+                        "keys": len(self.store.snapshot_items()),
+                        "sequence": self.progress.snapshot().last_applied_sequence,
+                    }
+                )
         if synced:
             await self.txn.on_synced(grpc_address)
         return synced
@@ -405,7 +397,8 @@ class MiniRedisNode:
         assert self.election is not None and self._reconciler is not None
         members = {
             pid: PeerEndpoint(pid, m.grpc_address, m.tcp_address)
-            for pid, m in config.members().items() if pid != self.node_id
+            for pid, m in config.members().items()
+            if pid != self.node_id
         }
         voter_ids = set(config.voters)
         self._peers = members
@@ -415,8 +408,9 @@ class MiniRedisNode:
             self.gossip.add_seed_member(pid, peer.grpc_address, peer.tcp_address)
         self.election.update_membership(members, voter_ids)
         self._reconciler.update_membership(members, voter_ids)
-        self.snapshots.update_peers(members)
-        if hasattr(self.lock_manager, "update_peers"):
+        if self.snapshots is not None:
+            self.snapshots.update_peers(members)
+        if self.lock_manager is not None and hasattr(self.lock_manager, "update_peers"):
             self.lock_manager.update_peers({pid: p.grpc_address for pid, p in members.items()})
         if self._majority_monitor is not None:
             self._majority_monitor.update_peers(
@@ -441,17 +435,35 @@ class MiniRedisNode:
         rows: dict[str, dict[str, Any]] = {}
         for m in self.gossip.members():
             rows[m.node_id] = {
-                "node_id": m.node_id, "grpc_address": m.grpc_address, "tcp_address": m.tcp_address,
-                "status": m.status, "incarnation": m.incarnation,
+                "node_id": m.node_id,
+                "grpc_address": m.grpc_address,
+                "tcp_address": m.tcp_address,
+                "status": m.status,
+                "incarnation": m.incarnation,
             }
-        for nid, m in config.members().items():
-            rows.setdefault(nid, {"node_id": nid, "grpc_address": m.grpc_address, "tcp_address": m.tcp_address,
-                                  "status": "UNKNOWN", "incarnation": 0})
+        for nid, cm in config.members().items():
+            rows.setdefault(
+                nid,
+                {
+                    "node_id": nid,
+                    "grpc_address": cm.grpc_address,
+                    "tcp_address": cm.tcp_address,
+                    "status": "UNKNOWN",
+                    "incarnation": 0,
+                },
+            )
         for nid, row in rows.items():
             row["voter"] = nid in config.voters
             row["learner"] = nid in config.learners
-            row["role"] = ("primary" if nid == leader and row["voter"] else "replica" if row["voter"]
-                           else "learner" if row["learner"] else "non-member")
+            row["role"] = (
+                "primary"
+                if nid == leader and row["voter"]
+                else "replica"
+                if row["voter"]
+                else "learner"
+                if row["learner"]
+                else "non-member"
+            )
         return {
             "node_id": self.node_id,
             "config_epoch": config.epoch,
@@ -463,7 +475,7 @@ class MiniRedisNode:
             "config_history": [{"epoch": e, "change": d} for e, d in self.membership.history],
         }
 
-    async def leave(self, target: Optional[str] = None) -> tuple[bool, str]:
+    async def leave(self, target: str | None = None) -> tuple[bool, str]:
         """LEAVE: removed from the voters by the primary first, then gossip LEFT.
 
         ``LEAVE <node-id>`` instead asks the primary to remove another member,
@@ -519,9 +531,14 @@ class MiniRedisNode:
             "keys": keys,
         }
 
+    def _snapshot_recording(self) -> bool:
+        return self.snapshots is not None and self.snapshots.recording_active()
+
     async def _on_follow(self, leader_id: str, peer: PeerEndpoint) -> None:
         """Point M14 clock synchronization at the leader being followed."""
         assert self.election is not None
+        if not self._config.lab_mode:
+            return  # no Cristian synchronization: expiry uses the local clock
         synchronizer = self.election.time_synchronizer
         if synchronizer is None:
             synchronizer = TimeSynchronizer(
@@ -585,13 +602,23 @@ class MiniRedisNode:
             await self.ledger.start()
             logger.info(
                 "Node %s replayed %d ledger records: epoch=%s seq=%s, %d keys",
-                self.node_id, len(records), epoch, seq, len(self.store.snapshot_items()),
+                self.node_id,
+                len(records),
+                epoch,
+                seq,
+                len(self.store.snapshot_items()),
             )
 
-        self._grpc_server = grpc.aio.server()
-        mutex_pb2_grpc.add_MutexServiceServicer_to_server(
-            MutexServicer(self.lock_manager, lamport_clock=self.lamport_clock), self._grpc_server
+        disabled_rpcs = lab_mode.disabled_rpc_methods(self._config)
+        self._grpc_server = (
+            grpc.aio.server(interceptors=[lab_mode.DisabledRpcInterceptor(disabled_rpcs)])
+            if disabled_rpcs
+            else grpc.aio.server()
         )
+        if self.lock_manager is not None:
+            mutex_pb2_grpc.add_MutexServiceServicer_to_server(
+                MutexServicer(self.lock_manager, lamport_clock=self.lamport_clock), self._grpc_server
+            )
         election = self.election
         health_pb2_grpc.add_HealthServiceServicer_to_server(
             HealthServicer(
@@ -613,7 +640,9 @@ class MiniRedisNode:
         membership_pb2_grpc.add_MembershipServiceServicer_to_server(
             MembershipServicer(self.gossip, self.membership, self.lamport_clock), self._grpc_server
         )
-        txn_pb2_grpc.add_TxnServiceServicer_to_server(TxnServicer(self.txn, self.lamport_clock), self._grpc_server)
+        txn_pb2_grpc.add_TxnServiceServicer_to_server(
+            TxnServicer(self.txn, self.lamport_clock), self._grpc_server
+        )
         self._grpc_server.add_insecure_port(self.grpc_address)
         await self._grpc_server.start()
         logger.info("gRPC server listening on %s", self.grpc_address)
@@ -621,7 +650,9 @@ class MiniRedisNode:
         voters = self.membership.config.voters
         self._majority_monitor = ClusterMajorityMonitor(
             node_id=self.node_id,
-            peer_health_addresses={pid: peer.grpc_address for pid, peer in self._peers.items() if pid in voters},
+            peer_health_addresses={
+                pid: peer.grpc_address for pid, peer in self._peers.items() if pid in voters
+            },
             total_cluster_size=self._total_cluster_size,
             gate=self.write_gate,
             rpc_filter=config.rpc_filter,
@@ -701,7 +732,7 @@ class MiniRedisNode:
         if config.seeds:  # join() confirms membership with the seeds first
             self._join_task = asyncio.create_task(self.membership.join(config.seeds))
 
-    async def wait_established(self, timeout: float) -> None:
+    async def wait_established(self, timeout: float) -> None:  # noqa: ASYNC109  # the timeout parameter is intentional public API
         await asyncio.wait_for(self._established.wait(), timeout=timeout)
 
     async def serve_forever(self) -> None:
@@ -736,7 +767,8 @@ class MiniRedisNode:
         replicator = self.dispatcher.replicator
         if replicator is not None:
             await replicator.aclose()
-        await self.lock_manager.stop()
+        if self.lock_manager is not None:
+            await self.lock_manager.stop()
         if self.election is not None:
             await self.election.aclose()
         if self._tcp_server is not None:

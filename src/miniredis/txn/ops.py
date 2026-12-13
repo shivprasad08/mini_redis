@@ -10,7 +10,10 @@ TXN_OPS = ("SET", "DEL")
 
 def encode_ops(ops: list[tuple[str, bytes, bytes]]) -> bytes:
     return json.dumps(
-        [{"op": op, "k": base64.b64encode(k).decode("ascii"), "v": base64.b64encode(v).decode("ascii")} for op, k, v in ops],
+        [
+            {"op": op, "k": base64.b64encode(k).decode("ascii"), "v": base64.b64encode(v).decode("ascii")}
+            for op, k, v in ops
+        ],
         sort_keys=True,
         separators=(",", ":"),
     ).encode("ascii")

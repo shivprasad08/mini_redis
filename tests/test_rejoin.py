@@ -12,27 +12,24 @@ Covers:
 
 from __future__ import annotations
 
-import asyncio
 import time
-import pytest
+
 import grpc
+import pytest
 
 from miniredis.cluster import WriteAdmissionGate
+from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.election.election import BullyElection, PeerEndpoint
-from miniredis.election.proto import election_pb2_grpc
-from miniredis.election.ring import RingElection
 from miniredis.logical_clock import LamportClock
 from miniredis.protocol import Command
 from miniredis.pubsub import PubSub
-from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 from miniredis.replication.replicator import (
     ReplicaServicer,
-    Replicator,
     sync_state_from_primary,
 )
-from miniredis.staleness import STATUS_IN_SYNC, STATUS_UNREACHABLE, build_cluster_report
+from miniredis.staleness import STATUS_UNREACHABLE, build_cluster_report
 from miniredis.storage import Store
 
 
@@ -71,9 +68,7 @@ async def test_sync_snapshot_roundtrip():
         store_r = Store(clock=clock_fn)
         progress_r = ReplicationProgress(node_id="replica", role="replica", epoch=0)
         lamport_r = LamportClock()
-        servicer_r = ReplicaServicer(
-            store_r, node_id="replica", lamport_clock=lamport_r, progress=progress_r
-        )
+        servicer_r = ReplicaServicer(store_r, node_id="replica", lamport_clock=lamport_r, progress=progress_r)
 
         success = await sync_state_from_primary(
             primary_grpc_address=primary_addr,
@@ -130,9 +125,7 @@ async def test_rejoined_replica_accepts_subsequent_write_after_sync():
         store_a = Store(clock=clock_fn)
         progress_a = ReplicationProgress(node_id="node-a", role="replica", epoch=0)
         lamport_a = LamportClock()
-        servicer_a = ReplicaServicer(
-            store_a, node_id="node-a", lamport_clock=lamport_a, progress=progress_a
-        )
+        servicer_a = ReplicaServicer(store_a, node_id="node-a", lamport_clock=lamport_a, progress=progress_a)
 
         ok = await sync_state_from_primary(
             primary_grpc_address=addr_p,
@@ -237,9 +230,7 @@ async def test_startup_discovery_demotes_configured_primary():
         await election_a.accept_coordinator("node-c", addr_c, election_epoch=50)
 
         # Catch up state
-        servicer_a = ReplicaServicer(
-            store_a, node_id="node-a", lamport_clock=lamport_a, progress=progress_a
-        )
+        servicer_a = ReplicaServicer(store_a, node_id="node-a", lamport_clock=lamport_a, progress=progress_a)
         sync_ok = await sync_state_from_primary(
             primary_grpc_address=addr_c,
             store=store_a,

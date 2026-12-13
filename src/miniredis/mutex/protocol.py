@@ -19,13 +19,17 @@ Total ordering:
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Union
+from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
-class LockState(str, Enum):
+class LockState(str, Enum):  # noqa: UP042  # StrEnum would change str(LockState.X); keep the wire/log format
     """Ricart-Agrawala node state for a specific lock resource."""
+
     RELEASED = "RELEASED"
     WANTED = "WANTED"
     HELD = "HELD"
@@ -33,6 +37,7 @@ class LockState(str, Enum):
 
 class FencingWatermarkError(Exception):
     """Raised when an operation presents a stale or invalid fencing token."""
+
     pass
 
 
@@ -52,12 +57,12 @@ class FencingToken:
         return self.to_str()
 
     @classmethod
-    def from_str(cls, s: Union[str, int, "FencingToken"]) -> "FencingToken":
+    def from_str(cls, s: str | int | FencingToken) -> FencingToken:
         if isinstance(s, FencingToken):
             return s
         if isinstance(s, int):
             return cls(epoch=0, lamport_ts=0, counter=s, node_id="")
-        
+
         s = str(s).strip()
         # Support colon or hyphen delimiter
         delim = ":" if ":" in s else ("-" if "-" in s else None)
@@ -96,7 +101,8 @@ class FencingToken:
         if not isinstance(other, FencingToken):
             try:
                 other = FencingToken.from_str(other)
-            except Exception:
+            except Exception:  # *other* may be any object; its str() can fail in any way
+                logger.exception("Cannot compare a FencingToken with a %s", type(other).__name__)
                 return NotImplemented
         return self._sort_key() < other._sort_key()
 
@@ -104,7 +110,8 @@ class FencingToken:
         if not isinstance(other, FencingToken):
             try:
                 other = FencingToken.from_str(other)
-            except Exception:
+            except Exception:  # *other* may be any object; its str() can fail in any way
+                logger.exception("Cannot compare a FencingToken with a %s", type(other).__name__)
                 return NotImplemented
         return self._sort_key() <= other._sort_key()
 
@@ -112,7 +119,8 @@ class FencingToken:
         if not isinstance(other, FencingToken):
             try:
                 other = FencingToken.from_str(other)
-            except Exception:
+            except Exception:  # *other* may be any object; its str() can fail in any way
+                logger.exception("Cannot compare a FencingToken with a %s", type(other).__name__)
                 return NotImplemented
         return self._sort_key() > other._sort_key()
 
@@ -120,7 +128,8 @@ class FencingToken:
         if not isinstance(other, FencingToken):
             try:
                 other = FencingToken.from_str(other)
-            except Exception:
+            except Exception:  # *other* may be any object; its str() can fail in any way
+                logger.exception("Cannot compare a FencingToken with a %s", type(other).__name__)
                 return NotImplemented
         return self._sort_key() >= other._sort_key()
 
@@ -128,6 +137,7 @@ class FencingToken:
         if not isinstance(other, FencingToken):
             try:
                 other = FencingToken.from_str(other)
-            except Exception:
+            except Exception:  # *other* may be any object; its str() can fail in any way
+                logger.exception("Cannot compare a FencingToken with a %s", type(other).__name__)
                 return False
         return self._sort_key() == other._sort_key()

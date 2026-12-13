@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from miniredis.protocol import CommandParser
 from miniredis.smart_client import (
     ClusterUnavailableError,
     CommandError,
@@ -21,8 +22,11 @@ async def cluster():
     c = LocalCluster()
     await c.start(*NODE_IDS)
     await _wait_until(
-        lambda: c.primaries() == ["node-a"] and c.follows("node-b", "node-a") and c.follows("node-c", "node-a"),
-        10, "bootstrap",
+        lambda: (
+            c.primaries() == ["node-a"] and c.follows("node-b", "node-a") and c.follows("node-c", "node-a")
+        ),
+        10,
+        "bootstrap",
     )
     yield c
     await c.close()
@@ -51,7 +55,9 @@ async def test_writes_continue_after_primary_failover(cluster) -> None:
     # Async mode acknowledges before delivery: crash node-a only once the
     # replicas hold the write, otherwise losing it would be correct behaviour.
     await _wait_until(
-        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "write replicated"
+        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"),
+        10,
+        "write replicated",
     )
     await cluster.stop("node-a")
     await client.set("after", "2")  # retried until the new primary is elected
@@ -60,7 +66,10 @@ async def test_writes_continue_after_primary_failover(cluster) -> None:
     assert await client.get("before") == b"1" and await client.get("after") == b"2"
     status = await client.status()
     assert status["primary"] == "node-c"
-    assert next(n for n in status["nodes"] if n["address"].endswith(str(cluster.tcp["node-a"])))["healthy"] is False
+    assert (
+        next(n for n in status["nodes"] if n["address"].endswith(str(cluster.tcp["node-a"])))["healthy"]
+        is False
+    )
 
 
 async def test_stale_cached_primary_is_rediscovered(cluster) -> None:
@@ -78,7 +87,9 @@ async def test_unreachable_nodes_are_skipped(cluster) -> None:
 
 
 async def test_retry_limit_when_no_primary() -> None:
-    client = SmartClient([f"127.0.0.1:{p}" for p in _free_ports(2)], timeout=0.3, max_attempts=3, backoff=0.05)
+    client = SmartClient(
+        [f"127.0.0.1:{p}" for p in _free_ports(2)], timeout=0.3, max_attempts=3, backoff=0.05
+    )
     started = asyncio.get_running_loop().time()
     with pytest.raises(ClusterUnavailableError, match="3 attempts"):
         await client.get("k")
@@ -99,17 +110,30 @@ class FlakyPrimary:
         self.reads = 0
 
     async def handle(self, reader, writer) -> None:
-        data = await reader.read(65536)
-        if b"ROLE" in data:
-            body = json.dumps({"node_id": "flaky", "role": "primary", "epoch": 1, "accepts_writes": True}).encode()
+        # Count by the command actually received. A connection that closes before
+        # sending a full command (a probe, a cancelled attempt) is neither a read
+        # nor a write.
+        parser = CommandParser()
+        command = None
+        while command is None:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            parser.feed(chunk)
+            command = parser.try_parse()
+        name = command.name if command is not None else None
+        if name == "ROLE":
+            body = json.dumps(
+                {"node_id": "flaky", "role": "primary", "epoch": 1, "accepts_writes": True}
+            ).encode()
             writer.write(b"$%d\r\n%s\r\n" % (len(body), body))
             await writer.drain()
-        elif b"MEMBERS" in data:  # membership discovery (gossip feature), not a read
+        elif name == "MEMBERS":  # membership discovery (gossip feature), not a read
             writer.write(b"-ERR membership is not enabled on this node\r\n")
             await writer.drain()
-        elif b"SET" in data:
+        elif name == "SET":
             self.writes += 1
-        else:
+        elif name == "GET":
             self.reads += 1
         writer.close()
 
@@ -133,12 +157,22 @@ async def test_write_with_unknown_outcome_is_not_retried() -> None:
 
 async def test_learned_members_are_dropped_after_they_leave() -> None:
     client = SmartClient(["127.0.0.1:1"])
-    reports = iter([
-        {"members": [{"tcp_address": "127.0.0.1:1", "status": "ALIVE", "voter": True},
-                     {"tcp_address": "10.0.0.4:6380", "status": "ALIVE", "voter": True}]},
-        {"members": [{"tcp_address": "127.0.0.1:1", "status": "ALIVE", "voter": True},
-                     {"tcp_address": "10.0.0.4:6380", "status": "LEFT", "voter": False}]},
-    ])
+    reports = iter(
+        [
+            {
+                "members": [
+                    {"tcp_address": "127.0.0.1:1", "status": "ALIVE", "voter": True},
+                    {"tcp_address": "10.0.0.4:6380", "status": "ALIVE", "voter": True},
+                ]
+            },
+            {
+                "members": [
+                    {"tcp_address": "127.0.0.1:1", "status": "ALIVE", "voter": True},
+                    {"tcp_address": "10.0.0.4:6380", "status": "LEFT", "voter": False},
+                ]
+            },
+        ]
+    )
 
     async def members():
         return next(reports)

@@ -39,18 +39,20 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Callable, Mapping, Optional, Sequence, Set
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 import grpc
 
 from miniredis.cluster import WriteAdmissionGate, majority_count
-from miniredis.peer_channel import open_peer_channel
+from miniredis.config import WriteMode
 from miniredis.dispatcher import Dispatcher
 from miniredis.election.leadership import LeadershipMixin, next_epoch
 from miniredis.election.metrics import ElectionMetrics
 from miniredis.election.proto import election_pb2, election_pb2_grpc
 from miniredis.health.heartbeat import FailureDetector
 from miniredis.logical_clock import LamportClock, log_lamport_event
+from miniredis.peer_channel import open_peer_channel
 from miniredis.replication.replicator import Replicator
 
 logger = logging.getLogger(__name__)
@@ -67,16 +69,16 @@ class RingElection(LeadershipMixin):
         peers: Mapping[str, Any],  # peer_id -> PeerEndpoint
         dispatcher: Dispatcher,
         total_cluster_size: int,
-        failure_detector: Optional[FailureDetector] = None,
-        write_gate: Optional[WriteAdmissionGate] = None,
+        failure_detector: FailureDetector | None = None,
+        write_gate: WriteAdmissionGate | None = None,
         role: str = "replica",
-        write_mode: str = "async",
+        write_mode: WriteMode = "async",
         rpc_timeout_seconds: float = 0.5,
-        rpc_filter: Optional[Callable[[str, str], bool]] = None,
+        rpc_filter: Callable[[str, str], bool] | None = None,
         simulate_latency_ms: float = 0.0,
-        lamport_clock: Optional[LamportClock] = None,
-        progress: Optional[Any] = None,
-        lock_manager: Optional[Any] = None,
+        lamport_clock: LamportClock | None = None,
+        progress: Any | None = None,
+        lock_manager: Any | None = None,
         extra_replica_targets: Sequence[str] = (),
     ) -> None:
         self._node_id = node_id
@@ -86,7 +88,7 @@ class RingElection(LeadershipMixin):
         self._dispatcher = dispatcher
         self._total_cluster_size = total_cluster_size
         self._failure_detector = failure_detector
-        self._time_synchronizer: Optional[Any] = None
+        self._time_synchronizer: Any | None = None
         self._write_gate = write_gate or WriteAdmissionGate(can_serve_writes=(role == "primary"))
         self._role = role
         self._write_mode = write_mode
@@ -118,11 +120,11 @@ class RingElection(LeadershipMixin):
         self._servicer = RingElectionServicer(self)
 
         # Ring state
-        self._participating_election_ids: Set[str] = set()
-        self._seen_coordinator_epochs: Set[int] = set()
+        self._participating_election_ids: set[str] = set()
+        self._seen_coordinator_epochs: set[int] = set()
 
         # Metrics for comparison
-        self._last_metrics: Optional[ElectionMetrics] = None
+        self._last_metrics: ElectionMetrics | None = None
         self._metrics_lock = asyncio.Lock()
         self._initiation_count = 0
         self._candidate_count = 0
@@ -130,7 +132,7 @@ class RingElection(LeadershipMixin):
         self._retry_skip_count = 0
 
     @property
-    def servicer(self) -> "RingElectionServicer":
+    def servicer(self) -> RingElectionServicer:
         return self._servicer
 
     @property
@@ -142,16 +144,16 @@ class RingElection(LeadershipMixin):
         return self._write_gate
 
     @property
-    def failure_detector(self) -> Optional[FailureDetector]:
+    def failure_detector(self) -> FailureDetector | None:
         return self._failure_detector
 
-    def attach_failure_detector(self, failure_detector: Optional[FailureDetector]) -> None:
+    def attach_failure_detector(self, failure_detector: FailureDetector | None) -> None:
         self._failure_detector = failure_detector
 
-    def attach_time_synchronizer(self, time_synchronizer: Optional[Any]) -> None:
+    def attach_time_synchronizer(self, time_synchronizer: Any | None) -> None:
         self._time_synchronizer = time_synchronizer
 
-    def attach_lock_manager(self, lock_manager: Optional[Any]) -> None:
+    def attach_lock_manager(self, lock_manager: Any | None) -> None:
         self._lock_manager = lock_manager
 
     @property
@@ -178,7 +180,7 @@ class RingElection(LeadershipMixin):
     def election_epoch(self) -> int:
         return self._election_epoch
 
-    def get_last_election_metrics(self) -> Optional[ElectionMetrics]:
+    def get_last_election_metrics(self) -> ElectionMetrics | None:
         return self._last_metrics
 
     async def aclose(self) -> None:
@@ -216,8 +218,7 @@ class RingElection(LeadershipMixin):
             self._coordinator_count = 0
             self._retry_skip_count = 0
 
-        election_start_time = time.monotonic()
-        election_id = f"ring-{self._node_id}-{int(time.time()*1000)}"
+        election_id = f"ring-{self._node_id}-{int(time.time() * 1000)}"
         proposed_epoch = int(time.time_ns())
         self._participating_election_ids.add(election_id)
 
@@ -232,7 +233,7 @@ class RingElection(LeadershipMixin):
 
         if not successors:
             # Single-node cluster — elect self immediately if majority allows
-            if 1 >= majority_count(self._total_cluster_size):
+            if majority_count(self._total_cluster_size) <= 1:
                 await self.promote_self()
                 self._is_electing = False
             return
@@ -257,7 +258,7 @@ class RingElection(LeadershipMixin):
     ) -> bool:
         """Forward RingElectionMessage to the next reachable successor in the ring."""
         successors = self._get_successor_candidates()
-        for idx, target_id in enumerate(successors):
+        for _idx, target_id in enumerate(successors):
             stub = self._stubs.get(target_id)
             if stub is None:
                 continue
@@ -543,10 +544,13 @@ class RingElection(LeadershipMixin):
                     visited_nodes=updated_visited,
                 )
                 try:
-                    resp = await asyncio.wait_for(stub.RingCoordinator(msg), timeout=self._rpc_timeout_seconds)
+                    resp = await asyncio.wait_for(
+                        stub.RingCoordinator(msg), timeout=self._rpc_timeout_seconds
+                    )
                     await self._lamport_clock.receive(resp.lamport_timestamp)
                     break
-                except Exception:
+                except Exception:  # any RPC failure: try the next successor in the ring
+                    logger.exception("[RING] Failed to forward coordinator to %s; trying next", target_id)
                     continue
 
     # ── Promotion & Demotion Lifecycle ──────────────────────────────
@@ -565,7 +569,7 @@ class RingElection(LeadershipMixin):
         await self._announce_coordinator(election_epoch=epoch, visited_nodes=[self._node_id])
         return True
 
-    async def promote_self(self, epoch: Optional[int] = None) -> None:
+    async def promote_self(self, epoch: int | None = None) -> None:
         """Promote this node to primary.
 
         *epoch* is the epoch this node was elected (and announced) under; the
@@ -573,9 +577,7 @@ class RingElection(LeadershipMixin):
         epoch is generated as before.
         """
         if epoch is not None and epoch < self._election_epoch:
-            logger.warning(
-                f"[RING] Refusing promotion under obsolete epoch {epoch} < {self._election_epoch}"
-            )
+            logger.warning(f"[RING] Refusing promotion under obsolete epoch {epoch} < {self._election_epoch}")
             return
         self._role = "primary"
         self._election_epoch = epoch if epoch is not None else int(time.time_ns())
@@ -622,7 +624,9 @@ class RingElection(LeadershipMixin):
             self._failure_detector = None
 
         # Record metrics for ring election
-        total = self._initiation_count + self._candidate_count + self._coordinator_count + self._retry_skip_count
+        total = (
+            self._initiation_count + self._candidate_count + self._coordinator_count + self._retry_skip_count
+        )
         self._last_metrics = ElectionMetrics(
             algorithm="ring",
             election_id=f"ring-{self._node_id}",
@@ -686,6 +690,7 @@ class RingElection(LeadershipMixin):
                 await self._time_synchronizer.update_peer(detector_address)
         else:
             from miniredis.health.heartbeat import FailureDetector
+
             self._failure_detector = FailureDetector(
                 peer_node_id=new_primary_id,
                 peer_address=detector_address,

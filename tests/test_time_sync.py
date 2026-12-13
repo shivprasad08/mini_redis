@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-
 import grpc
 import pytest
 
@@ -13,8 +11,8 @@ from miniredis.replication.replicator import ReplicaServicer, Replicator
 from miniredis.server import finite_float
 from miniredis.storage import Store
 from miniredis.time_sync.clock import SynchronizedClock
-from miniredis.time_sync.service import TimeServicer, TimeSynchronizer
 from miniredis.time_sync.proto import time_pb2_grpc
+from miniredis.time_sync.service import TimeServicer, TimeSynchronizer
 
 
 class ManualSeconds:
@@ -118,9 +116,7 @@ async def test_ttl_replication_uses_common_deadline_not_arrival_ttl() -> None:
     )
 
     server = grpc.aio.server()
-    replication_pb2_grpc.add_ReplicationServiceServicer_to_server(
-        ReplicaServicer(replica_store), server
-    )
+    replication_pb2_grpc.add_ReplicationServiceServicer_to_server(ReplicaServicer(replica_store), server)
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
     replicator = Replicator([f"127.0.0.1:{port}"], total_cluster_size=2, write_mode="quorum")

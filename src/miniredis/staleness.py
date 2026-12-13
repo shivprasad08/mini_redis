@@ -20,10 +20,8 @@ STALE_VIEW      The primary's epoch changed while collecting responses; report i
 
 from __future__ import annotations
 
-import asyncio
-import json
 import logging
-from typing import Any, Optional
+from typing import Any
 
 from miniredis.replication.progress import ProgressSnapshot
 from miniredis.replication.proto import replication_pb2
@@ -44,7 +42,7 @@ STATUS_STALE_VIEW = "STALE_VIEW"
 
 def classify_replica(
     primary: ProgressSnapshot,
-    replica_response: Optional[replication_pb2.ProgressResponse],
+    replica_response: replication_pb2.ProgressResponse | None,
 ) -> dict[str, Any]:
     """Classify one replica against a primary progress snapshot.
 
@@ -161,9 +159,9 @@ def classify_replica(
 def build_cluster_report(
     primary_snapshot: ProgressSnapshot,
     replica_targets: list[str],
-    replica_responses: list[Optional[replication_pb2.ProgressResponse]],
+    replica_responses: list[replication_pb2.ProgressResponse | None],
     stale_view: bool = False,
-    target_to_node_id: Optional[dict[str, str]] = None,
+    target_to_node_id: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build a full JSON-serialisable cluster staleness report.
 
@@ -186,17 +184,19 @@ def build_cluster_report(
     nodes: list[dict[str, Any]] = []
 
     # Primary entry first.
-    nodes.append({
-        "node_id": primary_snapshot.node_id,
-        "role": "primary",
-        "epoch": primary_snapshot.epoch,
-        "last_applied_sequence": primary_snapshot.last_applied_sequence,
-        "history_digest": primary_snapshot.history_digest,
-        "status": STATUS_LOCAL_PRIMARY,
-        "lag": 0,
-    })
+    nodes.append(
+        {
+            "node_id": primary_snapshot.node_id,
+            "role": "primary",
+            "epoch": primary_snapshot.epoch,
+            "last_applied_sequence": primary_snapshot.last_applied_sequence,
+            "history_digest": primary_snapshot.history_digest,
+            "status": STATUS_LOCAL_PRIMARY,
+            "lag": 0,
+        }
+    )
 
-    for target, response in zip(replica_targets, replica_responses):
+    for target, response in zip(replica_targets, replica_responses, strict=False):
         if response is None:
             resolved_id = target_to_node_id.get(target, target) if target_to_node_id else target
             entry = {
@@ -246,7 +246,6 @@ async def collect_staleness_report(
     progress_timeout_seconds:
         Per-RPC timeout.
     """
-    from miniredis.replication.replicator import Replicator  # local import to avoid cycle
 
     targets = replicator.targets
     responses = await replicator.collect_progress(timeout_seconds=progress_timeout_seconds)
@@ -268,4 +267,3 @@ async def collect_staleness_report(
         stale_view=stale_view,
         target_to_node_id=getattr(replicator, "target_to_node_id", None),
     )
-

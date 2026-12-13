@@ -16,12 +16,13 @@ import json
 import grpc
 import pytest
 
+from miniredis.cluster import WriteAdmissionGate
+from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.logical_clock import LamportClock
-from miniredis.protocol import Command, encode_array, encode_bulk_string
+from miniredis.protocol import Command
 from miniredis.pubsub import PubSub
-from miniredis.replication.progress import ReplicationProgress, ProgressSnapshot
-from miniredis.replication.proto import replication_pb2
-from miniredis.replication.proto import replication_pb2_grpc
+from miniredis.replication.progress import ProgressSnapshot, ReplicationProgress
+from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 from miniredis.replication.replicator import ReplicaServicer, Replicator
 from miniredis.staleness import (
     STATUS_DIVERGENT_GAP,
@@ -32,15 +33,13 @@ from miniredis.staleness import (
     STATUS_LOCAL_PRIMARY,
     STATUS_STALE_EPOCH,
     STATUS_UNREACHABLE,
-    classify_replica,
     build_cluster_report,
+    classify_replica,
 )
 from miniredis.storage import Store
-from miniredis.dispatcher import Dispatcher, pubsub_message_framer
-from miniredis.cluster import WriteAdmissionGate
-
 
 # ── helpers ──────────────────────────────────────────────────────────
+
 
 def _make_progress_response(
     node_id="replica",
@@ -87,6 +86,7 @@ def _make_primary_snapshot(
 
 # ── classify_replica tests ────────────────────────────────────────────
 
+
 class TestClassifyReplica:
     def test_unreachable_replica(self):
         primary = _make_primary_snapshot()
@@ -122,8 +122,11 @@ class TestClassifyReplica:
     def test_divergent_gap(self):
         primary = _make_primary_snapshot(epoch=1, last_applied_sequence=10)
         response = _make_progress_response(
-            epoch=1, last_applied_sequence=5,
-            gap_detected=True, gap_expected_sequence=3, gap_observed_sequence=5,
+            epoch=1,
+            last_applied_sequence=5,
+            gap_detected=True,
+            gap_expected_sequence=3,
+            gap_observed_sequence=5,
         )
         result = classify_replica(primary, response)
         assert result["status"] == STATUS_DIVERGENT_GAP
@@ -149,8 +152,11 @@ class TestClassifyReplica:
         """A gap detected flag beats FUTURE_EPOCH check."""
         primary = _make_primary_snapshot(epoch=1, last_applied_sequence=10)
         response = _make_progress_response(
-            epoch=5, last_applied_sequence=10,
-            gap_detected=True, gap_expected_sequence=2, gap_observed_sequence=5,
+            epoch=5,
+            last_applied_sequence=10,
+            gap_detected=True,
+            gap_expected_sequence=2,
+            gap_observed_sequence=5,
         )
         result = classify_replica(primary, response)
         assert result["status"] == STATUS_DIVERGENT_GAP
@@ -164,6 +170,7 @@ class TestClassifyReplica:
 
 
 # ── build_cluster_report tests ────────────────────────────────────────
+
 
 class TestBuildClusterReport:
     def test_primary_is_always_first_node(self):
@@ -202,6 +209,7 @@ class TestBuildClusterReport:
 
 # ── GetProgress RPC tests ─────────────────────────────────────────────
 
+
 async def _start_replica_server(
     node_id="test-replica",
     epoch=1,
@@ -226,7 +234,9 @@ async def test_get_progress_returns_tracker_state():
         stub = replication_pb2_grpc.ReplicationServiceStub(channel)
         # Apply a write so the tracker has non-zero state.
         context_mock = type("Ctx", (), {"peer": lambda s: "test"})()
-        await ReplicaServicer(store, node_id="rn1", lamport_clock=LamportClock(), progress=progress).ReplicateWrite(
+        await ReplicaServicer(
+            store, node_id="rn1", lamport_clock=LamportClock(), progress=progress
+        ).ReplicateWrite(
             replication_pb2.WriteOp(op_type="SET", key="k", value=b"v", sequence=1, epoch=2),
             context_mock,
         )
@@ -264,9 +274,7 @@ async def test_get_progress_timeout():
     try:
         with pytest.raises((asyncio.TimeoutError, grpc.aio.AioRpcError)):
             await asyncio.wait_for(
-                stub.GetProgress(
-                    replication_pb2.ProgressRequest(requester_node_id="p", lamport_timestamp=1)
-                ),
+                stub.GetProgress(replication_pb2.ProgressRequest(requester_node_id="p", lamport_timestamp=1)),
                 timeout=0.1,
             )
     finally:
@@ -304,13 +312,15 @@ async def test_collect_progress_live_replica():
 
 # ── STALENESS command tests ───────────────────────────────────────────
 
+
 class TestStalenessCommand:
     def _make_dispatcher(self, writes_enabled=True, replicator=None, progress=None):
         store = Store()
         pubsub = PubSub(pubsub_message_framer)
         gate = WriteAdmissionGate(can_serve_writes=writes_enabled)
         d = Dispatcher(
-            store, pubsub,
+            store,
+            pubsub,
             replicator=replicator,
             writes_enabled=writes_enabled,
             write_gate=gate,
@@ -382,9 +392,7 @@ class TestStalenessCommand:
             # First node is the primary.
             assert report["nodes"][0]["status"] == STATUS_LOCAL_PRIMARY
             # Second is the replica — should be LAGGING (replica applied 0, primary 1).
-            assert report["nodes"][1]["status"] in (
-                STATUS_LAGGING, STATUS_IN_SYNC, STATUS_UNREACHABLE
-            )
+            assert report["nodes"][1]["status"] in (STATUS_LAGGING, STATUS_IN_SYNC, STATUS_UNREACHABLE)
         finally:
             await replicator.aclose()
             await server.stop(grace=0)
@@ -392,12 +400,11 @@ class TestStalenessCommand:
 
 # ── LAGGING / GAP / UNREACHABLE partition tests ───────────────────────
 
+
 @pytest.mark.asyncio
 async def test_lagging_replica_detected_via_staleness():
     """A replica that has fewer applied writes appears as LAGGING."""
-    store_r, addr_r, server_r, progress_r = await _start_replica_server(
-        node_id="replica-lag", epoch=1
-    )
+    store_r, addr_r, server_r, progress_r = await _start_replica_server(node_id="replica-lag", epoch=1)
     primary_progress = ReplicationProgress(node_id="primary-lag", role="primary", epoch=1)
 
     # Apply 5 writes on the primary tracker, 0 on the replica.
@@ -419,9 +426,7 @@ async def test_lagging_replica_detected_via_staleness():
 @pytest.mark.asyncio
 async def test_gap_detected_on_replica_is_reported():
     """A replica with a gap flag reports DIVERGENT_GAP regardless of sequence."""
-    store_r, addr_r, server_r, progress_r = await _start_replica_server(
-        node_id="replica-gap", epoch=1
-    )
+    store_r, addr_r, server_r, progress_r = await _start_replica_server(node_id="replica-gap", epoch=1)
     # Manually inject a gap into the replica's tracker.
     progress_r.record_applied(1, 1, "SET", "k", b"v")
     progress_r.record_gap(epoch=1, expected_sequence=2, observed_sequence=5)
@@ -444,9 +449,7 @@ async def test_gap_detected_on_replica_is_reported():
 @pytest.mark.asyncio
 async def test_unreachable_replica_does_not_prevent_report():
     """An unreachable replica must not crash the STALENESS collection."""
-    store_r, addr_r, server_r, progress_r = await _start_replica_server(
-        node_id="replica-live", epoch=1
-    )
+    store_r, addr_r, server_r, progress_r = await _start_replica_server(node_id="replica-live", epoch=1)
     primary_progress = ReplicationProgress(node_id="prim2", role="primary", epoch=1)
     primary_progress.record_applied(1, 1, "SET", "k", b"v")
 
@@ -461,7 +464,7 @@ async def test_unreachable_replica_does_not_prevent_report():
         results = await replicator.collect_progress(timeout_seconds=0.3)
         assert len(results) == 2
         assert results[0] is not None  # live replica responds
-        assert results[1] is None      # dead replica → None
+        assert results[1] is None  # dead replica → None
     finally:
         await replicator.aclose()
         await server_r.stop(grace=0)
@@ -503,9 +506,7 @@ async def test_epoch_transition_reflected_in_report():
 @pytest.mark.asyncio
 async def test_partition_filter_causes_unreachable():
     """When rpc_filter blocks GetProgress, the result is None (unreachable)."""
-    store_r, addr_r, server_r, progress_r = await _start_replica_server(
-        node_id="replica-filtered", epoch=1
-    )
+    store_r, addr_r, server_r, progress_r = await _start_replica_server(node_id="replica-filtered", epoch=1)
     # Filter blocks all RPCs.
     replicator = Replicator(
         [addr_r],

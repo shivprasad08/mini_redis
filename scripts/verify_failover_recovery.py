@@ -44,8 +44,8 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 NODES = ("node-a", "node-b", "node-c")
@@ -78,7 +78,7 @@ def existing_projects() -> set[str]:
 
 
 class Cluster:
-    def __init__(self, project: Optional[str], ports: dict[str, int], election_algo: Optional[str]) -> None:
+    def __init__(self, project: str | None, ports: dict[str, int], election_algo: str | None) -> None:
         self.project = project
         self.ports = ports
         self.env = dict(os.environ)
@@ -89,7 +89,8 @@ class Cluster:
             # Isolation: own project (=> own network), own container names and host ports.
             override = Path(tempfile.mkdtemp(prefix="miniredis-verify-")) / "docker-compose.isolated.yml"
             override.write_text(
-                "services:\n" + "".join(f"  {n}:\n    container_name: {project}-{n}\n" for n in (*NODES, "gateway")),
+                "services:\n"
+                + "".join(f"  {n}:\n    container_name: {project}-{n}\n" for n in (*NODES, "gateway")),
                 encoding="utf-8",
             )
             self.compose += ["-p", project, "-f", str(override)]
@@ -145,13 +146,13 @@ class Cluster:
                 data += chunk
         return _decode(data)
 
-    def try_command(self, node: str, *args: str) -> Optional[str]:
+    def try_command(self, node: str, *args: str) -> str | None:
         try:
             return self.command(node, *args)
         except OSError:
             return None
 
-    def staleness(self, node: str) -> Optional[dict]:
+    def staleness(self, node: str) -> dict | None:
         reply = self.try_command(node, "STALENESS")
         if reply is None or reply.startswith("-"):
             return None
@@ -185,7 +186,8 @@ class Cluster:
                 print(f"\n(logs for {node} unavailable: {exc})")
                 continue
             interesting = [
-                line for line in logs.splitlines()
+                line
+                for line in logs.splitlines()
                 if "lamport" not in line and "Connection" not in line and "Time synchronization" not in line
             ]
             print(f"\n-- last log lines: {node}")
@@ -222,7 +224,7 @@ class PrimarySampler:
         self.violations: list[tuple[float, list[str]]] = []
         self.errors: list[str] = []
 
-    def __enter__(self) -> "PrimarySampler":
+    def __enter__(self) -> PrimarySampler:
         self._thread.start()
         return self
 
@@ -265,7 +267,7 @@ def expect(condition: bool, description: str) -> None:
     print(f"OK   {description}", flush=True)
 
 
-def all_in_sync(cluster: Cluster, leader: str, expected: tuple[str, ...]) -> Optional[dict]:
+def all_in_sync(cluster: Cluster, leader: str, expected: tuple[str, ...]) -> dict | None:
     report = cluster.staleness(leader)
     if report is None:
         return None
@@ -301,13 +303,19 @@ def scenario(cluster: Cluster, up: bool) -> None:
             with urllib.request.urlopen(base + "/status", timeout=3) as resp:
                 return json.loads(resp.read())
 
-        wait_for("gateway /status reports node-a as primary", lambda: gateway_status()["primary"] == "node-a", 60)
+        wait_for(
+            "gateway /status reports node-a as primary", lambda: gateway_status()["primary"] == "node-a", 60
+        )
         put = urllib.request.Request(base + "/kv/verify:http", data=b'{"value": "ok"}', method="PUT")
         with urllib.request.urlopen(put, timeout=10) as resp:
             expect(resp.status == 200, "gateway PUT /kv/verify:http -> 200")
         with urllib.request.urlopen(base + "/kv/verify:http", timeout=10) as resp:
             expect(json.loads(resp.read())["value"] == "ok", "gateway GET returns the stored value")
-    wait_for("node-b and node-c follow node-a (IN_SYNC)", lambda: all_in_sync(cluster, "node-a", ("node-b", "node-c")), 30)
+    wait_for(
+        "node-b and node-c follow node-a (IN_SYNC)",
+        lambda: all_in_sync(cluster, "node-a", ("node-b", "node-c")),
+        30,
+    )
 
     expect(cluster.command("node-a", "SET", "verify:boot", "1") == "+OK", "write accepted by node-a")
     wait_for(
@@ -315,20 +323,35 @@ def scenario(cluster: Cluster, up: bool) -> None:
         lambda: all(cluster.command(n, "GET", "verify:boot") == "1" for n in ("node-b", "node-c")),
         30,
     )
-    boot = wait_for("replicas IN_SYNC after the write", lambda: all_in_sync(cluster, "node-a", ("node-b", "node-c")), 30)
+    boot = wait_for(
+        "replicas IN_SYNC after the write", lambda: all_in_sync(cluster, "node-a", ("node-b", "node-c")), 30
+    )
     boot_epoch = boot["primary_epoch"]
 
     with PrimarySampler(cluster) as sampler:
         cluster.docker("stop", "node-a")
-        wait_for("majority failover: node-c is the single primary", lambda: cluster.primaries() == ["node-c"], 60)
-        expect(cluster.command("node-c", "SET", "verify:after", "failover") == "+OK", "write accepted by node-c")
-        wait_for("post-failover write on node-b", lambda: cluster.command("node-b", "GET", "verify:after") == "failover", 30)
-        report = wait_for("node-b IN_SYNC with node-c", lambda: all_in_sync(cluster, "node-c", ("node-b",)), 30)
+        wait_for(
+            "majority failover: node-c is the single primary", lambda: cluster.primaries() == ["node-c"], 60
+        )
+        expect(
+            cluster.command("node-c", "SET", "verify:after", "failover") == "+OK", "write accepted by node-c"
+        )
+        wait_for(
+            "post-failover write on node-b",
+            lambda: cluster.command("node-b", "GET", "verify:after") == "failover",
+            30,
+        )
+        report = wait_for(
+            "node-b IN_SYNC with node-c", lambda: all_in_sync(cluster, "node-c", ("node-b",)), 30
+        )
         failover_epoch = report["primary_epoch"]
         expect(failover_epoch > boot_epoch, f"failover epoch {failover_epoch} > bootstrap epoch {boot_epoch}")
 
         cluster.docker("start", "node-a")
-        expect(cluster.image_ids().get("node-a") == images.get("node-a"), "restarted node-a runs the newly built image")
+        expect(
+            cluster.image_ids().get("node-a") == images.get("node-a"),
+            "restarted node-a runs the newly built image",
+        )
         report = wait_for(
             "node-a catches up: node-a and node-b IN_SYNC with node-c (epoch, sequence, digest)",
             lambda: all_in_sync(cluster, "node-c", ("node-a", "node-b")),
@@ -336,21 +359,31 @@ def scenario(cluster: Cluster, up: bool) -> None:
         )
         expect(cluster.primaries() == ["node-c"], "node-c is still the only primary")
         expect(report["primary_epoch"] == failover_epoch, "node-c kept leadership in the same epoch")
-        expect(cluster.command("node-a", "GET", "verify:after") == "failover", "node-a has the post-failover write")
+        expect(
+            cluster.command("node-a", "GET", "verify:after") == "failover",
+            "node-a has the post-failover write",
+        )
         expect(cluster.command("node-a", "GET", "verify:boot") == "1", "node-a has the pre-failover write")
         rejected = cluster.command("node-a", "SET", "verify:after", "conflict")
         expect(rejected.startswith("-"), f"node-a refuses writes ({rejected})")
         expect(cluster.command("node-c", "GET", "verify:after") == "failover", "leader data unchanged")
 
-        expect(cluster.command("node-c", "SET", "verify:resumed", "yes") == "+OK", "new write accepted by node-c")
+        expect(
+            cluster.command("node-c", "SET", "verify:resumed", "yes") == "+OK", "new write accepted by node-c"
+        )
         wait_for(
             "replication resumes to node-a and node-b",
             lambda: all(cluster.command(n, "GET", "verify:resumed") == "yes" for n in ("node-a", "node-b")),
             30,
         )
-        report = wait_for("all nodes IN_SYNC with node-c", lambda: all_in_sync(cluster, "node-c", ("node-a", "node-b")), 30)
+        report = wait_for(
+            "all nodes IN_SYNC with node-c", lambda: all_in_sync(cluster, "node-c", ("node-a", "node-b")), 30
+        )
 
-    expect(sampler.samples >= 10 and not sampler.errors, f"primary sampler ran ({sampler.samples} samples, errors: {sampler.errors[:3]})")
+    expect(
+        sampler.samples >= 10 and not sampler.errors,
+        f"primary sampler ran ({sampler.samples} samples, errors: {sampler.errors[:3]})",
+    )
     expect(
         not sampler.violations,
         f"never two primaries at once ({sampler.samples} samples; violations: {sampler.violations})",
@@ -369,7 +402,10 @@ def scenario(cluster: Cluster, up: bool) -> None:
     heads = set()
     for node in NODES:
         verified = json.loads(cluster.command(node, "VERIFY"))
-        expect(verified["ok"], f"VERIFY on {node}: {verified['records']} records, head {verified['head_hash'][:12]}")
+        expect(
+            verified["ok"],
+            f"VERIFY on {node}: {verified['records']} records, head {verified['head_hash'][:12]}",
+        )
         heads.add(verified["head_hash"])
     expect(len(heads) == 1, "all ledgers end at the same chain head")
 
@@ -385,16 +421,26 @@ def scenario(cluster: Cluster, up: bool) -> None:
         lambda: all(cluster.command(n, "GET", "verify:resumed") == "yes" for n in NODES),
         60,
     )
-    expect(all(json.loads(cluster.command(n, "VERIFY"))["ok"] for n in NODES), "VERIFY ok on every node after restart")
-    expect(cluster.command(leader, "SET", "verify:after-restart", "1") == "+OK", f"{leader} accepts writes after restart")
+    expect(
+        all(json.loads(cluster.command(n, "VERIFY"))["ok"] for n in NODES),
+        "VERIFY ok on every node after restart",
+    )
+    expect(
+        cluster.command(leader, "SET", "verify:after-restart", "1") == "+OK",
+        f"{leader} accepts writes after restart",
+    )
     wait_for("all containers healthy", lambda: all(cluster.health().get(n) == "healthy" for n in NODES), 60)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--algorithms", default="bully,ring", help="comma-separated: bully,ring")
     parser.add_argument("--project-prefix", default="mrverify", help="prefix for throwaway Compose projects")
-    parser.add_argument("--ports", default=None, help="host ports for node-a,node-b,node-c (default: free ports)")
+    parser.add_argument(
+        "--ports", default=None, help="host ports for node-a,node-b,node-c (default: free ports)"
+    )
     parser.add_argument("--keep", action="store_true", help="leave the throwaway project running afterwards")
     parser.add_argument(
         "--use-existing-cluster",

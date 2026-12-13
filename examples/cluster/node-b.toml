@@ -1,0 +1,14 @@
+# 3-node local cluster, node-b: starts as a replica of node-a.
+#   python -m miniredis.server --config examples/cluster/node-b.toml
+node_id = "node-b"
+host = "127.0.0.1"
+port = 8380
+grpc_port = 8381
+role = "replica"
+primary_address = "127.0.0.1:7381"
+primary_node_id = "node-a"
+peers = [
+  "node-a,127.0.0.1:7381,127.0.0.1:7380",
+  "node-c,127.0.0.1:9381,127.0.0.1:9380",
+]
+data_dir = "data/node-b"

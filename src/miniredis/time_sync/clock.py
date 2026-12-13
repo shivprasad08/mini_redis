@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Optional
 
 
 @dataclass(frozen=True)
@@ -22,14 +22,14 @@ class SynchronizedClock:
         self,
         *,
         skew_ms: float = 0.0,
-        source: Optional[Callable[[], float]] = None,
+        source: Callable[[], float] | None = None,
     ) -> None:
         if not math.isfinite(skew_ms):
             raise ValueError("clock skew must be finite")
         self._source = source or time.time
         self._skew_ms = skew_ms
         self._offset_ms = 0.0
-        self._last_sample: Optional[SyncSample] = None
+        self._last_sample: SyncSample | None = None
 
     @property
     def skew_ms(self) -> float:
@@ -40,7 +40,7 @@ class SynchronizedClock:
         return self._offset_ms
 
     @property
-    def last_sample(self) -> Optional[SyncSample]:
+    def last_sample(self) -> SyncSample | None:
         return self._last_sample
 
     @property

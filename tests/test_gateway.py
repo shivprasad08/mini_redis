@@ -11,7 +11,9 @@ from miniredis.gateway import serve
 from tests.test_leader_recovery import NODE_IDS, LocalCluster, _free_ports, _wait_until
 
 
-async def http(port: int, method: str, path: str, body: bytes | None = None, headers: str = "") -> tuple[int, dict | str]:
+async def http(
+    port: int, method: str, path: str, body: bytes | None = None, headers: str = ""
+) -> tuple[int, dict | str]:
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     extra = f"Content-Length: {len(body)}\r\n" if body is not None else ""
     writer.write(f"{method} {path} HTTP/1.1\r\nHost: x\r\n{extra}{headers}\r\n".encode() + (body or b""))
@@ -29,8 +31,14 @@ async def gateway():
     cluster = LocalCluster()
     await cluster.start(*NODE_IDS)
     await _wait_until(
-        lambda: cluster.primaries() == ["node-a"] and cluster.follows("node-b", "node-a")
-        and cluster.follows("node-c", "node-a"), 10, "bootstrap")
+        lambda: (
+            cluster.primaries() == ["node-a"]
+            and cluster.follows("node-b", "node-a")
+            and cluster.follows("node-c", "node-a")
+        ),
+        10,
+        "bootstrap",
+    )
     port = _free_ports(1)[0]
     server = await serve([f"127.0.0.1:{cluster.tcp[n]}" for n in NODE_IDS], "127.0.0.1", port)
     yield cluster, port
@@ -72,7 +80,10 @@ async def test_status_and_dashboard(gateway) -> None:
     status, body = await http(port, "GET", "/status")
     assert status == 200 and body["primary"] == "node-a" and body["available"]
     assert {n["node_id"]: (n["role"], n["healthy"], n["lag"]) for n in body["nodes"]} == {
-        "node-a": ("primary", True, 0), "node-b": ("replica", True, 0), "node-c": ("replica", True, 0)}
+        "node-a": ("primary", True, 0),
+        "node-b": ("replica", True, 0),
+        "node-c": ("replica", True, 0),
+    }
     status, html = await http(port, "GET", "/")
     assert status == 200 and 'fetch("/status"' in html and "setInterval(refresh, 2000)" in html
     for section in ('id="overview"', 'id="kv"', 'id="concepts"', 'id="present"'):
@@ -98,13 +109,18 @@ async def test_status_reflects_failover_and_gateway_keeps_writing(gateway) -> No
     assert status == 200, body
     _, body = await http(port, "GET", "/status")
     assert body["primary"] == "node-c"
-    assert next(n for n in body["nodes"] if n["address"].endswith(str(cluster.tcp["node-a"])))["healthy"] is False
+    assert (
+        next(n for n in body["nodes"] if n["address"].endswith(str(cluster.tcp["node-a"])))["healthy"]
+        is False
+    )
     assert await http(port, "GET", "/kv/after") == (200, {"key": "after", "value": "failover"})
 
 
 async def test_unavailable_cluster_returns_503() -> None:
     port = _free_ports(1)[0]
-    server = await serve([f"127.0.0.1:{p}" for p in _free_ports(2)], "127.0.0.1", port, max_attempts=2, timeout=0.5)
+    server = await serve(
+        [f"127.0.0.1:{p}" for p in _free_ports(2)], "127.0.0.1", port, max_attempts=2, timeout=0.5
+    )
     try:
         status, body = await http(port, "GET", "/status")
         assert status == 503 and body["available"] is False
@@ -120,7 +136,11 @@ async def test_members_endpoint(gateway) -> None:
     _, port = gateway
     status, body = await http(port, "GET", "/members")
     assert status == 200 and body["config_epoch"] == 0 and body["majority"] == 2
-    assert {m["node_id"]: m["voter"] for m in body["members"]} == {"node-a": True, "node-b": True, "node-c": True}
+    assert {m["node_id"]: m["voter"] for m in body["members"]} == {
+        "node-a": True,
+        "node-b": True,
+        "node-c": True,
+    }
     assert all(m["status"] in ("ALIVE", "UNKNOWN") for m in body["members"])
     status, html = await http(port, "GET", "/")
     assert 'fetch("/members"' in html

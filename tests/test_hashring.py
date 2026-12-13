@@ -12,9 +12,7 @@ from __future__ import annotations
 
 import collections
 
-import pytest
-
-from miniredis.sharding.hashring import ConsistentHashRing, VIRTUAL_NODES_PER_PHYSICAL
+from miniredis.sharding.hashring import VIRTUAL_NODES_PER_PHYSICAL, ConsistentHashRing
 
 
 class TestDistribution:
@@ -49,8 +47,7 @@ class TestDistribution:
         upper = ideal * (1 + tolerance)
         for nid, count in counts.items():
             assert lower <= count <= upper, (
-                f"Node {nid} got {count} keys, expected between "
-                f"{lower:.0f} and {upper:.0f}"
+                f"Node {nid} got {count} keys, expected between {lower:.0f} and {upper:.0f}"
             )
 
 
@@ -91,8 +88,7 @@ class TestMinimalDisruption:
 
         ratio = unchanged / total
         assert ratio > 0.70, (
-            f"Only {ratio:.1%} of keys stayed on the same node after "
-            f"removing one of four — expected >70%"
+            f"Only {ratio:.1%} of keys stayed on the same node after removing one of four — expected >70%"
         )
 
 

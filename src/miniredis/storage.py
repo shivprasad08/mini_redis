@@ -28,15 +28,14 @@ stale keys occupying memory until they are next touched.
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Optional, Union
+from collections.abc import Callable
+from typing import Any
 
+from miniredis.mutex.protocol import FencingToken, FencingWatermarkError
 
 # Type alias for a clock function — enables deterministic testing
 # without monkey-patching ``time.monotonic`` globally.
 ClockFn = Callable[[], float]
-
-
-from miniredis.mutex.protocol import FencingToken, FencingWatermarkError
 
 
 class Store:
@@ -51,7 +50,7 @@ class Store:
         behaviour.
     """
 
-    def __init__(self, clock: Optional[ClockFn] = None) -> None:
+    def __init__(self, clock: ClockFn | None = None) -> None:
         self._data: dict[bytes, bytes] = {}
         self._expiries: dict[bytes, float] = {}
         self._clock: ClockFn = clock or time.monotonic
@@ -89,11 +88,10 @@ class Store:
         return before - len(self._data)
 
     def replace_watermarks(self, fencing_watermarks: dict[bytes, str]) -> None:
-        from miniredis.mutex.protocol import FencingToken
 
         self._fencing_watermarks = {k: FencingToken.from_str(t) for k, t in fencing_watermarks.items()}
 
-    def apply_repair(self, changes: list[tuple[bytes, Optional[bytes], Optional[float]]]) -> None:
+    def apply_repair(self, changes: list[tuple[bytes, bytes | None, float | None]]) -> None:
         """Merkle repair: set (value, absolute expiry) or delete (value None) each key."""
         for key, value, expires_at in changes:
             if value is None:
@@ -129,7 +127,7 @@ class Store:
 
     # ── public API ──────────────────────────────────────────────────
 
-    def get(self, key: bytes) -> Optional[bytes]:
+    def get(self, key: bytes) -> bytes | None:
         """Return the value for *key*, or ``None`` if missing/expired."""
         self._evict_if_expired(key)
         return self._data.get(key)
@@ -138,8 +136,8 @@ class Store:
         self,
         key: bytes,
         value: bytes,
-        ttl_seconds: Optional[int] = None,
-        expires_at: Optional[float] = None,
+        ttl_seconds: int | None = None,
+        expires_at: float | None = None,
     ) -> None:
         """Set *key* to *value*, optionally with a TTL in seconds.
 
@@ -195,7 +193,7 @@ class Store:
 
     # ── fencing watermark methods (M16) ─────────────────────────────
 
-    def get_watermark(self, key: bytes) -> Optional[Any]:
+    def get_watermark(self, key: bytes) -> Any | None:
         """Return the current fencing high-water mark for *key*, if any."""
         return self._fencing_watermarks.get(key)
 
@@ -205,7 +203,6 @@ class Store:
         Raises FencingWatermarkError if *token* is older than or equal to
         the recorded high-water mark for *key*.
         """
-        from miniredis.mutex.protocol import FencingToken
 
         parsed_token = FencingToken.from_str(token)
         current = self._fencing_watermarks.get(key)
@@ -223,8 +220,8 @@ class Store:
         key: bytes,
         value: bytes,
         token: Any,
-        ttl_seconds: Optional[int] = None,
-        expires_at: Optional[float] = None,
+        ttl_seconds: int | None = None,
+        expires_at: float | None = None,
     ) -> Any:
         """Perform a protected write validated against the fencing-token watermark.
 
@@ -237,7 +234,7 @@ class Store:
 
     # ── snapshot support (replica rejoin) ───────────────────────────
 
-    def snapshot_items(self) -> list[tuple[bytes, bytes, Optional[float]]]:
+    def snapshot_items(self) -> list[tuple[bytes, bytes, float | None]]:
         """Return ``(key, value, expires_at)`` for every live key."""
         items = []
         for key in list(self._data):
@@ -252,11 +249,10 @@ class Store:
 
     def replace_all(
         self,
-        items: list[tuple[bytes, bytes, Optional[float]]],
-        fencing_watermarks: Optional[dict[bytes, str]] = None,
+        items: list[tuple[bytes, bytes, float | None]],
+        fencing_watermarks: dict[bytes, str] | None = None,
     ) -> None:
         """Atomically replace the whole keyspace with a leader snapshot."""
-        from miniredis.mutex.protocol import FencingToken
 
         self._data.clear()
         self._expiries.clear()

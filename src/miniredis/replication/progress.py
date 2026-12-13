@@ -35,8 +35,7 @@ import hashlib
 import json
 import threading
 from dataclasses import dataclass
-from typing import Literal, Optional
-
+from typing import Literal
 
 Role = Literal["primary", "replica", "unknown"]
 
@@ -57,10 +56,10 @@ class ProgressSnapshot:
     role: Role
     epoch: int
     last_applied_sequence: int
-    history_digest: str       # hex-encoded SHA-256 of the applied history
+    history_digest: str  # hex-encoded SHA-256 of the applied history
     gap_detected: bool
-    gap_expected_sequence: int   # 0 when no gap
-    gap_observed_sequence: int   # 0 when no gap
+    gap_expected_sequence: int  # 0 when no gap
+    gap_observed_sequence: int  # 0 when no gap
 
 
 def _canonical_op(
@@ -199,9 +198,7 @@ class ReplicationProgress:
 
             # Contiguous write — advance and fingerprint.
             self._last_applied_sequence = sequence
-            canonical = _canonical_op(
-                epoch, sequence, op_type, key, value, ttl_seconds, expiry_deadline_ms
-            )
+            canonical = _canonical_op(epoch, sequence, op_type, key, value, ttl_seconds, expiry_deadline_ms)
             self._history_digest = _chain_digest(self._history_digest, canonical)
 
     def record_gap(self, epoch: int, expected_sequence: int, observed_sequence: int) -> None:
@@ -251,7 +248,6 @@ class ReplicationProgress:
             self._gap_detected = False
             self._gap_expected_sequence = 0
             self._gap_observed_sequence = 0
-
 
     # ── snapshot ────────────────────────────────────────────────────
 

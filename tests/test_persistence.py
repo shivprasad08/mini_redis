@@ -14,7 +14,6 @@ from pathlib import Path
 
 import pytest
 
-from miniredis.election.election import PeerEndpoint
 from miniredis.ledger import LedgerCorruptionError, verify_file
 from miniredis.node import MiniRedisNode, NodeConfig
 from miniredis.replication.proto import replication_pb2
@@ -46,9 +45,11 @@ async def pcluster(tmp_path: Path):
         clusters.append(cluster)
         await cluster.start(*NODE_IDS)
         await _wait_until(
-            lambda: cluster.primaries() == ["node-a"]
-            and cluster.follows("node-b", "node-a")
-            and cluster.follows("node-c", "node-a"),
+            lambda: (
+                cluster.primaries() == ["node-a"]
+                and cluster.follows("node-b", "node-a")
+                and cluster.follows("node-c", "node-a")
+            ),
             10,
             "bootstrap",
         )
@@ -60,10 +61,17 @@ async def pcluster(tmp_path: Path):
 
 
 async def _single_node(tmp_path: Path, port: int, grpc_port: int, **overrides) -> MiniRedisNode:
-    node = MiniRedisNode(NodeConfig(
-        node_id="solo", port=port, grpc_port=grpc_port, role="primary",
-        data_dir=str(tmp_path / "solo"), reconcile_interval_seconds=0.2, **overrides,
-    ))
+    node = MiniRedisNode(
+        NodeConfig(
+            node_id="solo",
+            port=port,
+            grpc_port=grpc_port,
+            role="primary",
+            data_dir=str(tmp_path / "solo"),
+            reconcile_interval_seconds=0.2,
+            **overrides,
+        )
+    )
     await node.start()
     await node.wait_established(10)
     return node
@@ -72,8 +80,10 @@ async def _single_node(tmp_path: Path, port: int, grpc_port: int, **overrides) -
 async def _cmd(port: int, *args: str) -> bytes:
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     try:
-        writer.write(f"*{len(args)}\r\n".encode() + b"".join(
-            f"${len(a.encode())}\r\n".encode() + a.encode() + b"\r\n" for a in args))
+        writer.write(
+            f"*{len(args)}\r\n".encode()
+            + b"".join(f"${len(a.encode())}\r\n".encode() + a.encode() + b"\r\n" for a in args)
+        )
         await writer.drain()
         header = await asyncio.wait_for(reader.readline(), 5)
         if header.startswith(b"$") and header != b"$-1\r\n":
@@ -151,7 +161,9 @@ async def test_replicated_writes_build_identical_chains(pcluster) -> None:
         assert await cluster.command("node-a", "SET", f"k{i}", str(i)) == b"+OK"
     assert await cluster.command("node-a", "DEL", "k3") == b":1"
     assert await cluster.command("node-a", "EXPIRE", "k4", "600") == b":1"
-    await _wait_until(lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "sync")
+    await _wait_until(
+        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "sync"
+    )
 
     heads = {n: cluster.nodes[n].ledger.head_hash for n in NODE_IDS}
     assert len(set(heads.values())) == 1, heads
@@ -180,7 +192,11 @@ async def test_duplicate_replication_message_is_not_logged_twice(pcluster) -> No
             return "test"
 
     retry = replication_pb2.WriteOp(
-        op_type="SET", key="k", value=b"v", sequence=1, epoch=cluster.nodes["node-a"].election.election_epoch,
+        op_type="SET",
+        key="k",
+        value=b"v",
+        sequence=1,
+        epoch=cluster.nodes["node-a"].election.election_epoch,
     )
     ack = await replica.replica_servicer.ReplicateWrite(retry, _Ctx())
     assert not ack.success
@@ -195,7 +211,9 @@ async def test_concurrent_clients_get_contiguous_logged_sequences(pcluster) -> N
     records = [json.loads(line) for line in cluster.ledger_path("node-a").read_bytes().splitlines()]
     assert [r["seq"] for r in records] == list(range(1, 51))
     assert not cluster.nodes["node-a"].progress.snapshot().gap_detected
-    await _wait_until(lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "sync")
+    await _wait_until(
+        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "sync"
+    )
     assert json.loads(await cluster.command("node-c", "VERIFY"))["last_sequence"] == 50
 
 
@@ -206,7 +224,9 @@ async def test_failover_rejoin_and_continued_writes_keep_ledgers_consistent(pclu
     await _wait_until(lambda: cluster.in_sync("node-c", "node-a"), 5, "sync")
 
     await cluster.stop("node-a")
-    await _wait_until(lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "failover")
+    await _wait_until(
+        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "failover"
+    )
     for i in range(2):
         assert await cluster.command("node-c", "SET", f"post{i}", str(i)) == b"+OK"
 
@@ -214,9 +234,13 @@ async def test_failover_rejoin_and_continued_writes_keep_ledgers_consistent(pclu
     await _wait_until(lambda: cluster.in_sync("node-a", "node-c"), 15, "node-a rejoins")
     assert await cluster.command("node-c", "SET", "later", "x") == b"+OK"
     await _wait_until(
-        lambda: cluster.in_sync("node-a", "node-c") and cluster.in_sync("node-b", "node-c")
-        and cluster.nodes["node-c"].ledger.head_hash == cluster.nodes["node-a"].ledger.head_hash
-        == cluster.nodes["node-b"].ledger.head_hash,
+        lambda: (
+            cluster.in_sync("node-a", "node-c")
+            and cluster.in_sync("node-b", "node-c")
+            and cluster.nodes["node-c"].ledger.head_hash
+            == cluster.nodes["node-a"].ledger.head_hash
+            == cluster.nodes["node-b"].ledger.head_hash
+        ),
         10,
         "chains converge",
     )
@@ -233,7 +257,9 @@ async def test_full_cluster_restart_recovers_replicated_data(pcluster) -> None:
     cluster = await pcluster()
     for i in range(5):
         assert await cluster.command("node-a", "SET", f"k{i}", str(i)) == b"+OK"
-    await _wait_until(lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "sync")
+    await _wait_until(
+        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "sync"
+    )
     for n in NODE_IDS:
         await cluster.stop(n)
 
@@ -241,9 +267,12 @@ async def test_full_cluster_restart_recovers_replicated_data(pcluster) -> None:
     await _wait_until(lambda: len(cluster.primaries()) == 1, 20, "a primary is elected from persisted state")
     leader = cluster.primaries()[0]
     await _wait_until(
-        lambda: all(cluster.in_sync(n, leader) for n in NODE_IDS if n != leader), 15, "replicas follow")
+        lambda: all(cluster.in_sync(n, leader) for n in NODE_IDS if n != leader), 15, "replicas follow"
+    )
     for n in NODE_IDS:
-        assert [await cluster.command(n, "GET", f"k{i}") for i in range(5)] == [str(i).encode() for i in range(5)]
+        assert [await cluster.command(n, "GET", f"k{i}") for i in range(5)] == [
+            str(i).encode() for i in range(5)
+        ]
         assert json.loads(await cluster.command(n, "VERIFY"))["ok"]
     assert await cluster.command(leader, "SET", "after", "restart") == b"+OK"
     assert cluster.max_concurrent_primaries == 1
@@ -252,7 +281,9 @@ async def test_full_cluster_restart_recovers_replicated_data(pcluster) -> None:
 async def test_snapshot_includes_ledger_heads(pcluster) -> None:
     cluster = await pcluster()
     assert await cluster.command("node-a", "SET", "k", "v") == b"+OK"
-    await _wait_until(lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 5, "sync")
+    await _wait_until(
+        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 5, "sync"
+    )
     result = json.loads(await cluster.command("node-b", "SNAPSHOT"))
     assert result["status"] == "COMPLETED"
     heads = {n: v["ledger"]["hash"] for n, v in result["nodes"].items()}

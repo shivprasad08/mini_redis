@@ -5,7 +5,6 @@ gRPC MutexService servicer implementation for M16.
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 import grpc
 
@@ -22,10 +21,14 @@ class MutexServicer(mutex_pb2_grpc.MutexServiceServicer):
     def __init__(
         self,
         manager: BaseLockManager,
-        lamport_clock: Optional[LamportClock] = None,
+        lamport_clock: LamportClock | None = None,
     ) -> None:
         self._manager = manager
-        self._lamport_clock = lamport_clock or getattr(manager, "lamport_clock", LamportClock())
+        # RicartAgrawalaManager exposes its clock; CentralizedLockManager has none, so a
+        # fresh clock is used (as before).
+        self._lamport_clock: LamportClock = (
+            lamport_clock or getattr(manager, "lamport_clock", None) or LamportClock()
+        )
 
     @property
     def manager(self) -> BaseLockManager:

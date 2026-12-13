@@ -1,0 +1,135 @@
+# P3 baseline report: correctness under failures
+
+Status of the current design (Bully/Ring election, primary-backup replication) as
+measured in P3. Nothing here is fixed: each confirmed defect has an
+`xfail(strict=True)` test in `tests/known_items/` and the module expected to fix it
+(P4 election, P5 log replication, P6 reads and docs, P7 snapshots, P9 throughput,
+P12 limits and hardening).
+
+Machine for every figure below: Windows 11 (10.0.26300), 22 logical CPUs, Python
+3.11.9, Docker Desktop 29.1.3 (linux/amd64 VM), Toxiproxy 2.9.0.
+
+## 1. Chaos runs
+
+`python -m miniredis.testing.chaos` (3 or 5 nodes, 10 clients, 5 keys, 120 s workload,
+all nemeses unless stated). A seed fixes the fault schedule and the operation mix,
+not the outcome. "Ops" counts every recorded operation (ok / unknown / fail).
+
+| Run directory (`artifacts/chaos/`) | Nodes | Mode | Seed | Reads | Faults (in order) | Ops: ok / unknown / fail | Verdict |
+|---|---|---|---|---|---|---|---|
+| `20261213-190224-n3-quorum-s1` (40 s smoke) | 3 | quorum | 1 | primary | partition | 10 971 / 10 / 57 | linearizable |
+| `20261213-190350-n3-quorum-s42` (done-when run) | 3 | quorum | 42 | primary | kill, restart, latency, kill, latency, latency, pause | 23 202 / 122 / 170 | linearizable |
+| `20261213-210439-n3-quorum-s1` | 3 | quorum | 1 | primary | kill, isolate-primary, kill, kill, pause, kill | 20 633 / 4 416 / 12 | linearizable |
+| `20261213-210741-n3-quorum-s2` | 3 | quorum | 2 | primary | kill, restart, partition, latency, kill | 19 128 / 149 / 8 056 | linearizable |
+| `20261213-211000-n3-quorum-s3` | 3 | quorum | 3 | primary | latency, kill, pause, latency, pause, kill, latency | 20 386 / 345 / 1 897 | linearizable |
+| `20261213-211710-n3-quorum-s7` | 3 | quorum | 7 | primary | isolate-primary ×7 (`--nemesis isolate-primary,partition`) | 23 075 / 74 / 21 | linearizable |
+| `20261213-212411-n5-quorum-s1` | 5 | quorum | 1 | primary | kill, isolate-primary, kill, kill, pause, kill | 22 537 / 154 / 738 | **violation** (V1, item (a)) |
+| `20261213-211220-n3-async-s1` | 3 | async | 1 | primary | kill, isolate-primary, kill, kill, pause, kill | 36 484 / 62 / 18 | violation (V2, item (e), expected) |
+| `20261213-211445-n3-async-s2` | 3 | async | 2 | primary | kill, restart, partition, latency, kill | 39 872 / 59 / 9 | violation (V2, item (e), expected) |
+| `20261213-211931-n3-async-s7` | 3 | async | 7 | primary | isolate-primary ×7 | 25 092 / 130 / 28 | violation (V2, item (e), expected) |
+| `20261213-212151-n3-quorum-s5` | 3 | quorum | 5 | any | pause, latency, latency, pause, latency, pause (`--nemesis latency,pause`) | 17 168 / 488 / 0 | violation (V3, by design) |
+
+Every quorum run with reads on the primary was linearizable on 3 nodes (6 runs, about
+134 000 operations). No key was inconclusive in any run; the slowest key took 1.5 s.
+Quorum errors are counted as failed writes (`--quorum-error-as fail`, the default)
+unless stated.
+
+## 2. Violations
+
+Each violation below is the smallest failing window the checker printed
+(`verdict.txt` in the run directory) and is linked to its root-cause item in section 3.
+
+**V1: 5 nodes, quorum, seed 1 → item (a).** Keys k2, k3, k4 fail together at the
+moment node-e is killed (93.5 s). Client c8's `SET k2 c8-721` was answered
+`-ERR quorum not reached, write not applied`; 4.7 s later c9 reads `c8-721` from the
+primary, after k2 had been read as absent. The write was applied by the replicas that
+acked before the primary gave up. Rechecked with `--quorum-error-as unknown`, the same
+history is linearizable, so item (a) is the only cause. On 3 nodes the same schedule
+(seed 1) passed: with 5 nodes a quorum needs 3 of 5 acks, so more writes are half
+acked when a node dies. The nightly judge applies the same recheck: a quorum violation
+explained only by (a) is a warning, any other fails the job. The recheck is temporary
+(`TODO(P5)` in `chaos-nightly.yml`): it is removed once Raft log replication fixes item
+(a), so every quorum violation fails the nightly again.
+
+**V2: async, seeds 1, 2, 7 → item (e), expected.** Every failing window starts within
+about 1 s of a primary kill, restart or isolation (k2 at node-c's kill in seed 1, k2 at
+node-b's restart in seed 2, all five keys at the isolate-primary faults in seed 7). A
+`+OK` write is followed by reads that never see it: async mode acknowledges before any
+replica has the write. Unchanged with `--quorum-error-as unknown`.
+
+**V3: quorum with `--reads any`, seed 5 → by design, not a defect.** All five keys fail
+within 0.1 s of node-c resuming from a 13 s pause: c4 writes `k0=c4-152`, then reads the
+older `c5-94` from node-c, which is still catching up. Reads from replicas are eventually
+consistent by design; this run shows the checker catches stale reads. Linearizable reads
+from replicas are P6.
+
+## 3. Known items (a)–(o)
+
+**Top severity: (h).** After a partition heals, a replica accepts and acknowledges a
+FENCED_SET that is never replicated, so the cluster diverges silently. Fix in P4/P5.
+
+| Item | Result | Test | Root cause | Fix in |
+|---|---|---|---|---|
+| (a) failed quorum write visible on a replica | **Confirmed** | `test_writes.py::test_a_*` | Replicas apply a write as soon as it arrives (`replicator.py:288`); the primary decides afterwards whether a quorum acked (`replicator.py:888-914`). A write answered `-ERR quorum not reached, write not applied` stays on every replica that acked, is readable there and survives if that replica becomes primary. The checker shows both views: violation with `--quorum-error-as fail`, linearizable with `unknown`. | P5 (replicate, commit on quorum, then apply) |
+| (b) wall-clock epochs and skew | **Confirmed** | `test_election.py::test_b_*` | A ring election proposes `int(time.time_ns())` (`ring.py:222`), not `max(current + 1, now)` as Bully does (`leadership.py:79`). A node whose clock is behind proposes an epoch every node ignores as obsolete (`ring.py:327`); a node ahead pushes the epoch far forward. Explains the flaky `test_old_primary_restart_rejoins_as_replica_and_catches_up[ring-async/ring-quorum]` (rejoined node one epoch above the failover epoch), both still `xfail(strict=False)`. | P4 |
+| (c) unbounded parser buffer | **Confirmed** | `test_protocol_and_mutex.py::test_c_*` | No bulk-length limit (`protocol.py:332`; Redis caps at 512 MB) and no header-line limit (`protocol.py:247`): `$2000000000` makes a connection buffer up to 2 GB, a header without CRLF grows forever, and each read rescans the buffer. `server.py` `handle_connection` never caps it. | P12 |
+| (d) README startup order elects node-c | **Confirmed**, "Three-Node Demonstration" only | `test_election.py::test_d_*` | In "Three-Node Demonstration" node-b and node-c list each other as peers, form a majority before node-a starts and Bully elects node-c; the README's next step (`cli_client --port 6380`, `SET`) reaches a replica. The "Manual Multi-Node Startup" commands (replicas know only node-a) elect node-a, checked with 3, 15 and 30 s gaps. Only those commands are affected. | P6 (fix the README commands, with redirects to the primary) |
+| (e) async mode loses writes on failover | **Expected, shown** | `test_writes.py::test_e_*` | Async mode acknowledges before any replica has the write (README). With replication from node-a blocked, a `+OK` write is gone after failover; the recorded history is a checker violation ending in that write. | By design; P5 makes quorum the safe default |
+| (f) quorum throughput | **Measured** | `scripts/bench_quorum.py` | This machine: 1 client 270.5 ops/s (p50 3.3 ms), 50 clients 306.8 ops/s (p50 157 ms); with the ledger 287.4 and 309.9 ops/s. Different machine (your earlier baseline): about 640 ops/s at 1 client and 610 at 50. Every reply `+OK`. The ceiling is flat in both: adding clients adds only latency, because `WritePath.commit` holds the commit lock across the whole quorum round trip (`write_path.py:167-182`), so one write is in flight at a time. The absolute numbers depend on the machine and logging; the shape does not. | P9 |
+| (g) RA gather returns CancelledError | **Confirmed** | `test_protocol_and_mutex.py::test_g_*` | `asyncio.gather(..., return_exceptions=True)` returns a cancelled peer request as `CancelledError` (a `BaseException`), which `isinstance(result, Exception)` at `ricart_agrawala.py:268` misses; unpacking raises `TypeError` and the resource stays `WANTED`, so every later acquire is refused "already pending". | P12 |
+| (h) FENCED_SET on a replica returns +OK | **Confirmed. Top severity** | `test_writes.py::test_h_*` | FENCED_SET's `plan()` (`strings.py:178-180`) checks only the write gate, never `WritePath.refusal()`. A replica's gate starts closed ("node is not primary") but the majority monitor reopens it on any node when a partition heals (`cluster.py:223`); from then on FENCED_SET on that replica is applied locally, acknowledged, and never replicated: the replica diverges. A replica accepts and acknowledges a write after a partition heals: silent divergence, with no fault in progress. | P4/P5 |
+| (i) empty READONLY reason | **Confirmed** | `test_writes.py::test_i_*` | FENCED_SET's quorum failure is `-READONLY quorum write failed: ` (`strings.py:219`): it formats the gate's reason, which is empty while the gate is open; it also uses a READONLY code where SET says `-ERR quorum not reached`. The golden reply (`tests/golden/replies.json`) records it. | P12 |
+| (j) key locked after an unpersisted EXEC commit | **Confirmed** | `test_writes.py::test_j_*` | If the coordinator's ledger refuses the committed `TXN` entry (`write_path.py:218`), the transaction is COMMITTED but unapplied on the coordinator; `finish()` releases keys only when applied (`participant.py:87`), so the keys stay locked on the primary (every read and write refused) while replicas have the values, until a restart or snapshot install. | P5 |
+| (k) snapshot markers under write load, minority symptom | **Mechanism shown; markers not reproduced** | `test_election.py::test_k_*` | Two pieces. (1) One probe round in which no peer answers within 0.5 s closes the write gate; there is no grace round (`cluster.py:146-167`). (2) In-process tests run all nodes on one event loop, and the ledger fsyncs synchronously on it (`ledger.py:637`, policy `always` by default), so one stall longer than 0.5 s makes every node miss its round at once: all report "minority partition". Local fsync is 0.7 ms p50 / 1.5 ms p99, so the stall source on Windows CI is unproven (slower disk, or CPU starvation). Markers travel on the replication links behind queued writes (`snapshot.py:8`); under the same stall they miss the 5 s deadline. 0 failures of the snapshot write-load test's assertions in 15 runs under load here. | P7 (markers), P4 (gate hysteresis), P12 (fsync off the loop) |
+| (l) post-session hang | **Root cause found: product code**; harness mitigated | `test_harness.py`, `tests/conftest.py` | Reproduced 7 times in 30 runs of two tests under load. The tests pass; then `pytest_unconfigure` runs `gc.collect()` and gRPC's aio shutdown joins the completion-queue poller thread, spinning with the GIL held, until the faulthandler watchdog exits 1 after 60 s. The leaked object (found with `gc.get_referrers` and a per-call tracer) is no channel or server: it is the completion callback of a `ReplicateWrite` call (`links.py:167`) that `Link.close()` cancels (`links.py:177`) during `Node.stop()` and whose channel it then closes (`links.py:188`) without waiting for the cancelled batch to complete. `Node.stop()` also stops the gRPC server with `grace=0` before closing the links (`node.py:778-779`), so the peer handler's status send is left pending too. If the loop ends before gRPC delivers those completions, the final gc hangs. Harness mitigation (test-only): a session fixture in `tests/conftest.py` closes leftover channels and servers and waits, up to 5 s, until no gRPC batch callback is live, while the session loop still runs. After it: 60 of 60 runs passed, 0 hangs (`artifacts/p3-stress-drain/`). | First fix after P3 (product: `Node.stop()` drains in-flight peer RPCs before closing links and the server) |
+| (m) other flaky entries | See below | | | |
+| (n) deeply nested arrays (new) | **Confirmed** | `test_protocol_and_mutex.py::test_n_*` | Arrays nest by recursion (`protocol.py:253`, `:363`, two frames per level): about 500 nested `*1` headers (2 KB) raise `RecursionError`, not `ProtocolError`; the server logs it as an unexpected error and drops the connection. The fuzz target tolerates it until fixed (`FUZZ_STRICT=1` to see it). | P12 |
+| (o) lenient length parsing (new) | **Confirmed** | `test_protocol_and_mutex.py::test_o_*` | Lengths go through `int()` (`protocol.py:300`), which accepts `" 1"`, `"+1"` and `"1_0"` (= 10). | P12 |
+
+### TODO(P3) items in the code
+
+- **B904** (`protocol.py:303`, `:329`, `centralized.py:124`, `ricart_agrawala.py:318`, `cli_client.py:366`):
+  not a defect. Raising inside `except` without `from` only sets the implicit
+  `__context__` ("During handling of the above exception..."); no caller reads
+  `__cause__` or `__context__`. Comments now say so; P12 may add `from exc` for clearer tracebacks.
+- **centralized.py union-attr race** (`:161`, `:219`): not reachable. `_primary_stub` is
+  assigned only in `__init__` and `set_role()` (`centralized.py:65`, `:81`), always to a
+  new stub; it is never cleared, so it cannot be `None` after the caller's check.
+  `set_role()` closing the old channel while a request is in flight fails that one RPC
+  with a gRPC error, which the caller already handles.
+
+### (m) Flaky entries in `docs/chaos/flaky_tests.md`
+
+Each test below ran 15 times in its own pytest process while three other processes ran
+`test_leader_recovery.py` and `test_transactions.py` in a loop (logs in `artifacts/p3-stress/`).
+
+| Test | Result | Explanation |
+|---|---|---|
+| `test_join_learner_catches_up_then_becomes_voter` | 12 pass, 3 post-session hangs, 0 assertion failures; after the conftest drain 30 of 30 pass | The "load-dependent failure, assertion not captured" is item (l): the test passes, then the process hangs and the watchdog exits 1. |
+| `test_snapshots_during_concurrent_writes_are_consistent_cuts` | 11 pass, 4 post-session hangs, 0 assertion failures; after the conftest drain 30 of 30 pass | Same hang. The CI symptoms (markers missing, minority) are item (k). |
+| `test_in_flight_writes_are_recorded_as_channel_state` | 14 pass, 1 failure | Reproduced: `assert [2, 3] == [1, 2, 3]`, as on CI. The test relies on 150 ms simulated latency keeping three writes in flight; under load write 1 arrives before node-b records. A test timing assumption: it should hold the link (e.g. a paused link) instead of relying on latency. Test-side fix (P7). |
+| `test_divergent_replica_is_corrected_key_by_key` | 15 pass | The four-test minority failure on Windows CI is item (k)(2); not reproduced locally. |
+| `test_concurrent_clients_get_contiguous_logged_sequences` | 15 pass | Same as above. |
+| `test_isolated_configured_primary_never_self_promotes` | 15 pass | Fixed in P1; the single-run hang it showed is item (l). |
+
+## 4. Resources (item D)
+
+Peak per container over the run (`docker stats`, recorded in `verdict.json` under
+`containers.peak`):
+
+| Cluster | Runs | Peak memory per node | Total for the nodes | Peak CPU per node | Toxiproxy |
+|---|---|---|---|---|---|
+| 3 nodes (6 links) | 8 × 120 s | 26.4–32.6 MiB | 78–88 MiB | 28–51 % | 8–11 MiB, 10–19 % |
+| 5 nodes (20 links) | 1 × 120 s | 28.3 MiB | 137 MiB | 56 % | 22 MiB, 28 % |
+
+Five nodes cost about 1.6× the memory and the per-node CPU stays below 60 %; a 300 s
+run fits a standard GitHub runner (2 vCPU, 7 GB) with a wide margin. The nightly
+keeps the one 5-node quorum run.
+
+## 5. Checker performance
+
+Synthetic histories of 20 000 operations, 10 clients, 5 keys: a clean history checks in
+0.7 s (1 % unknown results) and 1.1 s (5 %); the same history with one stale read
+injected at the end or in the middle is refuted in 0.7–1.5 s, shrunk to a window of
+5–10 operations. Before the window scan and the unknown-write simplifications the
+injected violation stayed inconclusive after the full 60 s budget.

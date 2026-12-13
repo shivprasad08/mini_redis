@@ -23,7 +23,7 @@ write never triggers a rebuild and a read rehashes only what changed.
 from __future__ import annotations
 
 import hashlib
-from typing import Callable, Iterable, Optional
+from collections.abc import Callable, Iterable
 
 LEAVES = 256
 FANOUT = 16
@@ -36,13 +36,19 @@ def bucket_of(key: bytes) -> int:
     return hashlib.sha256(key).digest()[0]
 
 
-def expiry_ms(expires_at: Optional[float]) -> int:
+def expiry_ms(expires_at: float | None) -> int:
     return int(round(expires_at * 1000)) if expires_at is not None else 0
 
 
 def _entry_bytes(entry: Entry) -> bytes:
     key, value, deadline = entry
-    return len(key).to_bytes(4, "big") + key + len(value).to_bytes(4, "big") + value + deadline.to_bytes(8, "big", signed=True)
+    return (
+        len(key).to_bytes(4, "big")
+        + key
+        + len(value).to_bytes(4, "big")
+        + value
+        + deadline.to_bytes(8, "big", signed=True)
+    )
 
 
 def leaf_hash(entries: Iterable[Entry]) -> str:
@@ -62,11 +68,13 @@ EMPTY_LEAF = leaf_hash([])
 class MerkleTree:
     """Hash tree over a store; *lookup(key)* returns ``(value, expiry_ms)`` or None."""
 
-    def __init__(self, lookup: Callable[[bytes], Optional[tuple[bytes, int]]]) -> None:
+    def __init__(self, lookup: Callable[[bytes], tuple[bytes, int] | None]) -> None:
         self._lookup = lookup
         self._keys: list[set[bytes]] = [set() for _ in range(LEAVES)]
         self._leaves = [EMPTY_LEAF] * LEAVES
-        self._middle = [parent_hash(self._leaves[i * FANOUT:(i + 1) * FANOUT]) for i in range(LEAVES // FANOUT)]
+        self._middle = [
+            parent_hash(self._leaves[i * FANOUT : (i + 1) * FANOUT]) for i in range(LEAVES // FANOUT)
+        ]
         self._root = parent_hash(self._middle)
         self._dirty: set[int] = set()
         self.rehashed_buckets = 0  # observability: how much work the incremental tree did
@@ -97,7 +105,7 @@ class MerkleTree:
             middles.add(bucket // FANOUT)
             self.rehashed_buckets += 1
         for m in middles:
-            self._middle[m] = parent_hash(self._leaves[m * FANOUT:(m + 1) * FANOUT])
+            self._middle[m] = parent_hash(self._leaves[m * FANOUT : (m + 1) * FANOUT])
         self._root = parent_hash(self._middle)
         self._dirty.clear()
 
@@ -141,7 +149,9 @@ def children(level: int, index: int) -> range:
     raise ValueError("leaves have no children")
 
 
-def differing_buckets(local: list[list[str]], fetch_level: Callable[[int, list[int]], list[str]]) -> tuple[list[int], int]:
+def differing_buckets(
+    local: list[list[str]], fetch_level: Callable[[int, list[int]], list[str]]
+) -> tuple[list[int], int]:
     """Descend only into differing subtrees. *local* is this node's ``hashes()``;
     *fetch_level(level, indexes)* returns the remote hashes for those nodes.
     Returns (differing leaf buckets, number of remote hashes fetched)."""
@@ -151,7 +161,7 @@ def differing_buckets(local: list[list[str]], fetch_level: Callable[[int, list[i
         indexes = [child for parent in frontier for child in children(level - 1, parent)]
         remote = fetch_level(level, indexes)
         fetched += len(indexes)
-        frontier = [i for i, h in zip(indexes, remote) if local[level][i] != h]
+        frontier = [i for i, h in zip(indexes, remote, strict=False) if local[level][i] != h]
         if not frontier:
             return [], fetched
     return frontier, fetched

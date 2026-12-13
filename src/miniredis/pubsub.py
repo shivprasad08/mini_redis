@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Callable, Awaitable
+from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -116,8 +116,7 @@ class PubSub:
                 delivered += 1
             except Exception:
                 logger.warning(
-                    "Failed to deliver pub/sub message on channel %r "
-                    "to %s — skipping",
+                    "Failed to deliver pub/sub message on channel %r to %s — skipping",
                     channel,
                     writer.get_extra_info("peername"),
                 )
@@ -127,8 +126,4 @@ class PubSub:
 
     def subscription_count(self, subscriber: asyncio.StreamWriter) -> int:
         """Return the number of channels *subscriber* is currently in."""
-        return sum(
-            1
-            for subs in self._channels.values()
-            if subscriber in subs
-        )
+        return sum(1 for subs in self._channels.values() if subscriber in subs)

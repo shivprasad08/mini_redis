@@ -20,10 +20,15 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("MINIREDIS_DOCKER_TESTS") != "1" or shutil.which("docker") is None,
-    reason="set MINIREDIS_DOCKER_TESTS=1 (and have Docker running) to run Docker integration tests",
-)
+# Explicit opt-in: these tests build images and start containers, so they never run
+# just because a docker binary happens to be on PATH (CI runners have one).
+pytestmark = [
+    pytest.mark.docker,
+    pytest.mark.skipif(
+        os.environ.get("MINIREDIS_DOCKER_TESTS") != "1" or shutil.which("docker") is None,
+        reason="set MINIREDIS_DOCKER_TESTS=1 (and have Docker running) to run Docker integration tests",
+    ),
+]
 
 
 @pytest.mark.parametrize("election_algo", ["bully", "ring"])

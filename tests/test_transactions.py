@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import pytest
 
@@ -51,7 +51,7 @@ class Session:
     def __init__(self, port: int) -> None:
         self.port = port
 
-    async def __aenter__(self) -> "Session":
+    async def __aenter__(self) -> Session:
         self.reader, self.writer = await asyncio.open_connection("127.0.0.1", self.port)
         return self
 
@@ -75,7 +75,7 @@ class Session:
 
 
 class TxnCluster(MemberCluster):
-    def __init__(self, data_dir: Optional[Path] = None, **kwargs) -> None:
+    def __init__(self, data_dir: Path | None = None, **kwargs) -> None:
         super().__init__(data_dir, **kwargs)
         self.observed: list[dict[str, str]] = []
 
@@ -108,13 +108,13 @@ class TxnCluster(MemberCluster):
         async with self.session(node_id) as s:
             return await s.cmd("GET", key)
 
-    async def txstatus(self, node_id: str, txid: Optional[str] = None) -> dict:
+    async def txstatus(self, node_id: str, txid: str | None = None) -> dict:
         async with self.session(node_id) as s:
             reply = await s.cmd("TXSTATUS", *([txid] if txid else []))
         assert not isinstance(reply, RespError), reply
         return json.loads(reply)
 
-    def state(self, node_id: str, txid: str) -> Optional[str]:
+    def state(self, node_id: str, txid: str) -> str | None:
         txn = self.nodes[node_id].txn.get(txid)
         return txn.display_state if txn is not None else None
 
@@ -131,9 +131,13 @@ async def tcluster(tmp_path: Path):
         clusters.append(cluster)
         await cluster.start(*CORE)
         await _wait_until(
-            lambda: cluster.primaries() == ["node-a"]
-            and cluster.follows("node-b", "node-a") and cluster.follows("node-c", "node-a"),
-            10, "bootstrap",
+            lambda: (
+                cluster.primaries() == ["node-a"]
+                and cluster.follows("node-b", "node-a")
+                and cluster.follows("node-c", "node-a")
+            ),
+            10,
+            "bootstrap",
         )
         return cluster
 
@@ -173,7 +177,7 @@ async def _exec_in_background(cluster: TxnCluster, ops) -> asyncio.Task:
         try:
             async with cluster.session("node-a") as s:
                 return await s.transaction(ops)
-        except (ConnectionError, asyncio.IncompleteReadError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, ConnectionError, asyncio.IncompleteReadError) as exc:
             return exc  # coordinator crashed: outcome unknown to this client
 
     return asyncio.create_task(run())
@@ -193,7 +197,9 @@ async def test_all_yes_commits_everywhere_as_one_replication_entry(tcluster) -> 
         assert await s.transaction(TRANSFER + [("DEL", "missing")]) == ["OK", "OK", 0]
     assert a.progress.snapshot().last_applied_sequence == seq_before + 1, "one replication entry"
     txid = cluster.last_txid()
-    await _wait_until(lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "replicas")
+    await _wait_until(
+        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "replicas"
+    )
     for node in CORE:
         assert await cluster.get(node, "acct:a") == b"50" and await cluster.get(node, "acct:b") == b"150"
         assert json.loads(await cluster.command(node, "VERIFY"))["ok"] is True
@@ -212,7 +218,11 @@ async def test_participant_voting_no_aborts_everywhere(tcluster) -> None:
     assert (await b.txn.handle_prepare("other-1", "node-x", epoch, [("SET", b"acct:b", b"x")], ["node-b"]))[0]
     async with cluster.session("node-a") as s:
         reply = await s.transaction(TRANSFER)
-    assert isinstance(reply, RespError) and "node-b voted NO" in reply and "locked by transaction other-1" in reply
+    assert (
+        isinstance(reply, RespError)
+        and "node-b voted NO" in reply
+        and "locked by transaction other-1" in reply
+    )
     txid = cluster.last_txid()
     await _wait_until(lambda: all(cluster.state(n, txid) == "ABORTED" for n in CORE), 5, "aborted everywhere")
     assert await cluster.get("node-a", "acct:a") is None, "no partial state"
@@ -274,7 +284,9 @@ async def test_reads_never_see_a_prepared_value(tcluster) -> None:
     assert _locked(await cluster.command("node-a", "DEL", "acct:b"))
     resume.set()
     assert await task == ["OK", "OK"]
-    await _wait_until(lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "replicas")
+    await _wait_until(
+        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "replicas"
+    )
     for node in CORE:
         assert await cluster.get(node, "acct:a") == b"50" and await cluster.get(node, "acct:b") == b"150"
 
@@ -284,7 +296,9 @@ async def test_reads_never_see_a_prepared_value(tcluster) -> None:
 
 async def _fail_over(cluster: TxnCluster) -> None:
     await cluster.stop("node-a")
-    await _wait_until(lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "node-c leads")
+    await _wait_until(
+        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "node-c leads"
+    )
 
 
 async def test_coordinator_crash_after_partial_decision_new_primary_commits(tcluster) -> None:
@@ -345,8 +359,12 @@ async def test_coordinator_alone_with_the_decision_blocks_until_it_returns(tclus
     assert (await cluster.txstatus("node-c"))["metrics"]["in_doubt"] == 1
 
     await cluster.start("node-a")  # its ledger has the COMMIT decision
-    await _wait_until(lambda: all(cluster.state(n, txid) == "COMMITTED" for n in CORE), 15, "completed everywhere")
-    await _wait_until(lambda: cluster.in_sync("node-a", "node-c") and cluster.in_sync("node-b", "node-c"), 15, "in sync")
+    await _wait_until(
+        lambda: all(cluster.state(n, txid) == "COMMITTED" for n in CORE), 15, "completed everywhere"
+    )
+    await _wait_until(
+        lambda: cluster.in_sync("node-a", "node-c") and cluster.in_sync("node-b", "node-c"), 15, "in sync"
+    )
     for node in CORE:
         assert await cluster.get(node, "acct:a") == b"50" and await cluster.get(node, "acct:b") == b"150"
 
@@ -436,10 +454,19 @@ async def test_smart_client_and_gateway_transactions(tcluster) -> None:
         status, reply = await http(port, "POST", "/txn", body)
         assert status == 409 and reply["decision"] == "ABORT" and "node-c unreachable" in reply["reason"]
         cluster.faults.heal()
-        for bad in (b'{"ops": []}', b'{"ops": [{"op": "EXPIRE", "key": "k"}]}', b'{"ops": [{"op": "SET", "key": "k"}]}', b"nope"):
+        for bad in (
+            b'{"ops": []}',
+            b'{"ops": [{"op": "EXPIRE", "key": "k"}]}',
+            b'{"ops": [{"op": "SET", "key": "k"}]}',
+            b"nope",
+        ):
             assert (await http(port, "POST", "/txn", bad))[0] == 400, bad
         status, report = await http(port, "GET", "/txns")
-        assert status == 200 and report["metrics"]["commits"] == 2 and report["metrics"]["aborts"]["unreachable"] == 2
+        assert (
+            status == 200
+            and report["metrics"]["commits"] == 2
+            and report["metrics"]["aborts"]["unreachable"] == 2
+        )
         assert {t["state"] for t in report["recent"] if t["participants"]} == {"COMMITTED", "ABORTED"}
         status, html = await http(port, "GET", "/")
         assert 'fetch("/txns"' in html and 'id="txgo"' in html and "Two-phase commit" in html
@@ -463,7 +490,8 @@ async def test_reachable_undecided_coordinator_aborts_despite_a_down_participant
     await cluster.start("node-a")  # the coordinator returns (PREPARED, undecided); node-b stays down
     await _wait_until(lambda: cluster.primaries() in (["node-a"], ["node-c"]), 15, "a primary")
     await _wait_until(
-        lambda: all(cluster.state(n, txid) == "ABORTED" for n in ("node-a", "node-c")), 15,
+        lambda: all(cluster.state(n, txid) == "ABORTED" for n in ("node-a", "node-c")),
+        15,
         "ABORT even though node-b is unreachable",
     )
     primary = cluster.primaries()[0]
@@ -487,11 +515,15 @@ async def test_removed_participant_does_not_lock_keys_forever(tcluster) -> None:
     await cluster.stop("node-a")  # coordinator down: IN_DOUBT, keys locked
     await task
     await _wait_until(lambda: cluster.primaries() == ["node-d"], 15, "node-d leads (2 of 3 voters)")
-    await _wait_until(lambda: cluster.state("node-d", txid) == "IN_DOUBT", 10, "IN_DOUBT while the coordinator is down")
+    await _wait_until(
+        lambda: cluster.state("node-d", txid) == "IN_DOUBT", 10, "IN_DOUBT while the coordinator is down"
+    )
     assert _locked(await cluster.get("node-c", "acct:a"))
     await cluster.start("node-a")  # coordinator back, undecided: ABORT although node-b is gone for good
     await _wait_until(
-        lambda: all(cluster.state(n, txid) == "ABORTED" for n in ("node-a", "node-c", "node-d")), 15, "aborted"
+        lambda: all(cluster.state(n, txid) == "ABORTED" for n in ("node-a", "node-c", "node-d")),
+        15,
+        "aborted",
     )
     for node in ("node-c", "node-d"):
         assert await cluster.get(node, "acct:a") is None, node
@@ -518,15 +550,24 @@ async def test_snapshot_fallback_past_a_missed_commit_releases_its_keys(tcluster
     cluster.faults.block("node-a", "node-b", {"Decide"})
     cluster.faults.block("node-b", "node-a", {"MerkleBegin"})
     assert await cluster.command("node-a", "SET", "trigger", "1") == b"+OK"  # arrives as a gap
-    await _wait_until(lambda: any(r["method"] == "full_snapshot" and r["ok"] for r in b.repairs[before:]), 15, "full snapshot")
+    await _wait_until(
+        lambda: any(r["method"] == "full_snapshot" and r["ok"] for r in b.repairs[before:]),
+        15,
+        "full snapshot",
+    )
     cluster.faults.heal()
-    await _wait_until(lambda: cluster.state("node-b", txid) == "COMMITTED" and not b.txn.lock_holder(b"acct:a"), 10,
-                      "keys released: the installed snapshot already contains the commit")
+    await _wait_until(
+        lambda: cluster.state("node-b", txid) == "COMMITTED" and not b.txn.lock_holder(b"acct:a"),
+        10,
+        "keys released: the installed snapshot already contains the commit",
+    )
     assert await cluster.get("node-b", "acct:a") == b"50" and await cluster.get("node-b", "acct:b") == b"150"
 
     await cluster.stop("node-b")  # the release survives a restart (ledger replay)
     await cluster.start("node-b")
-    assert cluster.state("node-b", txid) == "COMMITTED" and not cluster.nodes["node-b"].txn.lock_holder(b"acct:a")
+    assert cluster.state("node-b", txid) == "COMMITTED" and not cluster.nodes["node-b"].txn.lock_holder(
+        b"acct:a"
+    )
     await _wait_until(lambda: cluster.in_sync("node-b", "node-a"), 15, "node-b in sync")
     assert await cluster.get("node-b", "acct:b") == b"150"
 

@@ -18,7 +18,6 @@ from miniredis.protocol import (
 )
 from miniredis.server import run_server
 
-
 # ──────────────────────────────────────────────────────────────────────
 # Helpers
 # ──────────────────────────────────────────────────────────────────────
@@ -29,9 +28,7 @@ def _make_command(*args: bytes) -> bytes:
     return encode_array([encode_bulk_string(a) for a in args])
 
 
-async def _open_client(
-    host: str, port: int
-) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+async def _open_client(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     """Open a raw TCP connection to the server."""
     return await asyncio.open_connection(host, port)
 
@@ -195,9 +192,7 @@ async def test_multiple_concurrent_clients(
             writer.close()
             await writer.wait_closed()
 
-    results = await asyncio.gather(
-        *[_client_ping(i) for i in range(5)]
-    )
+    results = await asyncio.gather(*[_client_ping(i) for i in range(5)])
     assert all(r == b"+PONG\r\n" for r in results)
 
 

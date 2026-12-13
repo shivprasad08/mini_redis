@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import socket
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Optional
 
 import grpc
 import pytest
@@ -25,8 +25,8 @@ from miniredis.health.heartbeat import FailureDetector, HealthServicer
 from miniredis.health.proto import health_pb2_grpc
 from miniredis.protocol import encode_array, encode_bulk_string
 from miniredis.pubsub import PubSub
-from miniredis.replication.replicator import ReplicaServicer, Replicator
 from miniredis.replication.proto import replication_pb2_grpc
+from miniredis.replication.replicator import ReplicaServicer, Replicator
 from miniredis.server import run_server
 from miniredis.storage import Store
 
@@ -53,7 +53,7 @@ class NodeHandle:
     majority_monitor: ClusterMajorityMonitor
     grpc_server: grpc.aio.Server
     tcp_server: asyncio.AbstractServer
-    failure_detector: Optional[FailureDetector] = None
+    failure_detector: FailureDetector | None = None
 
     async def start_background(self) -> None:
         """Start heartbeat probing. Called only once every node is listening:
@@ -102,7 +102,7 @@ class PartitionHarness:
             return True
         return frozenset({source_node_id, target_node_id}) not in self._blocked_pairs
 
-    def _node_id_for_address(self, address: str) -> Optional[str]:
+    def _node_id_for_address(self, address: str) -> str | None:
         for node_id, info in self._node_infos.items():
             if info.grpc_address == address or info.tcp_address == address:
                 return node_id
@@ -181,9 +181,7 @@ async def _start_node(
     health_pb2_grpc.add_HealthServiceServicer_to_server(
         HealthServicer(node_id=node_id, role=role), grpc_server
     )
-    replication_pb2_grpc.add_ReplicationServiceServicer_to_server(
-        ReplicaServicer(store), grpc_server
-    )
+    replication_pb2_grpc.add_ReplicationServiceServicer_to_server(ReplicaServicer(store), grpc_server)
     election_pb2_grpc.add_ElectionServiceServicer_to_server(election.servicer, grpc_server)
     grpc_port = grpc_server.add_insecure_port(info.grpc_address)
     if grpc_port == 0:
@@ -202,7 +200,7 @@ async def _start_node(
     if role == "primary":
         majority_monitor.on_state_change(lambda state: election.handle_majority_change(state == "majority"))
 
-    failure_detector: Optional[FailureDetector] = None
+    failure_detector: FailureDetector | None = None
     if role == "replica" and primary_node_id is not None and primary_grpc_address is not None:
         failure_detector = FailureDetector(
             peer_node_id=primary_node_id,
@@ -214,9 +212,9 @@ async def _start_node(
             rpc_filter=rpc_filter,
         )
         failure_detector.on_state_change(
-            lambda _peer_id, _old_state, new_state: asyncio.create_task(election.start_election())
-            if new_state == "dead"
-            else None
+            lambda _peer_id, _old_state, new_state: (
+                asyncio.create_task(election.start_election()) if new_state == "dead" else None
+            )
         )
 
     if role == "primary":
@@ -280,9 +278,11 @@ async def _start_cluster(partition: PartitionHarness) -> dict[str, NodeHandle]:
     for handle in handles.values():
         await handle.start_background()
     await _wait_for(
-        lambda: handles["node-a"].election.role == "primary"
-        and handles["node-a"].dispatcher.write_gate.can_serve_writes
-        and all(h.failure_detector.state == "alive" for h in handles.values() if h.failure_detector)
+        lambda: (
+            handles["node-a"].election.role == "primary"
+            and handles["node-a"].dispatcher.write_gate.can_serve_writes
+            and all(h.failure_detector.state == "alive" for h in handles.values() if h.failure_detector)
+        )
     )
     return handles
 

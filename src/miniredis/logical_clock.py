@@ -48,6 +48,17 @@ class LamportEvent:
     description: str
 
 
+_SILENCED_NODES: set[str] = set()
+
+
+def set_lamport_event_logging(node_id: str, enabled: bool) -> None:
+    """Turn this node's ``lamport_event`` log lines on or off (off with --no-lab-mode)."""
+    if enabled:
+        _SILENCED_NODES.discard(node_id)
+    else:
+        _SILENCED_NODES.add(node_id)
+
+
 def log_lamport_event(
     *,
     timestamp: int,
@@ -56,6 +67,8 @@ def log_lamport_event(
     message_id: str,
     description: str,
 ) -> None:
+    if node_id in _SILENCED_NODES:
+        return
     logger.info(
         "lamport_event ts=%s node=%s event=%s message=%s description=%s",
         timestamp,

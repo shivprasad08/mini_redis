@@ -24,7 +24,6 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
 
 from miniredis.membership.proto import membership_pb2
 
@@ -56,7 +55,7 @@ class VoterConfig:
     def members(self) -> dict[str, ConfigMember]:
         return {**self.learners, **self.voters}
 
-    def with_change(self, action: str, member: ConfigMember, term: int = 0) -> "VoterConfig":
+    def with_change(self, action: str, member: ConfigMember, term: int = 0) -> VoterConfig:
         voters, learners = dict(self.voters), dict(self.learners)
         if action == "ADD_LEARNER":
             if member.node_id not in voters:
@@ -71,14 +70,18 @@ class VoterConfig:
             raise ValueError(f"unknown configuration change {action!r}")
         return VoterConfig(self.epoch + 1, voters, learners, max(term, self.term))
 
-    def same_membership(self, other: "VoterConfig") -> bool:
+    def same_membership(self, other: VoterConfig) -> bool:
         return self.voters.keys() == other.voters.keys() and self.learners.keys() == other.learners.keys()
 
     # ── wire / disk ──────────────────────────────────────────────────
 
-    def to_proto(self, phase: str = "", leader_id: str = "", leader_term: int = 0) -> membership_pb2.ConfigMsg:
+    def to_proto(
+        self, phase: str = "", leader_id: str = "", leader_term: int = 0
+    ) -> membership_pb2.ConfigMsg:
         def conv(m: ConfigMember) -> membership_pb2.ConfigMember:
-            return membership_pb2.ConfigMember(node_id=m.node_id, grpc_address=m.grpc_address, tcp_address=m.tcp_address)
+            return membership_pb2.ConfigMember(
+                node_id=m.node_id, grpc_address=m.grpc_address, tcp_address=m.tcp_address
+            )
 
         return membership_pb2.ConfigMsg(
             epoch=self.epoch,
@@ -91,7 +94,7 @@ class VoterConfig:
         )
 
     @staticmethod
-    def from_proto(msg: membership_pb2.ConfigMsg) -> "VoterConfig":
+    def from_proto(msg: membership_pb2.ConfigMsg) -> VoterConfig:
         def conv(m) -> ConfigMember:
             return ConfigMember(m.node_id, m.grpc_address, m.tcp_address)
 
@@ -106,10 +109,15 @@ class VoterConfig:
         def conv(group: dict[str, ConfigMember]) -> list[dict]:
             return [m.__dict__ for m in group.values()]
 
-        return {"epoch": self.epoch, "term": self.term, "voters": conv(self.voters), "learners": conv(self.learners)}
+        return {
+            "epoch": self.epoch,
+            "term": self.term,
+            "voters": conv(self.voters),
+            "learners": conv(self.learners),
+        }
 
     @staticmethod
-    def from_json(data: dict) -> "VoterConfig":
+    def from_json(data: dict) -> VoterConfig:
         return VoterConfig(
             int(data["epoch"]),
             {m["node_id"]: ConfigMember(**m) for m in data["voters"]},
@@ -118,7 +126,7 @@ class VoterConfig:
         )
 
 
-def _read(directory: Optional[str]) -> Optional[dict]:
+def _read(directory: str | None) -> dict | None:
     if not directory:
         return None
     path = Path(directory) / CONFIG_FILE
@@ -127,18 +135,18 @@ def _read(directory: Optional[str]) -> Optional[dict]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def load_config(directory: Optional[str]) -> Optional[VoterConfig]:
+def load_config(directory: str | None) -> VoterConfig | None:
     data = _read(directory)
     return VoterConfig.from_json(data) if data is not None else None
 
 
-def load_promised_term(directory: Optional[str]) -> int:
+def load_promised_term(directory: str | None) -> int:
     """Highest leader term this node promised (accepted a QUERY/PREPARE from)."""
     data = _read(directory)
     return int(data.get("promised_term", 0)) if data is not None else 0
 
 
-def save_config(directory: Optional[str], config: VoterConfig, promised_term: int = 0) -> None:
+def save_config(directory: str | None, config: VoterConfig, promised_term: int = 0) -> None:
     if not directory:
         return
     path = Path(directory)

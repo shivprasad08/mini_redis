@@ -1,5 +1,9 @@
 # mini-redis
 
+[![CI](https://github.com/shivprasad08/mini_redis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shivprasad08/mini_redis/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/shivprasad08/mini_redis/branch/main/graph/badge.svg)](https://codecov.io/gh/shivprasad08/mini_redis)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 A distributed key-value store built from scratch in Python using `asyncio`, raw TCP framing for client traffic, and `gRPC` for internal node-to-node replication, failure detection, leader election, and cluster management.
 
 ---
@@ -162,6 +166,50 @@ python -m miniredis.server --role replica --port 6382 --grpc-port 7382 --node-id
 python -m miniredis.server --role primary --port 6380 --grpc-port 7380 --node-id node-a --replica-of 127.0.0.1:7381 --replica-of 127.0.0.1:7382 --peer node-b,127.0.0.1:7381,127.0.0.1:6381 --peer node-c,127.0.0.1:7382,127.0.0.1:6382
 ```
 
+### Configuration files and environment variables
+
+Every flag can also come from a TOML file (`--config path`) or an environment variable named
+`MINIREDIS_<KEY>`, where the key is the setting's name in upper case (`--write-mode` → `write_mode` →
+`MINIREDIS_WRITE_MODE`). Per setting, the first source that sets it wins:
+
+**CLI flag > `MINIREDIS_<KEY>` environment variable > `--config` TOML file > built-in default**
+
+```bash
+python -m miniredis.server --config examples/cluster/node-a.toml                 # whole node from a file
+MINIREDIS_WRITE_MODE=quorum python -m miniredis.server --config examples/cluster/node-a.toml
+python -m miniredis.server --config examples/cluster/node-a.toml --port 7390     # the flag wins
+```
+
+- [`examples/miniredis.toml`](examples/miniredis.toml) documents every key with its default;
+  [`examples/cluster/`](examples/cluster/) is the three-node cluster above as files.
+- Keys use the TOML names (`peers`, `seeds`, `replica_of`, `fsync_policy`, `persistence = false` for
+  `--no-persistence`). Unknown keys and invalid values (wrong type, a value outside the choices,
+  negative latency) stop the node at startup with a message naming the file and key or the variable.
+- List settings are replaced, never merged, by a higher source. In environment variables their items
+  are separated by **`;`**, because a peer descriptor already contains commas:
+
+  ```bash
+  MINIREDIS_PEERS="node-b,127.0.0.1:7381,127.0.0.1:6381;node-c,127.0.0.1:7382,127.0.0.1:6382"
+  ```
+- Booleans in the environment accept `true/false`, `1/0`, `yes/no`, `on/off`. Other `MINIREDIS_*`
+  variables (such as `MINIREDIS_DOCKER_TESTS`) are ignored.
+
+### Lab mode
+
+`lab_mode` (default `true`; `--lab-mode` / `--no-lab-mode`, `MINIREDIS_LAB_MODE`) switches the course
+mechanisms that a production-like deployment does not need. With `--no-lab-mode`:
+
+| Mechanism | With `--no-lab-mode` |
+|---|---|
+| Ricart–Agrawala mutex (`--mutex-algo ricart-agrawala`) | `LOCK`, `UNLOCK`, `FENCED_SET` reply `-ERR command disabled (enable lab_mode)`; the manager is not created. With `--mutex-algo centralized` they keep working. |
+| Chandy–Lamport `SNAPSHOT` | disabled; no snapshot manager |
+| Cristian time sync | not started; TTL deadlines use the local clock |
+| `--clock-skew-ms`, `--simulate-latency-ms`, `--election-algo ring` | a non-default value stops the node at startup |
+| Lamport event logs (`lamport_event ...`) | not written (the clocks still tick) |
+
+gRPC calls to a disabled mechanism fail with `FAILED_PRECONDITION`. Every node of a cluster must use
+the same setting.
+
 ---
 
 ## Running Tests
@@ -171,6 +219,60 @@ Run the full pytest suite:
 ```bash
 python -m pytest -q
 ```
+
+## P1 — Repo Hygiene, Tooling and CI
+
+Production-hardening milestones use the `P<n>` prefix (P1, P2, ...) so they never collide with
+the feature milestones above.
+
+A fresh clone installs, builds and tests with one command on Windows, Linux and macOS:
+
+```bash
+pip install -e ".[dev]"
+python -m pytest
+```
+
+- **gRPC stubs are generated at install time.** `setup.py` adds a setuptools `build_py` hook that
+  runs `grpc_tools.protoc` on every `src/miniredis/**/proto/*.proto`, for editable installs and
+  wheels alike. The generated `*_pb2.py` / `*_pb2_grpc.py` files stay out of git. `grpcio-tools`
+  is pinned exactly in `[build-system].requires`, and the runtime `grpcio` / `protobuf` floors
+  equal that pin (generated code refuses to import under an older runtime).
+- **Developer tasks** (no `make` needed): `python scripts/dev.py test|lint|fmt|proto`.
+- **Lint and types**: `ruff` (lint + format, line length 110) and `mypy` (`check_untyped_defs`),
+  configured in `pyproject.toml`; `pre-commit install` runs ruff and basic file checks on every commit.
+- **Timeouts**: every test has a 60 s limit (`pytest-timeout`).
+- **CI** (`.github/workflows/ci.yml`): lint; tests on Linux/Windows/macOS × Python 3.11–3.13 with
+  coverage; a wheel install check; a Docker image build (`pip install .`, stubs from the build
+  hook only) checked by `tests/test_deployment.py -m docker` with `MINIREDIS_DOCKER_TESTS=1`.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and commit style.
+
+## P3 — Correctness Testing (Chaos, Linearizability, Properties)
+
+```bash
+python -m miniredis.testing.chaos --nodes 3 --duration 120 --seed 42 --write-mode quorum
+python -m miniredis.testing.linearizability_report artifacts/chaos/<run>/history.jsonl
+```
+
+- **Chaos runner** (Docker Desktop or Docker Engine; Windows and Linux): builds `miniredis:chaos`,
+  starts a generated `docker-compose.chaos.yml` where every node has its own network and all
+  node-to-node gRPC traffic goes through Toxiproxy (one proxy per directed link), runs N recorded
+  clients against the primary while a seeded nemesis kills, pauses, restarts, partitions
+  (majority/minority, isolate primary) and slows links, then checks the history. Options:
+  `--nodes --duration --seed --nemesis kill,pause,partition,isolate-primary,latency,restart
+  --write-mode async|quorum --clients --keys --reads primary|any --quorum-error-as fail|unknown`.
+  Each run writes `artifacts/chaos/<time>-n<nodes>-<mode>-s<seed>/` (history, fault timeline,
+  node logs, `verdict.json` with host and container details) and exits 0 linearizable,
+  1 violation, 2 inconclusive, 3 run failed.
+- **`--seed` reproduces the fault schedule and the operation mix, not the outcome**: timing,
+  elections and the target of `isolate-primary` differ between runs.
+- **Checker** (`miniredis.testing.linearizability`): WGL search with memoization over a per-key
+  register; unknown results (timeouts) may take effect later or never; a key that exhausts its
+  time budget is `inconclusive`, never a pass; a violation is shrunk to the smallest failing window.
+- **Property tests** (`tests/property`, Hypothesis): RESP round trips under any chunking, the Store
+  against a model with TTLs, ledger replay (also after a torn final record).
+- **Known items** (`tests/known_items`): one deterministic test per suspected defect, a confirmed
+  one as `xfail(strict=True)`. Results: [docs/chaos/baseline_report.md](docs/chaos/baseline_report.md).
 
 ---
 
@@ -329,24 +431,17 @@ The command takes no arguments. It queries every configured replica via a `GetPr
 | `UNREACHABLE` | The `GetProgress` RPC failed or timed out. |
 | `STALE_VIEW` | The primary epoch changed while collecting responses; the report may be incoherent. |
 
-### Protobuf Regeneration (Windows)
+### Protobuf Regeneration
 
-The replication protobuf definitions live in `src/miniredis/replication/proto/replication.proto`. Generated stubs are **not** committed. After editing the `.proto` file, regenerate stubs with:
+Generated stubs are **not** committed. `pip install -e .` generates them automatically (P1 build
+hook). After editing a `.proto` file, regenerate them from the repository root (PowerShell or bash):
 
 ```powershell
-# From the repository root
-python -m grpc_tools.protoc `
-    -I src `
-    --python_out=src `
-    --grpc_python_out=src `
-    src/miniredis/election/proto/election.proto `
-    src/miniredis/health/proto/health.proto `
-    src/miniredis/mutex/proto/mutex.proto `
-    src/miniredis/replication/proto/replication.proto `
-    src/miniredis/time_sync/proto/time.proto
+python scripts/gen_proto.py      # or: python scripts/dev.py proto
 ```
 
-`grpcio-tools` is declared as a project dependency and is installed by `pip install -e .` or `pip install -e ".[dev]"`.
+The script compiles every `.proto` under `src/miniredis/**/proto/`. `grpcio-tools` is part of the
+`dev` extra (`pip install -e ".[dev]"`) and of the build requirements.
 
 ### Unit and Integration Test Commands
 
@@ -394,7 +489,7 @@ Expected results:
 - `test_deployment.py` — 5 tests validating Docker and Terraform deployment configurations.
 - `test_leader_recovery.py` — 26 tests covering safe bootstrap, failover, old-primary rejoin (Bully and Ring, async and quorum), epoch fencing, symmetric and asymmetric partitions, replica repair (gap, stalled lag, divergent digest), write bursts and concurrent startup.
 - `test_docker_failover.py` — 2 opt-in Docker tests (skipped unless `MINIREDIS_DOCKER_TESTS=1`).
-- Full suite — **269 passed, 2 skipped** (all async tests share one session event loop; see `tests/conftest.py`).
+- Full suite — **378 passed, 2 skipped** (all async tests share one session event loop; see `tests/conftest.py`).
 
 ### Three-Node Demonstration
 

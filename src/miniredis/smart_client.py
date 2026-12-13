@@ -31,7 +31,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 from miniredis.protocol import CommandParser, ErrorReply, encode_array, encode_bulk_string
 
@@ -76,7 +77,7 @@ class SmartClient:
         self.timeout = timeout
         self.max_attempts = max_attempts
         self.backoff = backoff
-        self.primary: Optional[str] = None
+        self.primary: str | None = None
         self.rediscoveries = 0
 
     # ── low level ────────────────────────────────────────────────────
@@ -87,7 +88,7 @@ class SmartClient:
         host, port = address.rsplit(":", 1)
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(host, int(port)), self.timeout)
-        except (OSError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, OSError) as exc:
             raise _NotApplied(f"cannot connect to {address}: {exc!r}") from None
         try:
             writer.write(encode_array([encode_bulk_string(a) for a in args]))
@@ -109,12 +110,13 @@ class SmartClient:
         host, port = address.rsplit(":", 1)
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(host, int(port)), self.timeout)
-        except (OSError, asyncio.TimeoutError) as exc:
+        except (TimeoutError, OSError) as exc:
             raise _NotApplied(f"cannot connect to {address}: {exc!r}") from None
         try:
             writer.write(b"".join(encode_array([encode_bulk_string(a) for a in cmd]) for cmd in commands))
             await writer.drain()
-            parser, replies = CommandParser(), []
+            parser = CommandParser()
+            replies: list[Any] = []
             while len(replies) < len(commands):
                 reply = parser.try_parse_response()
                 if reply is not CommandParser._INCOMPLETE:
@@ -128,10 +130,10 @@ class SmartClient:
         finally:
             writer.close()
 
-    async def role(self, address: str) -> Optional[dict[str, Any]]:
+    async def role(self, address: str) -> dict[str, Any] | None:
         try:
             reply = await self._call(address, b"ROLE")
-        except (_NotApplied, OSError, asyncio.TimeoutError):
+        except (TimeoutError, _NotApplied, OSError):
             return None
         if not isinstance(reply, bytes):
             return None
@@ -141,14 +143,15 @@ class SmartClient:
 
     # ── discovery ────────────────────────────────────────────────────
 
-    async def members(self) -> Optional[dict[str, Any]]:
+    async def members(self) -> dict[str, Any] | None:
         """MEMBERS from the first reachable node in configured order (gossip view +
         voter config). All nodes are asked concurrently, so unreachable nodes cost one
         timeout in total instead of one each."""
-        async def one(address: str) -> Optional[dict[str, Any]]:
+
+        async def one(address: str) -> dict[str, Any] | None:
             try:
                 reply = await self._call(address, b"MEMBERS")
-            except (_NotApplied, OSError, asyncio.TimeoutError):
+            except (TimeoutError, _NotApplied, OSError):
                 return None
             return json.loads(reply) if isinstance(reply, bytes) else None
 
@@ -194,7 +197,7 @@ class SmartClient:
             default=None,
         )
         nodes = []
-        for address, info in zip(self.nodes, roles):
+        for address, info in zip(self.nodes, roles, strict=False):
             if info is None:
                 nodes.append({"address": address, "healthy": False, "role": "unreachable"})
                 continue
@@ -214,7 +217,7 @@ class SmartClient:
 
     async def execute(self, *args: str | bytes, write: bool) -> Any:
         raw = [a if isinstance(a, bytes) else str(a).encode() for a in args]
-        last: Optional[Exception] = None
+        last: Exception | None = None
         for attempt in range(self.max_attempts):
             if attempt:
                 await asyncio.sleep(min(self.backoff * 2 ** (attempt - 1), 2.0))
@@ -229,7 +232,7 @@ class SmartClient:
                 last, self.primary = exc, None
                 self.rediscoveries += 1
                 continue
-            except (OSError, asyncio.TimeoutError) as exc:
+            except (TimeoutError, OSError) as exc:
                 if write:
                     self.primary = None
                     raise UncertainWriteError(
@@ -248,19 +251,17 @@ class SmartClient:
             return reply
         raise ClusterUnavailableError(f"gave up after {self.max_attempts} attempts: {last}")
 
-    async def get(self, key: str | bytes) -> Optional[bytes]:
+    async def get(self, key: str | bytes) -> bytes | None:
         return await self.execute(b"GET", key, write=False)
 
-    async def set(self, key: str | bytes, value: str | bytes, ex: Optional[int] = None) -> None:
+    async def set(self, key: str | bytes, value: str | bytes, ex: int | None = None) -> None:
         args = [b"SET", key, value] + ([b"EX", str(ex)] if ex else [])
         await self.execute(*args, write=True)
 
     async def delete(self, key: str | bytes) -> int:
         return await self.execute(b"DEL", key, write=True)
 
-    async def transaction(
-        self, ops: Sequence[tuple[str, ...]], watch: Sequence[str] = ()
-    ) -> dict[str, Any]:
+    async def transaction(self, ops: Sequence[tuple[str, ...]], watch: Sequence[str] = ()) -> dict[str, Any]:
         """Atomic multi-key SET/DEL through 2PC. Returns
         ``{"committed": True, "results": [...]}`` or ``{"committed": False, "reason": ...}``."""
         commands: list[list[bytes]] = []
@@ -270,7 +271,7 @@ class SmartClient:
         for op in ops:
             commands.append([a if isinstance(a, bytes) else str(a).encode() for a in op])
         commands.append([b"EXEC"])
-        last: Optional[Exception] = None
+        last: Exception | None = None
         for attempt in range(self.max_attempts):
             if attempt:
                 await asyncio.sleep(min(self.backoff * 2 ** (attempt - 1), 2.0))
@@ -285,7 +286,7 @@ class SmartClient:
                 last, self.primary = exc, None
                 self.rediscoveries += 1
                 continue
-            except (OSError, asyncio.TimeoutError) as exc:
+            except (TimeoutError, OSError) as exc:
                 self.primary = None
                 raise UncertainWriteError(
                     f"EXEC sent to {address} but no reply ({exc!r}); transaction outcome unknown, not retried"
@@ -300,7 +301,11 @@ class SmartClient:
                 if message.startswith("UNCERTAIN"):
                     raise UncertainWriteError(message)
                 if "aborted:" in message:
-                    txid = message.split("transaction ", 1)[1].split(" ", 1)[0] if "transaction " in message else None
+                    txid = (
+                        message.split("transaction ", 1)[1].split(" ", 1)[0]
+                        if "transaction " in message
+                        else None
+                    )
                     return {"committed": False, "txid": txid, "reason": message.split("aborted: ", 1)[1]}
                 if not watch and any(marker in message for marker in _RETRYABLE_ERRORS):
                     last, self.primary = CommandError(message), None
@@ -310,7 +315,7 @@ class SmartClient:
             return {"committed": True, "results": result}
         raise ClusterUnavailableError(f"gave up after {self.max_attempts} attempts: {last}")
 
-    async def txstatus(self, txid: Optional[str] = None) -> dict[str, Any]:
+    async def txstatus(self, txid: str | None = None) -> dict[str, Any]:
         """TXSTATUS from the primary (metrics and recent transactions, or one txid)."""
         reply = await self.execute(*([b"TXSTATUS"] + ([txid] if txid else [])), write=False)
         return json.loads(reply)

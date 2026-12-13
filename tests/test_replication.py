@@ -6,19 +6,18 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Callable
+from collections.abc import Callable
 
-import pytest
 import grpc
+import pytest
 
-from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.cluster import WriteAdmissionGate
+from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.protocol import Command
 from miniredis.pubsub import PubSub
-from miniredis.storage import Store
+from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 from miniredis.replication.replicator import ReplicaServicer, Replicator
-from miniredis.replication.proto import replication_pb2
-from miniredis.replication.proto import replication_pb2_grpc
+from miniredis.storage import Store
 
 
 class SlowReplicaServicer(ReplicaServicer):
@@ -77,29 +76,27 @@ async def replica_server():
     """Start a real gRPC server on an ephemeral port for testing."""
     store = Store()
     server = grpc.aio.server()
-    replication_pb2_grpc.add_ReplicationServiceServicer_to_server(
-        ReplicaServicer(store), server
-    )
+    replication_pb2_grpc.add_ReplicationServiceServicer_to_server(ReplicaServicer(store), server)
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
-    
+
     yield store, f"127.0.0.1:{port}"
-    
+
     await server.stop(grace=0)
 
 
 @pytest.mark.asyncio
 async def test_replicate_set(replica_server: tuple[Store, str]) -> None:
     store, target = replica_server
-    
+
     replicator = Replicator([target], total_cluster_size=2)
-    
+
     # Fire and forget propagate
     await replicator.propagate("SET", b"mykey", b"myval", 60)
-    
+
     # Wait briefly for background network task to reach replica
     await asyncio.sleep(0.1)
-    
+
     assert store.get(b"mykey") == b"myval"
 
 
@@ -107,10 +104,10 @@ async def test_replicate_set(replica_server: tuple[Store, str]) -> None:
 async def test_replicate_del(replica_server: tuple[Store, str]) -> None:
     store, target = replica_server
     store.set(b"todel", b"val")
-    
+
     replicator = Replicator([target], total_cluster_size=2)
     await replicator.propagate("DEL", b"todel")
-    
+
     await asyncio.sleep(0.1)
     assert store.get(b"todel") is None
 
@@ -119,13 +116,13 @@ async def test_replicate_del(replica_server: tuple[Store, str]) -> None:
 async def test_replicate_expire(replica_server: tuple[Store, str]) -> None:
     store, target = replica_server
     store.set(b"mykey", b"val")
-    
+
     replicator = Replicator([target], total_cluster_size=2)
     await replicator.propagate("EXPIRE", b"mykey", ttl_seconds=10)
-    
+
     await asyncio.sleep(0.1)
-    
-    # Access private _expiries just to verify it was set, 
+
+    # Access private _expiries just to verify it was set,
     # since public get() doesn't expose the absolute TTL.
     assert b"mykey" in store._expiries
 
@@ -134,13 +131,13 @@ async def test_replicate_expire(replica_server: tuple[Store, str]) -> None:
 async def test_unreachable_replica_doesnt_raise(caplog: pytest.LogCaptureFixture) -> None:
     """Test that a dead replica doesn't crash the primary's write path."""
     replicator = Replicator(["127.0.0.1:9999"], total_cluster_size=2)
-    
+
     # This should return immediately and not raise
     await replicator.propagate("SET", b"k", b"v")
-    
+
     # Let the background task run and timeout (timeout is 2.0s)
     await asyncio.sleep(2.2)
-    
+
     # We should have logged a warning about the unreachable replica
     assert any("Failed to replicate sequence" in record.message for record in caplog.records)
 
@@ -219,7 +216,9 @@ async def test_failed_quorum_never_cancels_live_send_or_reuses_sequence() -> Non
             )
             assert response == b"-ERR quorum not reached, write not applied\r\n"
             assert store.get(b"k%d" % i) is None
-            assert live_store.get(b"k%d" % i) == b"v%d" % i, "the in-flight send to the live replica completed"
+            assert live_store.get(b"k%d" % i) == b"v%d" % i, (
+                "the in-flight send to the live replica completed"
+            )
             assert replicator.last_sequence() == i, "an applied sequence is never reused"
     finally:
         await live_server.stop(grace=0)
@@ -276,8 +275,12 @@ async def test_quorum_mode_waits_while_async_returns_immediately() -> None:
         lambda replica_store: SlowReplicaServicer(replica_store, delay_seconds=0.15)
     )
 
-    async_replicator = Replicator([async_target], total_cluster_size=2, write_mode="async", write_timeout_seconds=0.5)
-    quorum_replicator = Replicator([quorum_target], total_cluster_size=2, write_mode="quorum", write_timeout_seconds=0.5)
+    async_replicator = Replicator(
+        [async_target], total_cluster_size=2, write_mode="async", write_timeout_seconds=0.5
+    )
+    quorum_replicator = Replicator(
+        [quorum_target], total_cluster_size=2, write_mode="quorum", write_timeout_seconds=0.5
+    )
 
     try:
         async_start = time.perf_counter()

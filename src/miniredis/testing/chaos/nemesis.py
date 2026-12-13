@@ -1,0 +1,162 @@
+"""Fault schedule and the nemesis that applies it.
+
+The schedule is a pure function of the seed, the node list, the duration and the
+enabled nemeses: the same arguments give the same faults at the same offsets. The
+outcome still differs between runs (thread timing, elections), and the target of
+``isolate-primary`` is whichever node is primary when the fault starts.
+
+Faults never overlap: each one is healed before the next starts, and the last is
+healed before the cool-down at the end of the run.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import IO, Any
+
+from miniredis.testing.chaos.compose import Topology
+from miniredis.testing.chaos.toxiproxy import Toxiproxy
+
+NEMESES = ("kill", "pause", "partition", "isolate-primary", "latency", "restart")
+WARMUP_S = 5.0
+COOLDOWN_S = 10.0
+
+
+@dataclass
+class Fault:
+    start_s: float  # offset from the start of the workload
+    end_s: float  # heal time (== start_s for an instant fault)
+    kind: str
+    targets: list[str] = field(default_factory=list)
+    params: dict[str, Any] = field(default_factory=dict)
+
+
+def schedule(seed: int, nodes: list[str], duration_s: float, nemeses: list[str]) -> list[Fault]:
+    rng = random.Random(seed)
+    faults: list[Fault] = []
+    t = WARMUP_S
+    while nemeses:
+        t += rng.uniform(3.0, 8.0)  # quiet period
+        kind = rng.choice(nemeses)
+        length = 0.0 if kind == "restart" else rng.uniform(5.0, 15.0)
+        if t + length > duration_s - COOLDOWN_S:
+            break
+        fault = Fault(round(t, 3), round(t + length, 3), kind)
+        if kind in ("kill", "pause", "restart"):
+            fault.targets = [rng.choice(nodes)]
+        elif kind == "partition":
+            shuffled = rng.sample(nodes, len(nodes))
+            minority = shuffled[: (len(nodes) - 1) // 2 or 1]
+            fault.targets = sorted(minority)
+            fault.params = {"minority": sorted(minority), "majority": sorted(set(nodes) - set(minority))}
+        elif kind == "latency":
+            latency = rng.choice([50, 100, 200, 400])
+            fault.params = {"latency_ms": latency, "jitter_ms": latency // 2}
+        faults.append(fault)
+        t += length
+    return faults
+
+
+async def docker(*args: str, check: bool = True) -> str:
+    proc = await asyncio.create_subprocess_exec(
+        "docker", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+    )
+    out, _ = await proc.communicate()
+    text = out.decode(errors="replace")
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"docker {' '.join(args)} failed ({proc.returncode}): {text.strip()}")
+    return text
+
+
+class Nemesis:
+    def __init__(
+        self,
+        topology: Topology,
+        toxiproxy: Toxiproxy,
+        timeline_path: Path,
+        current_primary: Callable[[], str | None],
+        clock: Callable[[], int] = time.monotonic_ns,
+    ) -> None:
+        self.topology = topology
+        self.toxiproxy = toxiproxy
+        self.current_primary = current_primary
+        self.clock = clock
+        self._timeline: IO[str] = open(timeline_path, "w", encoding="utf-8")  # noqa: SIM115  # closed in run()
+        self.events: list[dict[str, Any]] = []
+
+    def log(self, event: str, fault: Fault, **extra: Any) -> None:
+        entry = {"ts": self.clock(), "wall": time.time(), "event": event, **asdict(fault), **extra}
+        self.events.append(entry)
+        self._timeline.write(json.dumps(entry) + "\n")
+        self._timeline.flush()
+
+    async def run(self, faults: list[Fault], started_ns: int, stop: asyncio.Event) -> None:
+        try:
+            for fault in faults:
+                if not await self._sleep_until(started_ns, fault.start_s, stop):
+                    return
+                heal = await self._start(fault)
+                if fault.end_s > fault.start_s:
+                    await self._sleep_until(started_ns, fault.end_s, stop)
+                if heal is not None:
+                    await heal()
+                    self.log("heal", fault)
+        finally:
+            await self.heal_everything()
+            self._timeline.close()
+
+    async def _sleep_until(self, started_ns: int, offset_s: float, stop: asyncio.Event) -> bool:
+        delay = started_ns / 1e9 + offset_s - self.clock() / 1e9
+        if delay > 0:
+            try:
+                await asyncio.wait_for(stop.wait(), delay)
+            except TimeoutError:
+                return True
+        return not stop.is_set()
+
+    async def _start(self, fault: Fault) -> Callable[[], Awaitable[Any]] | None:
+        topo, proxy = self.topology, self.toxiproxy
+        if fault.kind == "isolate-primary":
+            primary = self.current_primary()
+            fault.targets = [primary] if primary else []
+        self.log("start", fault)
+        if fault.kind == "kill":
+            name = topo.container(fault.targets[0])
+            await docker("kill", name)
+            return lambda: docker("start", name)
+        if fault.kind == "pause":
+            name = topo.container(fault.targets[0])
+            await docker("pause", name)
+            return lambda: docker("unpause", name)
+        if fault.kind == "restart":
+            await docker("restart", "-t", "1", topo.container(fault.targets[0]))
+            return None
+        if fault.kind in ("partition", "isolate-primary"):
+            cut = set(fault.targets)
+            for a, b in topo.links():
+                if (a in cut) != (b in cut):
+                    await proxy.blackhole(topo.proxy_name(a, b))
+            return proxy.reset
+        if fault.kind == "latency":
+            attributes = {"latency": fault.params["latency_ms"], "jitter": fault.params["jitter_ms"]}
+            for a, b in topo.links():
+                await proxy.add_toxic(topo.proxy_name(a, b), "latency", "latency", attributes)
+            return proxy.reset
+        raise ValueError(f"unknown nemesis {fault.kind!r}")
+
+    async def heal_everything(self) -> None:
+        """Undo any fault still in place (also after an error or Ctrl-C)."""
+        await self.toxiproxy.reset()
+        for node in self.topology.nodes:
+            name = self.topology.container(node)
+            state = (await docker("inspect", "-f", "{{.State.Status}}", name, check=False)).strip()
+            if state == "paused":
+                await docker("unpause", name, check=False)
+            elif state in ("exited", "created"):
+                await docker("start", name, check=False)

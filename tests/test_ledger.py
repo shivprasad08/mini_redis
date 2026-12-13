@@ -179,10 +179,10 @@ async def test_replay_rebuilds_state_deletions_ttls_and_digest(tmp_path: Path) -
     ops = [
         (1, "SET", b"keep", b"v1", 0, 0),
         (2, "SET", b"gone", b"v2", 0, 0),
-        (3, "SET", b"short", b"v3", 5, 1_005_000),     # expires at t=1005
-        (4, "SET", b"long", b"v4", 100, 1_100_000),    # expires at t=1100
+        (3, "SET", b"short", b"v3", 5, 1_005_000),  # expires at t=1005
+        (4, "SET", b"long", b"v4", 100, 1_100_000),  # expires at t=1100
         (5, "DEL", b"gone", b"", 0, 0),
-        (6, "EXPIRE", b"keep", b"", 50, 1_050_000),    # keep now expires at t=1050
+        (6, "EXPIRE", b"keep", b"", 50, 1_050_000),  # keep now expires at t=1050
     ]
     for seq, op, key, value, ttl, deadline in ops:
         ledger.append_op(epoch=3, seq=seq, op=op, key=key, value=value, ttl_seconds=ttl, deadline_ms=deadline)
@@ -213,8 +213,12 @@ async def test_checkpoint_adopts_the_leader_head(tmp_path: Path) -> None:
 
     replica = await _open(tmp_path / "replica")
     replica.append_checkpoint(
-        epoch=4, seq=2, digest="d", adopt_head=leader.head_hash,
-        items=[(b"a", b"1", None), (b"b", b"2", None)], watermarks={},
+        epoch=4,
+        seq=2,
+        digest="d",
+        adopt_head=leader.head_hash,
+        items=[(b"a", b"1", None), (b"b", b"2", None)],
+        watermarks={},
     )
     assert replica.head_hash == leader.head_hash
     same_from_leader = leader.append_op(epoch=4, seq=3, op="SET", key=b"c", value=b"3")

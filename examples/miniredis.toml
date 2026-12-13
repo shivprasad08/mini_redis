@@ -1,0 +1,59 @@
+# mini-redis node configuration.
+#
+#   python -m miniredis.server --config examples/miniredis.toml
+#
+# Precedence, per setting:  CLI flag  >  MINIREDIS_<KEY> environment variable  >  this file  >  default.
+# Every key below is optional; the values shown are the defaults unless the comment says otherwise.
+# Unknown keys are rejected, so a typo fails at startup instead of being ignored.
+#
+# Environment variables use the key in upper case: MINIREDIS_PORT=7000, MINIREDIS_WRITE_MODE=quorum.
+# Booleans accept true/false, 1/0, yes/no, on/off. List items are separated by ";" (not ",",
+# because a peer descriptor contains commas):
+#
+#   MINIREDIS_PEERS="node-b,127.0.0.1:7381,127.0.0.1:7380;node-c,127.0.0.1:8381,127.0.0.1:8380"
+#
+# A list from a higher source replaces the lower one; lists are never merged.
+
+# ── identity and addresses ────────────────────────────────────────────────────
+# node_id = "node-a"            # stable identifier; default: host:grpc-port   (--node-id)
+host = "127.0.0.1"              # TCP bind address for clients                 (--host)
+port = 6380                     # client (RESP) port                            (--port)
+grpc_port = 6381                # peer gRPC port                                (--grpc-port)
+# advertise_host = "node-a"     # host other members use to reach this node     (--advertise-host)
+                                # default: host, or the hostname when binding 0.0.0.0
+
+# ── cluster membership ────────────────────────────────────────────────────────
+role = "primary"                # bootstrap hint: "primary" may initialize a new cluster; on restart the
+                                # node follows the current leader instead            (--role)
+# One entry per other member: "node_id,grpc_host:grpc_port,tcp_host:tcp_port"          (--peer, repeatable)
+peers = []
+replica_of = []                 # replica gRPC targets "host:port" (used by a configured primary) (--replica-of)
+# primary_address = "127.0.0.1:6381"   # replicas: the primary's gRPC address          (--primary-address)
+# primary_node_id = "node-a"           # replicas: the primary's node id              (--primary-node-id)
+# Joining a running cluster instead of configuring peers: give seeds and no peers.
+seeds = []                      # gRPC "host:port" of running members                 (--seed, repeatable)
+gossip_interval_ms = 1000       # SWIM probe interval                                 (--gossip-interval-ms)
+suspicion_timeout_ms = 5000     # SUSPECT -> DEAD after this long                     (--suspicion-timeout-ms)
+
+# ── replication and algorithms ────────────────────────────────────────────────
+write_mode = "async"            # "async" (fire-and-forget) or "quorum"               (--write-mode)
+election_algo = "bully"         # "bully" or "ring"                                   (--election-algo)
+mutex_algo = "ricart-agrawala"  # "ricart-agrawala" or "centralized"                  (--mutex-algo)
+txn_timeout_ms = 2000           # 2PC: every participant must vote within this time   (--txn-timeout-ms)
+snapshot_timeout_ms = 5000      # Chandy-Lamport SNAPSHOT completion deadline         (--snapshot-timeout-ms)
+
+# ── persistence (write-ahead ledger) ──────────────────────────────────────────
+persistence = true              # false = in memory only                              (--no-persistence)
+# data_dir = "data/node-a"      # default: ./data/<node_id>, or ./data/<host>_<grpc_port>   (--data-dir)
+                                # must not be shared between nodes
+fsync_policy = "always"         # "always" | "batch" | "interval"                     (--fsync)
+# fsync_interval_ms = 2         # batch: group-commit window (default 2);
+                                # interval: fsync period (default 1000)               (--fsync-interval-ms)
+
+# ── teaching and demo knobs ───────────────────────────────────────────────────
+lab_mode = true                 # teaching mechanisms (RA locks, SNAPSHOT, time sync, ring,  (--lab-mode /
+                                # skew, latency, Lamport logs); false needs bully, no skew   --no-lab-mode)
+                                # and no latency -- see the README "Lab mode" section
+simulate_latency_ms = 0.0       # artificial one-way latency per replication RPC (>= 0)  (--simulate-latency-ms)
+clock_skew_ms = 0.0             # simulated wall-clock skew of this node              (--clock-skew-ms)
+enable_debug_commands = false   # allow DEBUG CORRUPT/DROP (demo of anti-entropy repair) (--enable-debug-commands)
