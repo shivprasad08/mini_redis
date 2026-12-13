@@ -370,7 +370,13 @@ class LocalCluster:
                 or len(conflicts) < len(errors)
                 or not all(self._can_move(nid) for nid in conflicts)
             ):
-                raise next(iter(errors.values()))
+                error = next(iter(errors.values()))
+                error.add_note(
+                    f"LocalCluster.start gave up on attempt {attempt}/{PORT_ATTEMPTS}: "
+                    f"errors={ {nid: repr(e) for nid, e in errors.items()} }, conflicts={conflicts}, "
+                    f"movable={ {nid: self._can_move(nid) for nid in conflicts} }"
+                )
+                raise error
             for nid in conflicts:
                 self._move_to_new_ports(nid)
         if self._monitor is None:
