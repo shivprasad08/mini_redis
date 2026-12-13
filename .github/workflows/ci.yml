@@ -102,7 +102,7 @@ jobs:
       - name: Upload coverage
         # Also after test failures, so one flaky test doesn't block the upload.
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' && matrix.python == '3.12' }}
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           files: coverage.xml
           token: ${{ secrets.CODECOV_TOKEN }}
