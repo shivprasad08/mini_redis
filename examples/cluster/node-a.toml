@@ -1,0 +1,14 @@
+# 3-node local cluster, node-a: the bootstrap primary. Same topology as docker-compose.yml,
+# on one machine (client ports 7380/8380/9380, gRPC ports 7381/8381/9381).
+#   python -m miniredis.server --config examples/cluster/node-a.toml
+node_id = "node-a"
+host = "127.0.0.1"
+port = 7380
+grpc_port = 7381
+role = "primary"
+replica_of = ["127.0.0.1:8381", "127.0.0.1:9381"]
+peers = [
+  "node-b,127.0.0.1:8381,127.0.0.1:8380",
+  "node-c,127.0.0.1:9381,127.0.0.1:9380",
+]
+data_dir = "data/node-a"

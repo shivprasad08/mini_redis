@@ -166,6 +166,34 @@ python -m miniredis.server --role replica --port 6382 --grpc-port 7382 --node-id
 python -m miniredis.server --role primary --port 6380 --grpc-port 7380 --node-id node-a --replica-of 127.0.0.1:7381 --replica-of 127.0.0.1:7382 --peer node-b,127.0.0.1:7381,127.0.0.1:6381 --peer node-c,127.0.0.1:7382,127.0.0.1:6382
 ```
 
+### Configuration files and environment variables
+
+Every flag can also come from a TOML file (`--config path`) or an environment variable named
+`MINIREDIS_<KEY>`, where the key is the setting's name in upper case (`--write-mode` → `write_mode` →
+`MINIREDIS_WRITE_MODE`). Per setting, the first source that sets it wins:
+
+**CLI flag > `MINIREDIS_<KEY>` environment variable > `--config` TOML file > built-in default**
+
+```bash
+python -m miniredis.server --config examples/cluster/node-a.toml                 # whole node from a file
+MINIREDIS_WRITE_MODE=quorum python -m miniredis.server --config examples/cluster/node-a.toml
+python -m miniredis.server --config examples/cluster/node-a.toml --port 7390     # the flag wins
+```
+
+- [`examples/miniredis.toml`](examples/miniredis.toml) documents every key with its default;
+  [`examples/cluster/`](examples/cluster/) is the three-node cluster above as files.
+- Keys use the TOML names (`peers`, `seeds`, `replica_of`, `fsync_policy`, `persistence = false` for
+  `--no-persistence`). Unknown keys and invalid values (wrong type, a value outside the choices,
+  negative latency) stop the node at startup with a message naming the file and key or the variable.
+- List settings are replaced, never merged, by a higher source. In environment variables their items
+  are separated by **`;`**, because a peer descriptor already contains commas:
+
+  ```bash
+  MINIREDIS_PEERS="node-b,127.0.0.1:7381,127.0.0.1:6381;node-c,127.0.0.1:7382,127.0.0.1:6382"
+  ```
+- Booleans in the environment accept `true/false`, `1/0`, `yes/no`, `on/off`. Other `MINIREDIS_*`
+  variables (such as `MINIREDIS_DOCKER_TESTS`) are ignored.
+
 ---
 
 ## Running Tests

@@ -29,15 +29,14 @@ Connection lifecycle
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import logging
-import math
-import os
 from collections.abc import Awaitable, Callable
 
+from miniredis.config import finite_float as finite_float  # re-exported: tests and scripts import it here
+from miniredis.config import load_config
+from miniredis.config import non_negative_finite_float as non_negative_finite_float  # re-exported
 from miniredis.dispatcher import Dispatcher, pubsub_message_framer
-from miniredis.election.election import PeerEndpoint
 from miniredis.protocol import (
     Command,
     CommandParser,
@@ -60,27 +59,6 @@ that Module 3 (dispatcher) will replace."""
 
 DisconnectHandler = Callable[[asyncio.StreamWriter], None]
 """Signature for the function called when a client connection closes."""
-
-
-def non_negative_finite_float(value: str) -> float:
-    """Parse CLI float options that represent milliseconds."""
-    try:
-        parsed = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("value must be a number") from exc
-    if not math.isfinite(parsed) or parsed < 0:
-        raise argparse.ArgumentTypeError("value must be finite and non-negative")
-    return parsed
-
-
-def finite_float(value: str) -> float:
-    try:
-        parsed = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("value must be a number") from exc
-    if not math.isfinite(parsed):
-        raise argparse.ArgumentTypeError("value must be finite")
-    return parsed
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -240,182 +218,19 @@ async def run_server(
 
 def main() -> None:
     """Start the mini-redis server and block until Ctrl+C."""
-    parser = argparse.ArgumentParser(description="mini-redis node")
-    parser.add_argument("--host", type=str, default="127.0.0.1", help="TCP bind address")
-    parser.add_argument("--port", type=int, default=6380, help="TCP bind port")
-    parser.add_argument("--grpc-port", type=int, default=6381, help="gRPC bind port")
-    parser.add_argument(
-        "--role",
-        type=str,
-        choices=["primary", "replica"],
-        default="primary",
-        help=(
-            "Bootstrap hint: 'primary' may initialize a brand-new cluster. On restart the node "
-            "discovers and follows the current leader instead of trusting this flag."
-        ),
-    )
-    parser.add_argument("--replica-of", action="append", default=[], help="Replica gRPC targets (host:port)")
-    parser.add_argument(
-        "--node-id", type=str, default=None, help="Stable node identifier (defaults to host:grpc-port)"
-    )
-    parser.add_argument(
-        "--primary-address", type=str, default=None, help="Primary gRPC address monitored by replicas"
-    )
-    parser.add_argument(
-        "--primary-node-id",
-        type=str,
-        default=None,
-        help="Stable id of the primary node monitored by replicas",
-    )
-    parser.add_argument(
-        "--peer",
-        action="append",
-        default=[],
-        help="Known peer in the form node_id,grpc_host:grpc_port,tcp_host:tcp_port",
-    )
-    parser.add_argument(
-        "--write-mode",
-        type=str,
-        choices=["async", "quorum"],
-        default="async",
-        help="Primary write mode: fire-and-forget or quorum",
-    )
-    parser.add_argument(
-        "--simulate-latency-ms",
-        type=non_negative_finite_float,
-        default=0.0,
-        help="Per-replication-RPC artificial one-way latency in milliseconds",
-    )
-    parser.add_argument(
-        "--clock-skew-ms",
-        type=finite_float,
-        default=0.0,
-        help="Simulated physical wall-clock skew for this node in milliseconds",
-    )
-    parser.add_argument(
-        "--mutex-algo",
-        type=str,
-        choices=["ricart-agrawala", "centralized"],
-        default="ricart-agrawala",
-        help="Distributed mutual exclusion algorithm: ricart-agrawala or centralized",
-    )
-    parser.add_argument(
-        "--election-algo",
-        type=str,
-        choices=["bully", "ring"],
-        default="bully",
-        help="Distributed leader election algorithm: bully or ring (M18)",
-    )
-    parser.add_argument(
-        "--data-dir",
-        type=str,
-        default=None,
-        help="M20 ledger directory for this node (default: ./data/<node-id>); must not be shared between nodes",
-    )
-    parser.add_argument(
-        "--no-persistence",
-        action="store_true",
-        help="Disable the M20 ledger and keep data in memory only (pre-M20 behaviour)",
-    )
-    parser.add_argument(
-        "--fsync",
-        type=str,
-        choices=["always", "batch", "interval"],
-        default="always",
-        help="M20 durability policy: always (fsync before ack), batch (group fsync before ack), "
-        "interval (ack after OS write, background fsync)",
-    )
-    parser.add_argument(
-        "--fsync-interval-ms",
-        type=int,
-        default=None,
-        help="Group-commit window for 'batch' (default 2) or fsync period for 'interval' (default 1000)",
-    )
-    parser.add_argument(
-        "--seed",
-        action="append",
-        default=[],
-        help="gRPC address (host:port) of a running member; with no --peer the node joins as a learner and is then promoted to voter",
-    )
-    parser.add_argument("--gossip-interval-ms", type=int, default=1000, help="SWIM gossip probe interval")
-    parser.add_argument(
-        "--suspicion-timeout-ms", type=int, default=5000, help="SUSPECT -> DEAD after this long"
-    )
-    parser.add_argument(
-        "--enable-debug-commands",
-        action="store_true",
-        help="demo only: allow DEBUG CORRUPT/DROP, which change this node's store without replication or a ledger record",
-    )
-    parser.add_argument(
-        "--txn-timeout-ms",
-        type=int,
-        default=2000,
-        help="2PC: every participant must vote within this time, otherwise the transaction aborts",
-    )
-    parser.add_argument(
-        "--advertise-host",
-        type=str,
-        default=None,
-        help="host other members use to reach this node (default: --host, or the hostname when binding 0.0.0.0)",
-    )
-    parser.add_argument(
-        "--snapshot-timeout-ms",
-        type=int,
-        default=5000,
-        help="M17 SNAPSHOT completion deadline",
-    )
-
-    args = parser.parse_args()
+    # CLI flag > MINIREDIS_<FIELD> environment variable > --config TOML > default.
+    config = load_config()
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
-    def _parse_peer(descriptor: str) -> PeerEndpoint:
-        try:
-            node_id, grpc_address, tcp_address = descriptor.split(",", 2)
-        except ValueError as exc:
-            raise ValueError("--peer must use node_id,grpc_host:grpc_port,tcp_host:tcp_port") from exc
-        return PeerEndpoint(node_id=node_id, grpc_address=grpc_address, tcp_address=tcp_address)
-
     async def _run() -> None:
         # Local import: node.py imports run_server from this module.
-        from miniredis.node import MiniRedisNode, NodeConfig
+        from miniredis.node import MiniRedisNode
 
-        node = MiniRedisNode(
-            NodeConfig(
-                node_id=args.node_id,
-                host=args.host,
-                port=args.port,
-                grpc_port=args.grpc_port,
-                role=args.role,
-                replica_of=list(args.replica_of),
-                primary_address=args.primary_address,
-                primary_node_id=args.primary_node_id,
-                peers={peer.node_id: peer for peer in (_parse_peer(d) for d in args.peer)},
-                write_mode=args.write_mode,
-                simulate_latency_ms=args.simulate_latency_ms,
-                clock_skew_ms=args.clock_skew_ms,
-                mutex_algo=args.mutex_algo,
-                election_algo=args.election_algo,
-                data_dir=None
-                if args.no_persistence
-                else (
-                    args.data_dir
-                    or os.path.join("data", args.node_id or f"{args.host}_{args.grpc_port}".replace(":", "_"))
-                ),
-                fsync_policy=args.fsync,
-                fsync_interval_ms=args.fsync_interval_ms,
-                snapshot_timeout_ms=args.snapshot_timeout_ms,
-                seeds=list(args.seed),
-                gossip_interval_ms=args.gossip_interval_ms,
-                suspicion_timeout_ms=args.suspicion_timeout_ms,
-                advertise_host=args.advertise_host,
-                txn_timeout_ms=args.txn_timeout_ms,
-                enable_debug_commands=args.enable_debug_commands,
-            )
-        )
+        node = MiniRedisNode(config)
         await node.start()
         try:
             await node.serve_forever()
