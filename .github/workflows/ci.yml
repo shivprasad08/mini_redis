@@ -71,6 +71,8 @@ jobs:
         run: pip install -e ".[dev]"
       # Reports go to $RUNNER_TEMP so the clean-tree check below stays meaningful.
       - name: Test
+        env:
+          HYPOTHESIS_PROFILE: ci  # tests/property/conftest.py: derandomized, more examples
         run: >-
           pytest --cov=miniredis --cov-report=xml --durations=25
           --junitxml="$RUNNER_TEMP/junit.xml"

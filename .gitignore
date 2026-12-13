@@ -53,3 +53,6 @@ artifacts/
 
 # Local benchmark output (scripts/merkle_benchmark.py --out ...); docs/merkle_results.md is the committed result
 docs/merkle_results_latest.md
+
+# Hypothesis example database
+.hypothesis/
