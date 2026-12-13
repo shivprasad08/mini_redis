@@ -14,6 +14,7 @@ a single event loop".)
 
 from __future__ import annotations
 
+import faulthandler
 import re
 import signal
 import socket
@@ -64,6 +65,23 @@ def pytest_configure(config: pytest.Config) -> None:
     """
     if getattr(config.option, "timeout_method", None) is None and not config.getini("timeout_method"):
         config.option.timeout_method = "signal" if hasattr(signal, "SIGALRM") else "thread"
+
+
+#: Seconds the process may take to exit after the session ends.
+EXIT_DEADLINE_SECONDS = 60
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Turn a hang after the tests into a failure with stacks.
+
+    Once seen locally: every test passed, then the process never exited and
+    pytest-timeout (which covers only the tests) never fired. If the process
+    is still alive EXIT_DEADLINE_SECONDS after the session, faulthandler
+    dumps every thread's stack to stderr and exits with status 1. Its
+    watchdog is a C thread, so it fires even if a hang holds the GIL.
+    """
+    faulthandler.dump_traceback_later(EXIT_DEADLINE_SECONDS, exit=True)
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
