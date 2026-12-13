@@ -3,6 +3,11 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Packaging / build output
+*.egg-info/
+dist/
+build/
+
 # Environments
 .env
 .venv
@@ -12,18 +17,22 @@ ENV/
 env.bak/
 venv.bak/
 
-# gRPC generated code
+# Test, coverage and tool caches
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime logs (local node runs write <name>.log / <name>.err.log)
+*.log
+
+# gRPC generated code (produced by the setuptools build hook / scripts/gen_proto.py)
 *_pb2.py
 *_pb2.pyi
 *_pb2_grpc.py
-
-# Terraform local state and generated artifacts
-**/.terraform/
-*.tfstate
-*.tfstate.*
-*.tfplan
-infra/aws/terraform.tfvars
-infra/aws/terraform.tfvars.json
 
 # Terraform local state and generated artifacts
 **/.terraform/
@@ -38,3 +47,6 @@ tfplan
 
 # M20 runtime ledgers (local runs default to ./data/<node-id>)
 data/
+
+# P3 chaos / history output
+artifacts/
