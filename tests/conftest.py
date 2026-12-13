@@ -14,14 +14,20 @@ a single event loop".)
 
 from __future__ import annotations
 
+import asyncio
 import faulthandler
+import gc
 import os
 import re
 import signal
 import socket
+import time
+from collections.abc import AsyncIterator
 from typing import Any
 
+import grpc
 import pytest
+import pytest_asyncio
 from pytest_asyncio import is_async_test
 
 
@@ -84,6 +90,44 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     watchdog is a C thread, so it fires even if a hang holds the GIL.
     """
     faulthandler.dump_traceback_later(EXIT_DEADLINE_SECONDS, exit=True)
+
+
+def _live_grpc_objects() -> tuple[list[Any], list[Any], int]:
+    """Live aio channels, aio servers and in-flight gRPC batch callbacks."""
+    channels, servers, batches = [], [], 0
+    for obj in gc.get_objects():
+        if isinstance(obj, grpc.aio.Channel):
+            channels.append(obj)
+        elif isinstance(obj, grpc.aio.Server):
+            servers.append(obj)
+        elif type(obj).__name__ == "CallbackWrapper" and type(obj).__module__.startswith("grpc"):
+            batches += 1
+    return channels, servers, batches
+
+
+@pytest_asyncio.fixture(scope="session", loop_scope="session", autouse=True)
+async def _drain_grpc_before_exit() -> AsyncIterator[None]:
+    """Settle gRPC while the session loop still runs (item (l), baseline_report.md).
+
+    Node.stop() cancels an in-flight peer RPC (links.py:177) and closes the
+    channel without waiting for the cancelled batch's completion. If the loop
+    ends with that completion undelivered, the final gc runs gRPC's shutdown,
+    which joins the poller thread and hangs the exit. The product fix is the
+    first item after P3; until then, close what is left and let the poller
+    deliver pending completions before the loop goes away.
+    """
+    yield
+    deadline = time.monotonic() + 5.0
+    while True:
+        gc.collect()
+        channels, servers, batches = _live_grpc_objects()
+        for server in servers:
+            await server.stop(grace=0)
+        for channel in channels:
+            await channel.close()
+        if not (channels or servers or batches) or time.monotonic() > deadline:
+            return
+        await asyncio.sleep(0.05)
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
