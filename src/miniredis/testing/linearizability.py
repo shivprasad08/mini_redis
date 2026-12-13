@@ -13,8 +13,9 @@ Operation results:
   may carry the number of keys it removed (``output``, checked only with
   ``check_del_output``: lost deletes still show up through reads).
 * ``fail``    the server said the operation was not applied: it is dropped.
-  ``quorum_error_as="unknown"`` instead treats ``-ERR quorum not reached`` as
-  ``unknown`` (to show both views of a write a replica may have kept).
+  ``quorum_error_as="unknown"`` instead treats a quorum failure (``-ERR quorum not
+  reached``, ``-READONLY quorum write failed``) as ``unknown``, to show both views
+  of a write a replica may have kept.
 * ``unknown`` timeout or lost connection: it may take effect at any point after
   its invocation, or never. It is given an infinite return time; for a register,
   "never" is the same as "after everything else", since nothing observes it.
@@ -42,7 +43,8 @@ from typing import Any
 
 INF = math.inf
 OK, FAIL, UNKNOWN = "ok", "fail", "unknown"
-QUORUM_ERROR = "quorum not reached"
+# Replies to a write the primary could not replicate to a quorum.
+QUORUM_ERRORS = ("quorum not reached", "quorum write failed")
 
 
 class _Wild:
@@ -114,6 +116,10 @@ def _step(state: Any, op: Operation) -> tuple[bool, Any]:
     return state == op.value, state
 
 
+def _quorum_error(op: Operation) -> bool:
+    return any(marker in op.error for marker in QUORUM_ERRORS)
+
+
 def prepare(
     ops: Iterable[Operation], quorum_error_as: str = FAIL, check_del_output: bool = False
 ) -> list[Operation]:
@@ -123,7 +129,7 @@ def prepare(
     for op in ops:
         if op.op == "del" and not check_del_output and op.output is not None:
             op = replace(op, output=None)
-        if op.result == FAIL and quorum_error_as == UNKNOWN and QUORUM_ERROR in op.error and op.op != "get":
+        if op.result == FAIL and quorum_error_as == UNKNOWN and _quorum_error(op) and op.op != "get":
             op = replace(op, result=UNKNOWN, complete_ts=INF, output=None)
         if op.result == FAIL or (op.result == UNKNOWN and op.op == "get"):
             continue

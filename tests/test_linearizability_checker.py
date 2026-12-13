@@ -105,6 +105,8 @@ def test_failed_writes_did_not_happen() -> None:
     assert status(failed, op("get", "1", 2, 3)) == "violation"
     # The other view of item (a): a quorum error leaves the outcome unknown.
     assert status(failed, op("get", "1", 2, 3), quorum_error_as="unknown") == "linearizable"
+    fenced = op("set", "1", 0, 1, result="fail", error="READONLY quorum write failed: minority")
+    assert status(fenced, op("get", "1", 2, 3), quorum_error_as="unknown") == "linearizable"
     other = op("set", "1", 0, 1, result="fail", error="ERR node is not primary")
     assert status(other, op("get", "1", 2, 3), quorum_error_as="unknown") == "violation"
 
