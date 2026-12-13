@@ -32,8 +32,6 @@ from __future__ import annotations
 
 import bisect
 import hashlib
-from typing import Optional
-
 
 # Number of virtual-node positions per physical node on the ring.
 VIRTUAL_NODES_PER_PHYSICAL: int = 150
@@ -83,7 +81,7 @@ class ConsistentHashRing:
         self._nodes.add(node_id)
 
         for i in range(VIRTUAL_NODES_PER_PHYSICAL):
-            vnode_key = f"{node_id}#{i}".encode("utf-8")
+            vnode_key = f"{node_id}#{i}".encode()
             pos = _hash_key(vnode_key)
             # Insert into sorted position.
             bisect.insort(self._ring, (pos, node_id))
@@ -94,11 +92,9 @@ class ConsistentHashRing:
             return
 
         self._nodes.discard(node_id)
-        self._ring = [
-            (pos, nid) for pos, nid in self._ring if nid != node_id
-        ]
+        self._ring = [(pos, nid) for pos, nid in self._ring if nid != node_id]
 
-    def get_node(self, key: bytes | str) -> Optional[str]:
+    def get_node(self, key: bytes | str) -> str | None:
         """Return the physical node responsible for *key*.
 
         Walks clockwise from the key's hash position to the nearest

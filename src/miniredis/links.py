@@ -27,8 +27,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional
+from typing import Any
 
 from miniredis.peer_channel import open_peer_channel
 from miniredis.replication.proto import replication_pb2_grpc
@@ -48,7 +49,7 @@ class _Outbound:
     request: Any
     timeout_seconds: float
     delay_seconds: float
-    future: "asyncio.Future[Any]"
+    future: asyncio.Future[Any]
 
 
 class PeerLink:
@@ -60,7 +61,7 @@ class PeerLink:
         peer_id: str,
         address: str,
         incarnation: str,
-        rpc_filter: Optional[RpcFilter] = None,
+        rpc_filter: RpcFilter | None = None,
     ) -> None:
         self.sender_id = sender_id
         self.peer_id = peer_id
@@ -69,8 +70,8 @@ class PeerLink:
         self._rpc_filter = rpc_filter
         self._channel = open_peer_channel(address)
         self._stub = replication_pb2_grpc.ReplicationServiceStub(self._channel)
-        self._queue: asyncio.Queue[Optional[_Outbound]] = asyncio.Queue(maxsize=MAX_LINK_BACKLOG)
-        self._task: Optional[asyncio.Task[None]] = None
+        self._queue: asyncio.Queue[_Outbound | None] = asyncio.Queue(maxsize=MAX_LINK_BACKLOG)
+        self._task: asyncio.Task[None] | None = None
         self._next_seq = 0
         self._closed = False
         self._healthy = True  # outcome of the last send
@@ -95,7 +96,7 @@ class PeerLink:
             self._progress.clear()
             try:
                 await asyncio.wait_for(self._progress.wait(), remaining)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 return
 
     @property
@@ -108,7 +109,7 @@ class PeerLink:
         request: Any,
         timeout_seconds: float = 2.0,
         delay_seconds: float = 0.0,
-    ) -> "asyncio.Future[Any]":
+    ) -> asyncio.Future[Any]:
         """Queue *request* behind everything submitted earlier; returns its response future.
 
         Enqueueing is synchronous, so callers that submit while holding a lock
@@ -194,7 +195,7 @@ class LinkManager:
         self,
         node_id: str,
         peers: Mapping[str, Any],
-        rpc_filter: Optional[RpcFilter] = None,
+        rpc_filter: RpcFilter | None = None,
     ) -> None:
         self.node_id = node_id
         # A fresh incarnation per process start resets receivers' ordering state.
@@ -206,7 +207,7 @@ class LinkManager:
             if peer_id != node_id
         }
 
-    def ensure(self, peer_id: str, address: str, rpc_filter: Optional[RpcFilter] = None) -> PeerLink:
+    def ensure(self, peer_id: str, address: str, rpc_filter: RpcFilter | None = None) -> PeerLink:
         """Add a link for a member that joined (membership change)."""
         link = self._by_peer.get(peer_id)
         if link is None or link.address != address:
@@ -214,10 +215,10 @@ class LinkManager:
             self._by_peer[peer_id] = link
         return link
 
-    def get(self, peer_id: str) -> Optional[PeerLink]:
+    def get(self, peer_id: str) -> PeerLink | None:
         return self._by_peer.get(peer_id)
 
-    def for_address(self, address: str) -> Optional[PeerLink]:
+    def for_address(self, address: str) -> PeerLink | None:
         for link in self._by_peer.values():
             if link.address == address:
                 return link

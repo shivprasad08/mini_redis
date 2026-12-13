@@ -7,10 +7,7 @@ no monkey-patching of ``time.monotonic`` required.
 
 from __future__ import annotations
 
-import pytest
-
 from miniredis.storage import Store
-
 
 # ──────────────────────────────────────────────────────────────────────
 # Helpers

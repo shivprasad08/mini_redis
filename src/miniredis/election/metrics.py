@@ -5,28 +5,28 @@ Election message metrics instrumentation for FA-2 M18.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict
+from typing import Any
 
 
 @dataclass
 class ElectionMetrics:
     """Detailed message and timing metrics for a single election execution."""
 
-    algorithm: str                      # "bully" or "ring"
+    algorithm: str  # "bully" or "ring"
     election_id: str
     initiator_id: str
     elected_leader: str
     epoch: int
     duration_seconds: float
-    initiation_messages: int            # Initial trigger/broadcast messages
-    candidate_messages: int             # Forwarded votes / candidate exchanges
-    coordinator_messages: int           # Victory announcements
-    retry_or_skip_messages: int         # Fault-tolerant skip/retry attempts
-    total_messages: int                 # Sum of all election protocol messages
-    participating_nodes: int            # Number of responding active nodes
-    unavailable_nodes: int              # Number of dead/unreachable nodes encountered
+    initiation_messages: int  # Initial trigger/broadcast messages
+    candidate_messages: int  # Forwarded votes / candidate exchanges
+    coordinator_messages: int  # Victory announcements
+    retry_or_skip_messages: int  # Fault-tolerant skip/retry attempts
+    total_messages: int  # Sum of all election protocol messages
+    participating_nodes: int  # Number of responding active nodes
+    unavailable_nodes: int  # Number of dead/unreachable nodes encountered
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "algorithm": self.algorithm,
             "election_id": self.election_id,

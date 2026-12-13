@@ -6,21 +6,20 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Optional
 
 import grpc
 import pytest
 
-from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.cluster import WriteAdmissionGate
+from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.election.election import BullyElection, PeerEndpoint
 from miniredis.election.proto import election_pb2_grpc
 from miniredis.health.heartbeat import FailureDetector, HealthServicer
 from miniredis.health.proto import health_pb2_grpc
 from miniredis.protocol import encode_array, encode_bulk_string
 from miniredis.pubsub import PubSub
-from miniredis.replication.replicator import ReplicaServicer
 from miniredis.replication.proto import replication_pb2_grpc
+from miniredis.replication.replicator import ReplicaServicer
 from miniredis.server import run_server
 from miniredis.storage import Store
 from tests.conftest import free_topology
@@ -41,7 +40,7 @@ class NodeHandle:
     election: BullyElection
     grpc_server: grpc.aio.Server
     tcp_server: asyncio.AbstractServer
-    failure_detector: Optional[FailureDetector] = None
+    failure_detector: FailureDetector | None = None
     background_tasks: list[asyncio.Task] = field(default_factory=list)
 
     async def stop(self) -> None:
@@ -115,9 +114,7 @@ async def _start_node(
     health_pb2_grpc.add_HealthServiceServicer_to_server(
         HealthServicer(node_id=node_id, role=role), grpc_server
     )
-    replication_pb2_grpc.add_ReplicationServiceServicer_to_server(
-        ReplicaServicer(store), grpc_server
-    )
+    replication_pb2_grpc.add_ReplicationServiceServicer_to_server(ReplicaServicer(store), grpc_server)
     election_pb2_grpc.add_ElectionServiceServicer_to_server(election.servicer, grpc_server)
 
     grpc_host, grpc_port_text = grpc_address.split(":", 1)
@@ -134,7 +131,7 @@ async def _start_node(
         on_disconnect=dispatcher.handle_disconnect,
     )
 
-    failure_detector: Optional[FailureDetector] = None
+    failure_detector: FailureDetector | None = None
     if role == "replica" and enable_detector:
         if primary_node_id is None or primary_grpc_address is None:
             raise ValueError("replica nodes need primary ids and addresses when the detector is enabled")
@@ -149,7 +146,7 @@ async def _start_node(
         )
         election.attach_failure_detector(failure_detector)
 
-        #background_tasks: list[asyncio.Task] = []
+        # background_tasks: list[asyncio.Task] = []
 
         def _on_state_change(_: str, __: str, new_state: str) -> None:
             if new_state == "dead":
@@ -179,11 +176,13 @@ async def _start_node(
 
 @pytest.mark.asyncio
 async def test_primary_death_triggers_highest_priority_replacement() -> None:
-    topology = free_topology({
-        "node-a": ("127.0.0.1:41001", "127.0.0.1:31001"),
-        "node-b": ("127.0.0.1:41002", "127.0.0.1:31002"),
-        "node-c": ("127.0.0.1:41003", "127.0.0.1:31003"),
-    })
+    topology = free_topology(
+        {
+            "node-a": ("127.0.0.1:41001", "127.0.0.1:31001"),
+            "node-b": ("127.0.0.1:41002", "127.0.0.1:31002"),
+            "node-c": ("127.0.0.1:41003", "127.0.0.1:31003"),
+        }
+    )
     peers = _peer_map(topology)
 
     primary = await _start_node(
@@ -241,11 +240,13 @@ async def test_primary_death_triggers_highest_priority_replacement() -> None:
 
 @pytest.mark.asyncio
 async def test_concurrent_elections_converge_on_one_winner() -> None:
-    topology = free_topology({
-        "node-a": ("127.0.0.1:42001", "127.0.0.1:46001"),
-        "node-b": ("127.0.0.1:42002", "127.0.0.1:46002"),
-        "node-c": ("127.0.0.1:42003", "127.0.0.1:46003"),
-    })
+    topology = free_topology(
+        {
+            "node-a": ("127.0.0.1:42001", "127.0.0.1:46001"),
+            "node-b": ("127.0.0.1:42002", "127.0.0.1:46002"),
+            "node-c": ("127.0.0.1:42003", "127.0.0.1:46003"),
+        }
+    )
     peers = _peer_map(topology)
 
     primary = await _start_node(
@@ -297,12 +298,14 @@ async def test_concurrent_elections_converge_on_one_winner() -> None:
 
 @pytest.mark.asyncio
 async def test_late_rejoin_does_not_self_promote_from_stale_state() -> None:
-    topology = free_topology({
-        "node-a": ("127.0.0.1:43001", "127.0.0.1:47001"),
-        "node-b": ("127.0.0.1:43002", "127.0.0.1:47002"),
-        "node-c": ("127.0.0.1:43003", "127.0.0.1:47003"),
-        "node-d": ("127.0.0.1:43004", "127.0.0.1:47004"),
-    })
+    topology = free_topology(
+        {
+            "node-a": ("127.0.0.1:43001", "127.0.0.1:47001"),
+            "node-b": ("127.0.0.1:43002", "127.0.0.1:47002"),
+            "node-c": ("127.0.0.1:43003", "127.0.0.1:47003"),
+            "node-d": ("127.0.0.1:43004", "127.0.0.1:47004"),
+        }
+    )
     # node-d hasn't joined the cluster yet at election time — only a/b/c
     # form the real cluster whose majority math must be satisfied.
     core_topology = {k: v for k, v in topology.items() if k != "node-d"}

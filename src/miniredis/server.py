@@ -34,19 +34,18 @@ import asyncio
 import logging
 import math
 import os
-from typing import Awaitable, Callable, Optional
+from collections.abc import Awaitable, Callable
 
 from miniredis.dispatcher import Dispatcher, pubsub_message_framer
+from miniredis.election.election import PeerEndpoint
 from miniredis.protocol import (
     Command,
     CommandParser,
     ProtocolError,
     encode_error,
-    encode_simple_string,
 )
-from miniredis.election.election import PeerEndpoint
-from miniredis.storage import Store
 from miniredis.pubsub import PubSub
+from miniredis.storage import Store
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +87,7 @@ def finite_float(value: str) -> float:
 # Default command handler factory
 # ──────────────────────────────────────────────────────────────────────
 
+
 def _make_default_handler() -> tuple[CommandHandler, DisconnectHandler]:
     """Create a :class:`Dispatcher` backed by a fresh :class:`Store`
     and :class:`PubSub`, returning its ``handle_command`` and
@@ -111,7 +111,7 @@ async def handle_connection(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     handler: CommandHandler,
-    on_disconnect: Optional[DisconnectHandler] = None,
+    on_disconnect: DisconnectHandler | None = None,
 ) -> None:
     """Drive a single client connection to completion.
 
@@ -184,11 +184,12 @@ async def handle_connection(
 # Server lifecycle
 # ──────────────────────────────────────────────────────────────────────
 
+
 async def run_server(
     host: str = "127.0.0.1",
     port: int = 6380,
-    handler: Optional[CommandHandler] = None,
-    on_disconnect: Optional[DisconnectHandler] = None,
+    handler: CommandHandler | None = None,
+    on_disconnect: DisconnectHandler | None = None,
 ) -> asyncio.Server:
     """Create, start, and return the ``asyncio.Server``.
 
@@ -236,6 +237,7 @@ async def run_server(
 # CLI entry point
 # ──────────────────────────────────────────────────────────────────────
 
+
 def main() -> None:
     """Start the mini-redis server and block until Ctrl+C."""
     parser = argparse.ArgumentParser(description="mini-redis node")
@@ -253,8 +255,12 @@ def main() -> None:
         ),
     )
     parser.add_argument("--replica-of", action="append", default=[], help="Replica gRPC targets (host:port)")
-    parser.add_argument("--node-id", type=str, default=None, help="Stable node identifier (defaults to host:grpc-port)")
-    parser.add_argument("--primary-address", type=str, default=None, help="Primary gRPC address monitored by replicas")
+    parser.add_argument(
+        "--node-id", type=str, default=None, help="Stable node identifier (defaults to host:grpc-port)"
+    )
+    parser.add_argument(
+        "--primary-address", type=str, default=None, help="Primary gRPC address monitored by replicas"
+    )
     parser.add_argument(
         "--primary-node-id",
         type=str,
@@ -332,13 +338,18 @@ def main() -> None:
         help="gRPC address (host:port) of a running member; with no --peer the node joins as a learner and is then promoted to voter",
     )
     parser.add_argument("--gossip-interval-ms", type=int, default=1000, help="SWIM gossip probe interval")
-    parser.add_argument("--suspicion-timeout-ms", type=int, default=5000, help="SUSPECT -> DEAD after this long")
     parser.add_argument(
-        "--enable-debug-commands", action="store_true",
+        "--suspicion-timeout-ms", type=int, default=5000, help="SUSPECT -> DEAD after this long"
+    )
+    parser.add_argument(
+        "--enable-debug-commands",
+        action="store_true",
         help="demo only: allow DEBUG CORRUPT/DROP, which change this node's store without replication or a ledger record",
     )
     parser.add_argument(
-        "--txn-timeout-ms", type=int, default=2000,
+        "--txn-timeout-ms",
+        type=int,
+        default=2000,
         help="2PC: every participant must vote within this time, otherwise the transaction aborts",
     )
     parser.add_argument(
@@ -353,7 +364,7 @@ def main() -> None:
         default=5000,
         help="M17 SNAPSHOT completion deadline",
     )
-    
+
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -365,9 +376,7 @@ def main() -> None:
         try:
             node_id, grpc_address, tcp_address = descriptor.split(",", 2)
         except ValueError as exc:
-            raise ValueError(
-                "--peer must use node_id,grpc_host:grpc_port,tcp_host:tcp_port"
-            ) from exc
+            raise ValueError("--peer must use node_id,grpc_host:grpc_port,tcp_host:tcp_port") from exc
         return PeerEndpoint(node_id=node_id, grpc_address=grpc_address, tcp_address=tcp_address)
 
     async def _run() -> None:
@@ -390,8 +399,11 @@ def main() -> None:
                 clock_skew_ms=args.clock_skew_ms,
                 mutex_algo=args.mutex_algo,
                 election_algo=args.election_algo,
-                data_dir=None if args.no_persistence else (
-                    args.data_dir or os.path.join("data", args.node_id or f"{args.host}_{args.grpc_port}".replace(":", "_"))
+                data_dir=None
+                if args.no_persistence
+                else (
+                    args.data_dir
+                    or os.path.join("data", args.node_id or f"{args.host}_{args.grpc_port}".replace(":", "_"))
                 ),
                 fsync_policy=args.fsync,
                 fsync_interval_ms=args.fsync_interval_ms,

@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import grpc
 import pytest
@@ -178,7 +178,9 @@ async def test_snapshot_sync_refuses_unsafe_sources() -> None:
     source_store = Store()
     source_store.set(b"k", b"v")
     replication_pb2_grpc.add_ReplicationServiceServicer_to_server(
-        ReplicaServicer(source_store, node_id="node-b", progress=source_progress, role_provider=lambda: source_role[0]),
+        ReplicaServicer(
+            source_store, node_id="node-b", progress=source_progress, role_provider=lambda: source_role[0]
+        ),
         server,
     )
     port = server.add_insecure_port("127.0.0.1:0")
@@ -190,7 +192,9 @@ async def test_snapshot_sync_refuses_unsafe_sources() -> None:
         servicer = ReplicaServicer(store, node_id="node-a", progress=progress)
 
         async def sync(**kwargs) -> bool:
-            return await sync_state_from_primary(address, store, servicer, progress, LamportClock(), "node-a", **kwargs)
+            return await sync_state_from_primary(
+                address, store, servicer, progress, LamportClock(), "node-a", **kwargs
+            )
 
         assert await sync() is False, "a replica's snapshot is not authoritative"
         assert store.get(b"k") is None
@@ -210,10 +214,14 @@ async def test_snapshot_sync_refuses_unsafe_sources() -> None:
 
 def test_confirmed_leader_requires_self_reported_primary_in_newest_epoch() -> None:
     def resp(node_id: str, role: str, epoch: int, primary: str = "") -> replication_pb2.ProgressResponse:
-        return replication_pb2.ProgressResponse(node_id=node_id, role=role, epoch=epoch, primary_node_id=primary)
+        return replication_pb2.ProgressResponse(
+            node_id=node_id, role=role, epoch=epoch, primary_node_id=primary
+        )
 
     # Replicas still naming a restarted node as leader is not a confirmation.
-    view = ClusterView({"node-b": resp("node-b", "replica", 5, "node-a"), "node-c": resp("node-c", "replica", 5, "node-a")})
+    view = ClusterView(
+        {"node-b": resp("node-b", "replica", 5, "node-a"), "node-c": resp("node-c", "replica", 5, "node-a")}
+    )
     assert view.confirmed_leader() is None
     assert view.claimed_leaders() == {"node-a"}
 
@@ -248,9 +256,9 @@ class FaultInjector:
 
     def __init__(self, address_to_node: dict[str, str]) -> None:
         self._address_to_node = address_to_node
-        self._blocked: set[tuple[str, str, Optional[str]]] = set()
+        self._blocked: set[tuple[str, str, str | None]] = set()
 
-    def isolate(self, node_id: str, rpcs: Optional[set[str]] = None) -> None:
+    def isolate(self, node_id: str, rpcs: set[str] | None = None) -> None:
         for other in NODE_IDS:
             if other == node_id:
                 continue
@@ -258,7 +266,7 @@ class FaultInjector:
                 self._blocked.add((node_id, other, rpc))
                 self._blocked.add((other, node_id, rpc))
 
-    def block(self, source: str, target: str, rpcs: Optional[set[str]] = None) -> None:
+    def block(self, source: str, target: str, rpcs: set[str] | None = None) -> None:
         """Block traffic in one direction only."""
         for rpc in rpcs or {None}:
             self._blocked.add((source, target, rpc))
@@ -276,7 +284,11 @@ class FaultInjector:
             target = self._address_to_node.get(target_address)
             if target is None:
                 return True
-            return (source, target, None) not in self._blocked and (source, target, rpc_name) not in self._blocked
+            return (source, target, None) not in self._blocked and (
+                source,
+                target,
+                rpc_name,
+            ) not in self._blocked
 
         return _allowed
 
@@ -293,7 +305,7 @@ class LocalCluster:
         self.max_concurrent_primaries = 0
         self.overlap_seconds = 0.0  # sampled time with more than one write-authorized primary
         self.same_epoch_overlap = False  # two authorized primaries sharing one epoch: never allowed
-        self._monitor: Optional[asyncio.Task[None]] = None
+        self._monitor: asyncio.Task[None] | None = None
 
     def config(self, node_id: str) -> NodeConfig:
         is_primary = node_id == "node-a"
@@ -378,10 +390,10 @@ class LocalCluster:
             return False
         mine = self.nodes[node_id].progress.snapshot()
         theirs = self.nodes[leader_id].progress.snapshot()
-        return (
-            not mine.gap_detected
-            and (mine.epoch, mine.last_applied_sequence, mine.history_digest)
-            == (theirs.epoch, theirs.last_applied_sequence, theirs.history_digest)
+        return not mine.gap_detected and (mine.epoch, mine.last_applied_sequence, mine.history_digest) == (
+            theirs.epoch,
+            theirs.last_applied_sequence,
+            theirs.history_digest,
         )
 
     async def command(self, node_id: str, *args: str) -> bytes:
@@ -423,9 +435,11 @@ async def cluster_factory():
 async def _bootstrap(cluster: LocalCluster) -> None:
     await cluster.start(*NODE_IDS)
     await _wait_until(
-        lambda: cluster.primaries() == ["node-a"]
-        and cluster.follows("node-b", "node-a")
-        and cluster.follows("node-c", "node-a"),
+        lambda: (
+            cluster.primaries() == ["node-a"]
+            and cluster.follows("node-b", "node-a")
+            and cluster.follows("node-c", "node-a")
+        ),
         timeout=10,
         message="node-a bootstraps and both replicas follow it",
     )
@@ -445,8 +459,11 @@ async def test_fresh_bootstrap_initial_primary(cluster_factory, election_algo: s
     assert leader_epoch >= 1, "bootstrap must establish a real epoch, not epoch 0"
     assert await cluster.command("node-a", "SET", "boot", "1") == b"+OK"
     await _wait_until(
-        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a")
-        and cluster.nodes["node-a"].progress.snapshot().last_applied_sequence == 1,
+        lambda: (
+            cluster.in_sync("node-b", "node-a")
+            and cluster.in_sync("node-c", "node-a")
+            and cluster.nodes["node-a"].progress.snapshot().last_applied_sequence == 1
+        ),
         timeout=5,
         message="bootstrap write replicated",
     )
@@ -473,7 +490,8 @@ async def test_isolated_configured_primary_never_self_promotes(cluster_factory) 
 
 
 @pytest.mark.parametrize(
-    "election_algo,write_mode", [("bully", "async"), ("ring", "async"), ("bully", "quorum"), ("ring", "quorum")]
+    "election_algo,write_mode",
+    [("bully", "async"), ("ring", "async"), ("bully", "quorum"), ("ring", "quorum")],
 )
 async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
     cluster_factory, election_algo: str, write_mode: str
@@ -518,8 +536,11 @@ async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
     # Replication resumes to the rejoined node.
     assert await cluster.command("node-c", "SET", "resumed", "yes") == b"+OK"
     await _wait_until(
-        lambda: cluster.in_sync("node-a", "node-c") and cluster.in_sync("node-b", "node-c")
-        and cluster.nodes["node-c"].progress.snapshot().last_applied_sequence == 2,
+        lambda: (
+            cluster.in_sync("node-a", "node-c")
+            and cluster.in_sync("node-b", "node-c")
+            and cluster.nodes["node-c"].progress.snapshot().last_applied_sequence == 2
+        ),
         timeout=10,
         message="replication resumes to every replica",
     )
@@ -542,16 +563,22 @@ async def test_fast_restart_before_failure_detection(cluster_factory) -> None:
     await _bootstrap(cluster)
     assert await cluster.command("node-a", "SET", "durable", "1") == b"+OK"
     await _wait_until(
-        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 5, "write replicated"
+        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"),
+        5,
+        "write replicated",
     )
 
     await cluster.stop("node-a")
     await cluster.start("node-a")  # well inside the 3 s failure-detection window
 
     await _wait_until(
-        lambda: len(cluster.primaries()) == 1
-        and cluster.primaries()[0] != "node-a"
-        and all(cluster.in_sync(n, cluster.primaries()[0]) for n in NODE_IDS if n != cluster.primaries()[0]),
+        lambda: (
+            len(cluster.primaries()) == 1
+            and cluster.primaries()[0] != "node-a"
+            and all(
+                cluster.in_sync(n, cluster.primaries()[0]) for n in NODE_IDS if n != cluster.primaries()[0]
+            )
+        ),
         timeout=20,
         message="a node with the data is elected and node-a catches up from it",
     )
@@ -567,7 +594,9 @@ async def test_rejoin_under_rpc_failures_reports_honestly(cluster_factory) -> No
     assert await cluster.command("node-a", "SET", "before", "failover") == b"+OK"
     await _wait_until(lambda: cluster.in_sync("node-c", "node-a"), 5, "pre-failover write replicated")
     await cluster.stop("node-a")
-    await _wait_until(lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "failover")
+    await _wait_until(
+        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "failover"
+    )
     assert await cluster.command("node-c", "SET", "k", "v") == b"+OK"
 
     # Restart node-a fully cut off from the cluster.
@@ -627,8 +656,12 @@ async def test_concurrent_startup_produces_single_primary(cluster_factory, round
     order = [NODE_IDS[(i + round_) % 3] for i in range(3)]
     await asyncio.gather(*(cluster.start(nid) for nid in order))
     await _wait_until(
-        lambda: len(cluster.primaries()) == 1
-        and all(cluster.follows(n, cluster.primaries()[0]) for n in NODE_IDS if n != cluster.primaries()[0]),
+        lambda: (
+            len(cluster.primaries()) == 1
+            and all(
+                cluster.follows(n, cluster.primaries()[0]) for n in NODE_IDS if n != cluster.primaries()[0]
+            )
+        ),
         timeout=10,
         message="exactly one primary that every other node follows",
     )
@@ -734,10 +767,10 @@ async def test_asymmetric_partition_fences_stale_primary(cluster_factory, write_
         if await cluster.command("node-a", "SET", f"stale{i}", "x") == b"+OK":
             stale_acks.append(f"stale{i}")
         await asyncio.sleep(0.05)
+    await _wait_until(lambda: "node-a" not in cluster.write_authorized(), 5, "stale primary fences itself")
     await _wait_until(
-        lambda: "node-a" not in cluster.write_authorized(), 5, "stale primary fences itself"
+        lambda: cluster.nodes["node-a"].election.role == "replica", 5, "stale primary steps down"
     )
-    await _wait_until(lambda: cluster.nodes["node-a"].election.role == "replica", 5, "stale primary steps down")
     if write_mode == "quorum":
         assert stale_acks == [], "a minority-epoch primary must not commit quorum writes"
 
@@ -756,7 +789,9 @@ async def test_rejoin_converges_after_write_burst(cluster_factory) -> None:
     cluster = cluster_factory()
     await _bootstrap(cluster)
     await cluster.stop("node-a")
-    await _wait_until(lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "failover")
+    await _wait_until(
+        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "failover"
+    )
 
     async def burst() -> list[str]:
         keys = []

@@ -13,9 +13,9 @@ import json
 import random
 import statistics
 import time
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
 
 from miniredis.protocol import encode_array, encode_bulk_string
 
@@ -110,7 +110,7 @@ async def run_write_benchmark(
         op_started = time.perf_counter()
         try:
             response = await _round_trip(host, port, payload, timeout)
-        except (TimeoutError, OSError, asyncio.TimeoutError):
+        except (TimeoutError, OSError):
             failures += 1
             continue
 
@@ -153,7 +153,7 @@ async def verify_acknowledged_writes(
         if response == b"$-1\r\n":
             missing += 1
             continue
-        expected = f"${len(write.value)}\r\n{write.value}\r\n".encode("utf-8")
+        expected = f"${len(write.value)}\r\n{write.value}\r\n".encode()
         if response != expected:
             mismatched += 1
     return VerificationResult(checked=checked, missing=missing, mismatched=mismatched)

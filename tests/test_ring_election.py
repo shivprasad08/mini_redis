@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Optional
 
 import grpc
 import pytest
@@ -22,8 +21,8 @@ from miniredis.logical_clock import LamportClock
 from miniredis.protocol import encode_array, encode_bulk_string
 from miniredis.pubsub import PubSub
 from miniredis.replication.progress import ReplicationProgress
-from miniredis.replication.replicator import ReplicaServicer
 from miniredis.replication.proto import replication_pb2_grpc
+from miniredis.replication.replicator import ReplicaServicer
 from miniredis.server import run_server
 from miniredis.storage import Store
 from tests.conftest import free_topology
@@ -45,7 +44,7 @@ class RingNodeHandle:
     grpc_server: grpc.aio.Server
     tcp_server: asyncio.AbstractServer
     progress: ReplicationProgress
-    failure_detector: Optional[FailureDetector] = None
+    failure_detector: FailureDetector | None = None
     background_tasks: list[asyncio.Task] = field(default_factory=list)
 
     async def stop(self) -> None:
@@ -154,6 +153,7 @@ async def _start_ring_node(
 
 # ── Unit tests for Ring Election ───────────────────────────────────
 
+
 def test_ring_topology_deterministic():
     """Verify nodes form a deterministic ascending ring order."""
     peers = {
@@ -211,15 +211,18 @@ async def test_ring_minority_partition_refuses_promotion():
 
 # ── Integration tests with real gRPC nodes ─────────────────────────
 
+
 @pytest.mark.asyncio
 async def test_ring_election_3_nodes_highest_wins():
     """In a 3-node cluster, when election starts, the highest node wins."""
     # Free dynamic ports
-    addresses = free_topology({
-        "node1": ("127.0.0.1:41101", "127.0.0.1:41102"),
-        "node2": ("127.0.0.1:41103", "127.0.0.1:41104"),
-        "node3": ("127.0.0.1:41105", "127.0.0.1:41106"),
-    })
+    addresses = free_topology(
+        {
+            "node1": ("127.0.0.1:41101", "127.0.0.1:41102"),
+            "node2": ("127.0.0.1:41103", "127.0.0.1:41104"),
+            "node3": ("127.0.0.1:41105", "127.0.0.1:41106"),
+        }
+    )
     peers_for_all = _peer_map(addresses)
 
     nodes: dict[str, RingNodeHandle] = {}
@@ -268,11 +271,13 @@ async def test_ring_election_3_nodes_highest_wins():
 @pytest.mark.asyncio
 async def test_ring_election_skip_failed_node():
     """If the highest node is dead, the ring skips it and elects next highest."""
-    addresses = free_topology({
-        "node1": ("127.0.0.1:41201", "127.0.0.1:41202"),
-        "node2": ("127.0.0.1:41203", "127.0.0.1:41204"),
-        "node3": ("127.0.0.1:41205", "127.0.0.1:41206"),
-    })
+    addresses = free_topology(
+        {
+            "node1": ("127.0.0.1:41201", "127.0.0.1:41202"),
+            "node2": ("127.0.0.1:41203", "127.0.0.1:41204"),
+            "node3": ("127.0.0.1:41205", "127.0.0.1:41206"),
+        }
+    )
     peers_for_all = _peer_map(addresses)
 
     nodes: dict[str, RingNodeHandle] = {}

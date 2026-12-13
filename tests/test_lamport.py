@@ -5,9 +5,9 @@ import asyncio
 import grpc
 import pytest
 
+from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.election.election import BullyElection, PeerEndpoint
 from miniredis.election.proto import election_pb2, election_pb2_grpc
-from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.health.heartbeat import HealthServicer
 from miniredis.health.proto import health_pb2, health_pb2_grpc
 from miniredis.logical_clock import LamportClock

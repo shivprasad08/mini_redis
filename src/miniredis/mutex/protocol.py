@@ -21,11 +21,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Union
+from typing import Any
 
 
 class LockState(str, Enum):
     """Ricart-Agrawala node state for a specific lock resource."""
+
     RELEASED = "RELEASED"
     WANTED = "WANTED"
     HELD = "HELD"
@@ -33,6 +34,7 @@ class LockState(str, Enum):
 
 class FencingWatermarkError(Exception):
     """Raised when an operation presents a stale or invalid fencing token."""
+
     pass
 
 
@@ -52,12 +54,12 @@ class FencingToken:
         return self.to_str()
 
     @classmethod
-    def from_str(cls, s: Union[str, int, "FencingToken"]) -> "FencingToken":
+    def from_str(cls, s: str | int | FencingToken) -> FencingToken:
         if isinstance(s, FencingToken):
             return s
         if isinstance(s, int):
             return cls(epoch=0, lamport_ts=0, counter=s, node_id="")
-        
+
         s = str(s).strip()
         # Support colon or hyphen delimiter
         delim = ":" if ":" in s else ("-" if "-" in s else None)

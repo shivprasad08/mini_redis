@@ -101,9 +101,9 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +176,18 @@ class ChainState:
 _OP_FIELDS = {"v", "kind", "epoch", "seq", "op", "key", "value", "ttl", "deadline_ms", "token", "prev"}
 _CHECKPOINT_FIELDS = {"v", "kind", "epoch", "seq", "digest", "adopt", "items", "watermarks", "prev"}
 _REPAIR_FIELDS = {"v", "kind", "epoch", "seq", "digest", "adopt", "changes", "watermarks", "prev"}
-_TXN_FIELDS = {"v", "kind", "phase", "txid", "coordinator", "txepoch", "participants", "ops", "reason", "prev"}
+_TXN_FIELDS = {
+    "v",
+    "kind",
+    "phase",
+    "txid",
+    "coordinator",
+    "txepoch",
+    "participants",
+    "ops",
+    "reason",
+    "prev",
+}
 TXN_PHASES = ("PREPARE", "COMMIT", "ABORT", "APPLIED")  # APPLIED: committed state arrived by snapshot
 
 
@@ -250,7 +261,9 @@ def _check_txn_record(state: ChainState, line_no: int, payload: dict[str, Any], 
     if record_hash(payload) != claimed:
         raise LedgerCorruptionError(line_no, "hash does not match record content (modified record)")
     if payload["prev"] != state.head:
-        raise LedgerCorruptionError(line_no, "previous-hash link broken (record removed, inserted or reordered)")
+        raise LedgerCorruptionError(
+            line_no, "previous-hash link broken (record removed, inserted or reordered)"
+        )
     if payload["phase"] not in TXN_PHASES or not isinstance(payload["txid"], str):
         raise LedgerCorruptionError(line_no, f"invalid txn record phase {payload['phase']!r}")
     try:
@@ -269,8 +282,8 @@ class VerifyReport:
     last_epoch: int
     last_sequence: int
     head_hash: str
-    first_invalid_line: Optional[int] = None
-    error: Optional[str] = None
+    first_invalid_line: int | None = None
+    error: str | None = None
     torn_tail_bytes: int = 0
     path: str = ""
 
@@ -320,8 +333,17 @@ def verify_file(path: Path) -> VerifyReport:
     except LedgerCorruptionError as exc:
         return VerifyReport(False, 0, 0, 0, "", exc.line_no, exc.reason, path=str(path))
     error = f"incomplete trailing record ({torn} bytes)" if torn else None
-    return VerifyReport(torn == 0, state.records, state.epoch, state.seq, state.head,
-                        state.records + 1 if torn else None, error, torn, str(path))
+    return VerifyReport(
+        torn == 0,
+        state.records,
+        state.epoch,
+        state.seq,
+        state.head,
+        state.records + 1 if torn else None,
+        error,
+        torn,
+        str(path),
+    )
 
 
 class _DirLock:
@@ -362,7 +384,7 @@ class WriteLedger:
         self,
         directory: str | os.PathLike[str],
         fsync_policy: str = "always",
-        fsync_interval_ms: Optional[int] = None,
+        fsync_interval_ms: int | None = None,
     ) -> None:
         if fsync_policy not in FSYNC_POLICIES:
             raise ValueError(f"fsync policy must be one of {FSYNC_POLICIES}")
@@ -372,14 +394,14 @@ class WriteLedger:
         interval = DEFAULT_INTERVAL_MS[fsync_policy] if fsync_interval_ms is None else fsync_interval_ms
         self._interval_seconds = max(0, interval) / 1000.0
         self._state = ChainState()
-        self._file: Optional[Any] = None
-        self._lock: Optional[_DirLock] = None
+        self._file: Any | None = None
+        self._lock: _DirLock | None = None
         self._written_offset = 0
         self._durable_offset = 0
-        self._failure: Optional[str] = None
+        self._failure: str | None = None
         self._dirty = asyncio.Event()
         self._waiters: list[tuple[int, asyncio.Future[None]]] = []
-        self._flusher: Optional[asyncio.Task[None]] = None
+        self._flusher: asyncio.Task[None] | None = None
         self._closing = False
 
     # ── lifecycle ────────────────────────────────────────────────────
@@ -401,7 +423,9 @@ class WriteLedger:
                     os.fsync(handle.fileno())
                 logger.warning(
                     "Ledger %s: discarded interrupted trailing append (%d bytes, saved to %s)",
-                    self.path, torn, torn_path.name,
+                    self.path,
+                    torn,
+                    torn_path.name,
                 )
             self._state = state
             self._file = open(self.path, "ab")
@@ -412,7 +436,12 @@ class WriteLedger:
             raise
         logger.info(
             "Ledger %s: %d records, epoch=%s seq=%s head=%s (fsync=%s)",
-            self.path, state.records, state.epoch, state.seq, state.head[:12], self.fsync_policy,
+            self.path,
+            state.records,
+            state.epoch,
+            state.seq,
+            state.head[:12],
+            self.fsync_policy,
         )
         return records
 
@@ -463,7 +492,7 @@ class WriteLedger:
         return self._state.records
 
     @property
-    def failed(self) -> Optional[str]:
+    def failed(self) -> str | None:
         return self._failure
 
     def head(self) -> dict[str, Any]:
@@ -540,7 +569,7 @@ class WriteLedger:
         seq: int,
         digest: str,
         adopt_head: str,
-        items: list[tuple[bytes, bytes, Optional[float]]],
+        items: list[tuple[bytes, bytes, float | None]],
         watermarks: dict[bytes, str],
     ) -> LedgerRecord:
         payload = {
@@ -550,9 +579,7 @@ class WriteLedger:
             "seq": int(seq),
             "digest": digest,
             "adopt": adopt_head,
-            "items": [
-                [b64(k), b64(v), int(exp * 1000) if exp is not None else 0] for k, v, exp in items
-            ],
+            "items": [[b64(k), b64(v), int(exp * 1000) if exp is not None else 0] for k, v, exp in items],
             "watermarks": {b64(k): str(t) for k, t in watermarks.items()},
             "prev": self._state.head,
         }
@@ -565,7 +592,7 @@ class WriteLedger:
         seq: int,
         digest: str,
         adopt_head: str,
-        changes: list[tuple[bytes, Optional[bytes], Optional[float]]],
+        changes: list[tuple[bytes, bytes | None, float | None]],
         watermarks: dict[bytes, str],
     ) -> LedgerRecord:
         """Write-ahead record of a Merkle repair: the changed keys and the adopted head."""
@@ -694,13 +721,17 @@ def replay(records: list[LedgerRecord], store: Any, progress: Any = None) -> tup
             continue  # 2PC bookkeeping: rebuilt by the transaction manager
         epoch, seq = int(p["epoch"]), int(p["seq"])
         if p["kind"] == "repair":
-            store.apply_repair([
-                (unb64(k), unb64(v) if v is not None else None, d / 1000.0 if d else None)
-                for k, v, d in p["changes"]
-            ])
+            store.apply_repair(
+                [
+                    (unb64(k), unb64(v) if v is not None else None, d / 1000.0 if d else None)
+                    for k, v, d in p["changes"]
+                ]
+            )
             store.replace_watermarks({unb64(k): t for k, t in p["watermarks"].items()})
             if progress is not None:
-                progress.restore_from_snapshot(epoch=epoch, sequence=seq, history_digest=p["digest"], role="replica")
+                progress.restore_from_snapshot(
+                    epoch=epoch, sequence=seq, history_digest=p["digest"], role="replica"
+                )
             continue
         if p["kind"] == "checkpoint":
             store.replace_all(
@@ -708,7 +739,9 @@ def replay(records: list[LedgerRecord], store: Any, progress: Any = None) -> tup
                 {unb64(k): t for k, t in p["watermarks"].items()},
             )
             if progress is not None:
-                progress.restore_from_snapshot(epoch=epoch, sequence=seq, history_digest=p["digest"], role="replica")
+                progress.restore_from_snapshot(
+                    epoch=epoch, sequence=seq, history_digest=p["digest"], role="replica"
+                )
             continue
 
         key, value = unb64(p["key"]), unb64(p["value"])
@@ -721,7 +754,9 @@ def replay(records: list[LedgerRecord], store: Any, progress: Any = None) -> tup
                 except Exception:
                     pass  # the original write was refused the same way
             else:
-                store.set(key, value, ttl_seconds=None if expires_at else (ttl or None), expires_at=expires_at)
+                store.set(
+                    key, value, ttl_seconds=None if expires_at else (ttl or None), expires_at=expires_at
+                )
         elif p["op"] == "DEL":
             store.delete(key)
         elif p["op"] == "TXN":

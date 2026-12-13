@@ -31,12 +31,11 @@ payload may contain arbitrary bytes, including ``\r\n``.
 from __future__ import annotations
 
 import dataclasses
-from typing import List, Optional, Union
-
 
 # ──────────────────────────────────────────────────────────────────────
 # Exceptions
 # ──────────────────────────────────────────────────────────────────────
+
 
 class ProtocolError(Exception):
     """Raised when the incoming byte stream is genuinely malformed.
@@ -45,19 +44,21 @@ class ProtocolError(Exception):
     signalled by returning ``None`` from the parser instead.
     """
 
+
 class ErrorReply(Exception):
     """Represents a parsed RESP error (-ERR) from the server.
     Used by the client to distinguish errors from simple strings.
     """
+
     def __init__(self, message: str) -> None:
         self.message = message
         super().__init__(message)
 
 
-
 # ──────────────────────────────────────────────────────────────────────
 # Command container
 # ──────────────────────────────────────────────────────────────────────
+
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Command:
@@ -88,6 +89,7 @@ CRLF_LEN: int = len(CRLF)
 # ──────────────────────────────────────────────────────────────────────
 # Encoding helpers
 # ──────────────────────────────────────────────────────────────────────
+
 
 def encode_simple_string(value: str) -> bytes:
     """Encode a simple string response.
@@ -120,7 +122,7 @@ def encode_integer(value: int) -> bytes:
     return b":" + str(value).encode() + CRLF
 
 
-def encode_bulk_string(value: Optional[bytes]) -> bytes:
+def encode_bulk_string(value: bytes | None) -> bytes:
     """Encode a bulk string response (binary-safe).
 
     Pass ``None`` to encode the null bulk string sentinel (``$-1\\r\\n``).
@@ -135,7 +137,7 @@ def encode_bulk_string(value: Optional[bytes]) -> bytes:
     return b"$" + str(len(value)).encode() + CRLF + value + CRLF
 
 
-def encode_array(items: Optional[List[bytes]]) -> bytes:
+def encode_array(items: list[bytes] | None) -> bytes:
     """Encode an array response.
 
     Each element in *items* must already be a fully encoded wire-format
@@ -156,6 +158,7 @@ def encode_array(items: Optional[List[bytes]]) -> bytes:
 # ──────────────────────────────────────────────────────────────────────
 # Streaming decoder / parser
 # ──────────────────────────────────────────────────────────────────────
+
 
 class CommandParser:
     """Incremental, non-blocking parser for client commands.
@@ -181,7 +184,7 @@ class CommandParser:
         """Append *data* received from the network to the internal buffer."""
         self._buffer.extend(data)
 
-    def try_parse(self) -> Optional[Command]:
+    def try_parse(self) -> Command | None:
         """Try to extract one complete command from the buffer.
 
         Returns a :class:`Command` if a full array-of-bulk-strings
@@ -210,9 +213,7 @@ class CommandParser:
         # Each element must be a bulk-string bytes value.
         for i, elem in enumerate(elements):
             if not isinstance(elem, bytes):
-                raise ProtocolError(
-                    f"Command argument {i} is not a bulk string"
-                )
+                raise ProtocolError(f"Command argument {i} is not a bulk string")
 
         self._consume(consumed)
 
@@ -222,7 +223,7 @@ class CommandParser:
 
     _INCOMPLETE = object()  # sentinel distinct from a legitimate None (nil) response
 
-    def try_parse_response(self) -> Union[bytes, list, int, str, None, object]:
+    def try_parse_response(self) -> bytes | list | int | str | None | object:
         """Try to extract one complete RESP response from the buffer.
         Used by the client to read server replies.
 
@@ -243,13 +244,13 @@ class CommandParser:
         """Remove the first *n* bytes from the buffer."""
         del self._buffer[:n]
 
-    def _find_crlf(self, start: int = 0) -> Optional[int]:
+    def _find_crlf(self, start: int = 0) -> int | None:
         """Return the index of the next ``\\r\\n`` at or after *start*,
         or ``None`` if not found."""
         idx = self._buffer.find(CRLF, start)
         return idx if idx != -1 else None
 
-    def _try_parse_element(self, offset: int = 0) -> Optional[tuple[int, Union[bytes, list, int, str]]]:
+    def _try_parse_element(self, offset: int = 0) -> tuple[int, bytes | list | int | str] | None:
         """Parse one RESP element starting at *offset* inside the buffer.
 
         Returns ``(bytes_consumed_from_offset, parsed_value)`` or
@@ -275,11 +276,10 @@ class CommandParser:
             return self._parse_integer(offset)
         else:
             raise ProtocolError(
-                f"Unknown type byte {type_char!r} (0x{type_byte:02x}) "
-                f"at buffer position {offset}"
+                f"Unknown type byte {type_char!r} (0x{type_byte:02x}) at buffer position {offset}"
             )
 
-    def _read_line(self, offset: int) -> Optional[tuple[int, bytes]]:
+    def _read_line(self, offset: int) -> tuple[int, bytes] | None:
         """Read bytes from *offset* up to the next ``\\r\\n``.
 
         Returns ``(total_bytes_consumed, line_content)`` or ``None``
@@ -298,27 +298,25 @@ class CommandParser:
         try:
             return int(line)
         except ValueError:
-            raise ProtocolError(
-                f"Non-numeric length in {type_char} header: {line!r}"
-            )
+            raise ProtocolError(f"Non-numeric length in {type_char} header: {line!r}")
 
     # ── type-specific parsers ───────────────────────────────────────
 
-    def _parse_simple_string(self, offset: int) -> Optional[tuple[int, str]]:
+    def _parse_simple_string(self, offset: int) -> tuple[int, str] | None:
         result = self._read_line(offset + 1)  # skip '+'
         if result is None:
             return None
         consumed, line = result
         return consumed + 1, line.decode("utf-8", errors="replace")
 
-    def _parse_error_string(self, offset: int) -> Optional[tuple[int, ErrorReply]]:
+    def _parse_error_string(self, offset: int) -> tuple[int, ErrorReply] | None:
         result = self._read_line(offset + 1)  # skip '-'
         if result is None:
             return None
         consumed, line = result
         return consumed + 1, ErrorReply(line.decode("utf-8", errors="replace"))
 
-    def _parse_integer(self, offset: int) -> Optional[tuple[int, int]]:
+    def _parse_integer(self, offset: int) -> tuple[int, int] | None:
         result = self._read_line(offset + 1)  # skip ':'
         if result is None:
             return None
@@ -326,12 +324,10 @@ class CommandParser:
         try:
             value = int(line)
         except ValueError:
-            raise ProtocolError(
-                f"Non-numeric integer value: {line!r}"
-            )
+            raise ProtocolError(f"Non-numeric integer value: {line!r}")
         return consumed + 1, value
 
-    def _parse_bulk_string(self, offset: int) -> Optional[tuple[int, Optional[bytes]]]:
+    def _parse_bulk_string(self, offset: int) -> tuple[int, bytes | None] | None:
         # Read the "$<length>\r\n" header line.
         header_result = self._read_line(offset + 1)  # skip '$'
         if header_result is None:
@@ -344,9 +340,7 @@ class CommandParser:
             return header_consumed + 1, None
 
         if length < -1:
-            raise ProtocolError(
-                f"Invalid bulk string length: {length}"
-            )
+            raise ProtocolError(f"Invalid bulk string length: {length}")
 
         # We need <length> data bytes + \r\n after the header.
         data_start = offset + 1 + header_consumed
@@ -358,15 +352,13 @@ class CommandParser:
 
         # Validate trailing CRLF.
         if self._buffer[data_end:total_end] != CRLF:
-            raise ProtocolError(
-                "Bulk string not terminated by \\r\\n"
-            )
+            raise ProtocolError("Bulk string not terminated by \\r\\n")
 
         payload = bytes(self._buffer[data_start:data_end])
         total_consumed = total_end - offset
         return total_consumed, payload
 
-    def _parse_array(self, offset: int) -> Optional[tuple[int, Optional[list]]]:
+    def _parse_array(self, offset: int) -> tuple[int, list | None] | None:
         # Read the "*<count>\r\n" header line.
         header_result = self._read_line(offset + 1)  # skip '*'
         if header_result is None:
@@ -379,9 +371,7 @@ class CommandParser:
             return header_consumed + 1, None
 
         if count < -1:
-            raise ProtocolError(
-                f"Invalid array count: {count}"
-            )
+            raise ProtocolError(f"Invalid array count: {count}")
 
         # Parse <count> child elements sequentially.
         elements: list = []

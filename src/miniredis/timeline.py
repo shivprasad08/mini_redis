@@ -33,7 +33,9 @@ def parse_lamport_events(text: str) -> list[LamportEvent]:
 
 
 def merge_events(events: list[LamportEvent]) -> list[LamportEvent]:
-    return sorted(events, key=lambda event: (event.timestamp, event.node_id, event.event_type, event.message_id))
+    return sorted(
+        events, key=lambda event: (event.timestamp, event.node_id, event.event_type, event.message_id)
+    )
 
 
 def render_timeline(events: list[LamportEvent]) -> str:

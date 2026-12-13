@@ -36,10 +36,9 @@ import argparse
 import asyncio
 import json
 import logging
-from typing import Any, Optional
-from urllib.parse import unquote
-
 from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
 
 from miniredis.protocol import ErrorReply
 from miniredis.smart_client import (
@@ -53,9 +52,18 @@ logger = logging.getLogger(__name__)
 
 MAX_BODY = 1024 * 1024
 MAX_KEY = 512
-_REASONS = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed",
-            411: "Length Required", 413: "Payload Too Large", 500: "Internal Server Error",
-            502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout"}
+_REASONS = {
+    200: "OK",
+    400: "Bad Request",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    411: "Length Required",
+    413: "Payload Too Large",
+    500: "Internal Server Error",
+    502: "Bad Gateway",
+    503: "Service Unavailable",
+    504: "Gateway Timeout",
+}
 
 
 class Gateway:
@@ -94,7 +102,11 @@ class Gateway:
         path = target.split("?", 1)[0]
 
         if path == "/":
-            return (200, "text/html; charset=utf-8", DASHBOARD.encode()) if method == "GET" else _json(405, {"error": "use GET"})
+            return (
+                (200, "text/html; charset=utf-8", DASHBOARD.encode())
+                if method == "GET"
+                else _json(405, {"error": "use GET"})
+            )
         if path == "/members":  # gossip membership + committed voter configuration
             if method != "GET":
                 return _json(405, {"error": "use GET"})
@@ -118,14 +130,14 @@ class Gateway:
         if path.startswith("/repair/"):
             if method != "POST":
                 return _json(405, {"error": "use POST"})
-            return await self._repair(unquote(path[len("/repair/"):]))
+            return await self._repair(unquote(path[len("/repair/") :]))
         if path == "/status":
             if method != "GET":
                 return _json(405, {"error": "use GET"})
             status = await self.client.status()
             return _json(200 if status["available"] else 503, status)
         if path.startswith("/kv/"):
-            key = unquote(path[len("/kv/"):])
+            key = unquote(path[len("/kv/") :])
             if not key or len(key) > MAX_KEY or any(ord(ch) < 32 for ch in key) or "/" in key:
                 return _json(400, {"error": f"key must be 1-{MAX_KEY} printable characters without '/'"})
             if method == "GET":
@@ -178,13 +190,17 @@ class Gateway:
     async def _repair(self, node: str) -> tuple[int, str, bytes]:
         if not node or len(node) > MAX_KEY:
             return _json(400, {"error": "missing node id"})
-        target = next((n for n in await self._merkle_nodes() if n.get("node_id") == node or n["address"] == node), None)
+        target = next(
+            (n for n in await self._merkle_nodes() if n.get("node_id") == node or n["address"] == node), None
+        )
         if target is None or not target.get("reachable"):
             return _json(404, {"error": f"unknown or unreachable node {node!r}"})
         try:
             reply = await self.client._call(target["address"], b"REPAIR")
         except Exception as exc:  # noqa: BLE001
-            return _json(504, {"error": f"REPAIR sent but no reply: {type(exc).__name__}", "outcome": "unknown"})
+            return _json(
+                504, {"error": f"REPAIR sent but no reply: {type(exc).__name__}", "outcome": "unknown"}
+            )
         if isinstance(reply, ErrorReply):
             return _json(409 if "refused" in reply.message else 502, {"error": reply.message, "node": node})
         return _json(200, {"node": node, **json.loads(reply)})
@@ -201,24 +217,36 @@ class Gateway:
         try:
             payload = json.loads(await reader.readexactly(length))
         except (ValueError, asyncio.IncompleteReadError):
-            return _json(400, {"error": "body must be JSON: {\"ops\": [...], \"watch\": [...]}"})
+            return _json(400, {"error": 'body must be JSON: {"ops": [...], "watch": [...]}'})
         if not isinstance(payload, dict) or set(payload) - {"ops", "watch"}:
-            return _json(400, {"error": "body may only contain \"ops\" and \"watch\""})
+            return _json(400, {"error": 'body may only contain "ops" and "watch"'})
         ops, watch = payload.get("ops"), payload.get("watch", [])
         if not isinstance(ops, list) or not 1 <= len(ops) <= 64:
-            return _json(400, {"error": "\"ops\" must be a list of 1-64 operations"})
-        if not isinstance(watch, list) or not all(isinstance(k, str) and 0 < len(k) <= MAX_KEY for k in watch):
-            return _json(400, {"error": "\"watch\" must be a list of keys"})
+            return _json(400, {"error": '"ops" must be a list of 1-64 operations'})
+        if not isinstance(watch, list) or not all(
+            isinstance(k, str) and 0 < len(k) <= MAX_KEY for k in watch
+        ):
+            return _json(400, {"error": '"watch" must be a list of keys'})
         commands: list[tuple[str, ...]] = []
         for op in ops:
-            if not isinstance(op, dict) or not isinstance(op.get("key"), str) or not 0 < len(op["key"]) <= MAX_KEY:
-                return _json(400, {"error": "every op needs a \"key\" string"})
-            if op.get("op") == "SET" and isinstance(op.get("value"), str) and set(op) == {"op", "key", "value"}:
+            if (
+                not isinstance(op, dict)
+                or not isinstance(op.get("key"), str)
+                or not 0 < len(op["key"]) <= MAX_KEY
+            ):
+                return _json(400, {"error": 'every op needs a "key" string'})
+            if (
+                op.get("op") == "SET"
+                and isinstance(op.get("value"), str)
+                and set(op) == {"op", "key", "value"}
+            ):
                 commands.append(("SET", op["key"], op["value"]))
             elif op.get("op") == "DEL" and set(op) == {"op", "key"}:
                 commands.append(("DEL", op["key"]))
             else:
-                return _json(400, {"error": "ops must be {\"op\": \"SET\", \"key\", \"value\"} or {\"op\": \"DEL\", \"key\"}"})
+                return _json(
+                    400, {"error": 'ops must be {"op": "SET", "key", "value"} or {"op": "DEL", "key"}'}
+                )
         try:
             outcome = await self.client.transaction(commands, watch=watch)
         except UncertainWriteError as exc:
@@ -229,8 +257,19 @@ class Gateway:
             return _json(400, {"error": str(exc)})
         if outcome["committed"]:
             results = ["OK" if r == "OK" else r for r in outcome["results"]]
-            return _json(200, {"committed": True, "decision": "COMMIT", "results": results, "primary": self.client.primary})
-        return _json(409, {"committed": False, "decision": "ABORT", "txid": outcome.get("txid"), "reason": outcome["reason"]})
+            return _json(
+                200,
+                {"committed": True, "decision": "COMMIT", "results": results, "primary": self.client.primary},
+            )
+        return _json(
+            409,
+            {
+                "committed": False,
+                "decision": "ABORT",
+                "txid": outcome.get("txid"),
+                "reason": outcome["reason"],
+            },
+        )
 
     async def _get(self, key: str) -> tuple[int, str, bytes]:
         try:
@@ -241,7 +280,9 @@ class Gateway:
             return _json(404, {"error": "key not found", "key": key})
         return _json(200, {"key": key, "value": value.decode("utf-8", errors="replace")})
 
-    async def _put(self, key: str, reader: asyncio.StreamReader, headers: dict[str, str]) -> tuple[int, str, bytes]:
+    async def _put(
+        self, key: str, reader: asyncio.StreamReader, headers: dict[str, str]
+    ) -> tuple[int, str, bytes]:
         if "content-length" not in headers:
             return _json(411, {"error": "Content-Length required"})
         try:
@@ -253,12 +294,12 @@ class Gateway:
         try:
             payload = json.loads(await reader.readexactly(length))
         except (ValueError, asyncio.IncompleteReadError):
-            return _json(400, {"error": "body must be JSON: {\"value\": string, \"ttl\": optional int}"})
+            return _json(400, {"error": 'body must be JSON: {"value": string, "ttl": optional int}'})
         if not isinstance(payload, dict) or not isinstance(payload.get("value"), str):
-            return _json(400, {"error": "\"value\" must be a string"})
+            return _json(400, {"error": '"value" must be a string'})
         ttl = payload.get("ttl")
         if ttl is not None and (not isinstance(ttl, int) or isinstance(ttl, bool) or ttl <= 0):
-            return _json(400, {"error": "\"ttl\" must be a positive integer (seconds)"})
+            return _json(400, {"error": '"ttl" must be a positive integer (seconds)'})
         if set(payload) - {"value", "ttl"}:
             return _json(400, {"error": f"unknown fields {sorted(set(payload) - {'value', 'ttl'})}"})
         try:
@@ -277,7 +318,11 @@ def _json(status: int, payload: Any) -> tuple[int, str, bytes]:
 
 
 async def serve(
-    nodes: list[str], host: str, port: int, max_attempts: int = 10, timeout: float = 2.0,
+    nodes: list[str],
+    host: str,
+    port: int,
+    max_attempts: int = 10,
+    timeout: float = 2.0,
 ) -> asyncio.AbstractServer:
     # Default retry budget (~10 s with backoff) rides through a primary election.
     gateway = Gateway(SmartClient(nodes, timeout=timeout, max_attempts=max_attempts, backoff=0.25))
@@ -286,10 +331,13 @@ async def serve(
     return server
 
 
-def main(argv: Optional[list[str]] = None) -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="mini-redis HTTP gateway and dashboard (M25)")
-    parser.add_argument("--nodes", default="127.0.0.1:6380,127.0.0.1:6381,127.0.0.1:6382",
-                        help="comma-separated host:port client addresses of the cluster nodes")
+    parser.add_argument(
+        "--nodes",
+        default="127.0.0.1:6380,127.0.0.1:6381,127.0.0.1:6382",
+        help="comma-separated host:port client addresses of the cluster nodes",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--max-attempts", type=int, default=10, help="smart-client attempts per request")

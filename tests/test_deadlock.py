@@ -6,7 +6,6 @@ between Ricart-Agrawala lock managers.
 from __future__ import annotations
 
 import asyncio
-from typing import Optional
 
 import grpc
 import pytest
@@ -22,13 +21,18 @@ class LockCluster:
         ports = _free_ports(len(ids))
         self.addresses = {i: f"127.0.0.1:{p}" for i, p in zip(ids, ports)}
         self.managers = {
-            i: RicartAgrawalaManager(i, self.addresses, rpc_timeout_seconds=1.0,
-                                     rpc_filter=probe_filter, probe_interval_seconds=0.1)
+            i: RicartAgrawalaManager(
+                i,
+                self.addresses,
+                rpc_timeout_seconds=1.0,
+                rpc_filter=probe_filter,
+                probe_interval_seconds=0.1,
+            )
             for i in ids
         }
         self.servers: list[grpc.aio.Server] = []
 
-    async def start(self) -> "LockCluster":
+    async def start(self) -> LockCluster:
         for node_id, manager in self.managers.items():
             server = grpc.aio.server()
             mutex_pb2_grpc.add_MutexServiceServicer_to_server(MutexServicer(manager), server)

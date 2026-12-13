@@ -23,7 +23,6 @@ from miniredis.storage import Store
 from tests.test_leader_recovery import _wait_until
 from tests.test_membership import CORE, MemberCluster
 
-
 # ── the tree ──────────────────────────────────────────────────────────
 
 
@@ -73,8 +72,12 @@ async def test_repair_record_replays_and_is_hash_chained(tmp_path: Path) -> None
     ledger.append_op(epoch=1, seq=1, op="SET", key=b"a", value=b"1")
     ledger.append_op(epoch=1, seq=2, op="SET", key=b"gone", value=b"x")
     ledger.append_repair(
-        epoch=1, seq=7, digest="d" * 64, adopt_head="",
-        changes=[(b"a", b"2", None), (b"gone", None, None), (b"new", b"n", 4102444800.0)], watermarks={},
+        epoch=1,
+        seq=7,
+        digest="d" * 64,
+        adopt_head="",
+        changes=[(b"a", b"2", None), (b"gone", None, None), (b"new", b"n", 4102444800.0)],
+        watermarks={},
     )
     ledger.append_op(epoch=1, seq=8, op="SET", key=b"after", value=b"y")
     await ledger.close()
@@ -85,7 +88,12 @@ async def test_repair_record_replays_and_is_hash_chained(tmp_path: Path) -> None
     epoch, seq = replay(reopened.open(), store)
     await reopened.close()
     assert (epoch, seq) == (1, 8)
-    assert store.get(b"a") == b"2" and store.get(b"gone") is None and store.get(b"new") == b"n" and store.get(b"after") == b"y"
+    assert (
+        store.get(b"a") == b"2"
+        and store.get(b"gone") is None
+        and store.get(b"new") == b"n"
+        and store.get(b"after") == b"y"
+    )
 
     path = tmp_path / "ledger.jsonl"
     lines = path.read_bytes().split(b"\n")
@@ -106,9 +114,13 @@ async def mcluster(tmp_path: Path):
         clusters.append(cluster)
         await cluster.start(*CORE)
         await _wait_until(
-            lambda: cluster.primaries() == ["node-a"]
-            and cluster.follows("node-b", "node-a") and cluster.follows("node-c", "node-a"),
-            10, "bootstrap",
+            lambda: (
+                cluster.primaries() == ["node-a"]
+                and cluster.follows("node-b", "node-a")
+                and cluster.follows("node-c", "node-a")
+            ),
+            10,
+            "bootstrap",
         )
         return cluster
 
@@ -120,7 +132,9 @@ async def mcluster(tmp_path: Path):
 async def _fill(cluster: MemberCluster, n: int) -> None:
     for i in range(n):
         assert await cluster.command("node-a", "SET", f"key{i}", f"v{i}") == b"+OK"
-    await _wait_until(lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 15, "filled")
+    await _wait_until(
+        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 15, "filled"
+    )
 
 
 def _primary_address(cluster: MemberCluster) -> str:
@@ -129,7 +143,8 @@ def _primary_address(cluster: MemberCluster) -> str:
 
 def _same_data(cluster: MemberCluster, a: str, b: str) -> bool:
     return cluster.nodes[a].store.snapshot_items() == cluster.nodes[b].store.snapshot_items() or sorted(
-        cluster.nodes[a].store.snapshot_items()) == sorted(cluster.nodes[b].store.snapshot_items())
+        cluster.nodes[a].store.snapshot_items()
+    ) == sorted(cluster.nodes[b].store.snapshot_items())
 
 
 async def test_gap_is_repaired_by_transferring_only_differing_keys(mcluster) -> None:
@@ -148,14 +163,19 @@ async def test_gap_is_repaired_by_transferring_only_differing_keys(mcluster) -> 
 
     # The repair is recorded after its ledger record is durable, which can be just after in_sync.
     await _wait_until(
-        lambda: cluster.in_sync("node-b", "node-a") and any(r["method"] == "merkle" for r in b.repairs[before:]),
-        20, "node-b repaired",
+        lambda: (
+            cluster.in_sync("node-b", "node-a") and any(r["method"] == "merkle" for r in b.repairs[before:])
+        ),
+        20,
+        "node-b repaired",
     )
     repair = next(r for r in reversed(b.repairs) if r["method"] == "merkle")
     assert repair["ok"], repair
     assert set(repair["changed_keys"]) >= set(missed) | {"key3", "key4"}
     assert repair["changed"] <= len(missed) + 3, "only the differing keys were applied"
-    assert repair["keys_transferred"] <= 40 and repair["buckets_fetched"] <= 12, "only differing buckets were fetched"
+    assert repair["keys_transferred"] <= 40 and repair["buckets_fetched"] <= 12, (
+        "only differing buckets were fetched"
+    )
     assert all(r["method"] == "merkle" for r in b.repairs[before:]), b.repairs
     await _wait_until(lambda: _same_data(cluster, "node-a", "node-b"), 10, "same data")
     assert b.store.merkle.root == cluster.nodes["node-a"].store.merkle.root
@@ -164,8 +184,11 @@ async def test_gap_is_repaired_by_transferring_only_differing_keys(mcluster) -> 
     assert json.loads(await cluster.command("node-b", "VERIFY"))["ok"] is True
     report = await cluster.staleness("node-a")
     assert report["node-b"]["status"] == "IN_SYNC"
-    kinds = [json.loads(line)["kind"] for line in (Path(b._config.data_dir) / "ledger.jsonl").read_text().splitlines()]
-    assert "repair" in kinds and "checkpoint" not in kinds[kinds.index("repair"):]
+    kinds = [
+        json.loads(line)["kind"]
+        for line in (Path(b._config.data_dir) / "ledger.jsonl").read_text().splitlines()
+    ]
+    assert "repair" in kinds and "checkpoint" not in kinds[kinds.index("repair") :]
     snapshot = json.loads(await cluster.command("node-a", "SNAPSHOT"))
     assert snapshot["status"] == "COMPLETED"
 
@@ -180,14 +203,16 @@ async def test_divergent_replica_is_corrected_key_by_key(mcluster) -> None:
     cluster = await mcluster()
     await _fill(cluster, 200)
     b = cluster.nodes["node-b"]
-    b.store.set(b"rogue", b"only-on-b")   # extra key
-    b.store.set(b"key10", b"diverged")    # different value
-    b.store.delete(b"key11")              # missing key
+    b.store.set(b"rogue", b"only-on-b")  # extra key
+    b.store.set(b"key10", b"diverged")  # different value
+    b.store.delete(b"key11")  # missing key
     assert await b._sync_from(_primary_address(cluster))
     repair = b.repairs[-1]
     assert repair["method"] == "merkle" and repair["ok"]
     assert sorted(repair["changed_keys"]) == ["key10", "key11", "rogue"]
-    assert b.store.get(b"rogue") is None and b.store.get(b"key10") == b"v10" and b.store.get(b"key11") == b"v11"
+    assert (
+        b.store.get(b"rogue") is None and b.store.get(b"key10") == b"v10" and b.store.get(b"key11") == b"v11"
+    )
     assert b.store.merkle.root == cluster.nodes["node-a"].store.merkle.root
     assert b.progress.snapshot().history_digest == cluster.nodes["node-a"].progress.snapshot().history_digest
 
@@ -206,14 +231,20 @@ async def test_primary_view_is_frozen_at_one_sequence(mcluster) -> None:
             assert await cluster.command("node-a", "SET", f"late{i}", "x") == b"+OK"
         assert await cluster.command("node-a", "DEL", "key0") == b":1"
         buckets = sorted({bucket_of(f"late{i}".encode()) for i in range(20)} | {bucket_of(b"key0")})
-        reply = await stub.MerkleBucket(replication_pb2.MerkleBucketRequest(session_id=begin.session_id, buckets=buckets))
+        reply = await stub.MerkleBucket(
+            replication_pb2.MerkleBucketRequest(session_id=begin.session_id, buckets=buckets)
+        )
         keys = {item.raw_key for entries in reply.buckets for item in entries.items}
         assert not any(k.startswith(b"late") for k in keys) and b"key0" in keys, "bucket contents are as of S"
-        nodes = await stub.MerkleNodes(replication_pb2.MerkleNodesRequest(session_id=begin.session_id, level=0, indexes=[0]))
+        nodes = await stub.MerkleNodes(
+            replication_pb2.MerkleNodesRequest(session_id=begin.session_id, level=0, indexes=[0])
+        )
         assert [h.hex() for h in nodes.raw_hashes] == [begin.root] != [a.store.merkle.root]
         await stub.MerkleEnd(replication_pb2.MerkleEndRequest(session_id=begin.session_id))
         with pytest.raises(grpc.aio.AioRpcError):
-            await stub.MerkleNodes(replication_pb2.MerkleNodesRequest(session_id=begin.session_id, level=0, indexes=[0]))
+            await stub.MerkleNodes(
+                replication_pb2.MerkleNodesRequest(session_id=begin.session_id, level=0, indexes=[0])
+            )
     finally:
         await channel.close()
 
@@ -239,7 +270,11 @@ async def test_repair_during_concurrent_writes_converges(mcluster) -> None:
         stop.set()
         await task
     assert any(r["method"] == "merkle" and r["ok"] for r in b.repairs)
-    await _wait_until(lambda: cluster.in_sync("node-b", "node-a") and _same_data(cluster, "node-a", "node-b"), 15, "converged")
+    await _wait_until(
+        lambda: cluster.in_sync("node-b", "node-a") and _same_data(cluster, "node-a", "node-b"),
+        15,
+        "converged",
+    )
 
 
 async def test_keys_locked_by_an_undecided_transaction_are_not_changed(mcluster) -> None:
@@ -257,7 +292,12 @@ async def test_keys_locked_by_an_undecided_transaction_are_not_changed(mcluster)
     from miniredis.replication.replicator import merkle_repair_from_primary
 
     result = await merkle_repair_from_primary(
-        _primary_address(cluster), b.store, b.replica_servicer, b.progress, b.lamport_clock, "node-b",
+        _primary_address(cluster),
+        b.store,
+        b.replica_servicer,
+        b.progress,
+        b.lamport_clock,
+        "node-b",
         undecided_holder=b.txn.undecided_holder,
     )
     assert not result.ok and "locked by undecided transaction t-1" in result.reason
@@ -291,7 +331,9 @@ async def test_debug_commands_are_refused_without_the_flag(mcluster) -> None:
     cluster = await mcluster(persistent=False)
     reply = await cluster.command("node-b", "DEBUG", "CORRUPT", "k", "v")
     assert reply.startswith(b"-ERR DEBUG commands are disabled")
-    assert (await cluster.command("node-b", "DEBUG", "DROP", "k")).startswith(b"-ERR DEBUG commands are disabled")
+    assert (await cluster.command("node-b", "DEBUG", "DROP", "k")).startswith(
+        b"-ERR DEBUG commands are disabled"
+    )
     assert await cluster.command("node-b", "GET", "k") == b"$-1"
 
 
@@ -299,8 +341,15 @@ async def test_repair_command_fixes_corrupted_and_dropped_keys(tmp_path: Path) -
     cluster = DebugCluster(tmp_path)
     await cluster.start(*CORE)
     try:
-        await _wait_until(lambda: cluster.primaries() == ["node-a"] and cluster.follows("node-b", "node-a")
-                          and cluster.follows("node-c", "node-a"), 10, "bootstrap")
+        await _wait_until(
+            lambda: (
+                cluster.primaries() == ["node-a"]
+                and cluster.follows("node-b", "node-a")
+                and cluster.follows("node-c", "node-a")
+            ),
+            10,
+            "bootstrap",
+        )
         await _fill(cluster, 200)
         for i in range(3):
             assert await cluster.command("node-b", "DEBUG", "CORRUPT", f"key{i}", "bad") == b"+OK"
@@ -310,20 +359,34 @@ async def test_repair_command_fixes_corrupted_and_dropped_keys(tmp_path: Path) -
         merkle_b = json.loads(await cluster.command("node-b", "MERKLE"))
         assert merkle_b["root"] != root_a and merkle_b["buckets"] == 256
 
-        assert (await cluster.command("node-a", "REPAIR")).startswith(b"-ERR REPAIR refused"), "never on the primary"
+        assert (await cluster.command("node-a", "REPAIR")).startswith(b"-ERR REPAIR refused"), (
+            "never on the primary"
+        )
         stats = json.loads(await cluster.command("node-b", "REPAIR"))
         assert stats["ok"] and stats["method"] == "merkle"
         assert set(stats["changed_keys"]) == {f"key{i}" for i in range(5)}
-        assert 1 <= stats["buckets_differing"] <= 5 and stats["buckets_compared"] >= stats["buckets_differing"]
-        assert stats["keys_transferred"] < 50 and 0 < stats["bytes_transferred"]
+        assert (
+            1 <= stats["buckets_differing"] <= 5 and stats["buckets_compared"] >= stats["buckets_differing"]
+        )
+        assert stats["keys_transferred"] < 50 and stats["bytes_transferred"] > 0
         # With only 200 small keys the tree hashes cost more than the data itself, so no
         # size comparison here; scripts/merkle_benchmark.py measures where Merkle wins.
-        assert stats["full_snapshot_estimate_bytes"] > 0 and stats["source_keys"] == 200 and stats["duration_ms"] > 0
+        assert (
+            stats["full_snapshot_estimate_bytes"] > 0
+            and stats["source_keys"] == 200
+            and stats["duration_ms"] > 0
+        )
         assert json.loads(await cluster.command("node-b", "MERKLE"))["root"] == root_a
-        assert json.loads(await cluster.command("node-b", "MERKLE"))["last_repair"]["trigger"] == "REPAIR command"
+        assert (
+            json.loads(await cluster.command("node-b", "MERKLE"))["last_repair"]["trigger"]
+            == "REPAIR command"
+        )
         assert json.loads(await cluster.command("node-b", "VERIFY"))["ok"] is True
         assert (await cluster.staleness("node-a"))["node-b"]["status"] == "IN_SYNC"
-        assert await cluster.command("node-b", "GET", "key0") == b"v0" and await cluster.command("node-b", "GET", "key3") == b"v3"
+        assert (
+            await cluster.command("node-b", "GET", "key0") == b"v0"
+            and await cluster.command("node-b", "GET", "key3") == b"v3"
+        )
 
         from miniredis.gateway import serve
         from tests.test_gateway import http
@@ -335,7 +398,11 @@ async def test_repair_command_fixes_corrupted_and_dropped_keys(tmp_path: Path) -
             assert await cluster.command("node-c", "DEBUG", "DROP", "key7") == b":1"
             status, body = await http(port, "GET", "/merkle")
             assert status == 200 and body["roots_match"] is False
-            assert {n["node_id"]: n["root"] == root_a for n in body["nodes"]} == {"node-a": True, "node-b": True, "node-c": False}
+            assert {n["node_id"]: n["root"] == root_a for n in body["nodes"]} == {
+                "node-a": True,
+                "node-b": True,
+                "node-c": False,
+            }
             status, body = await http(port, "POST", "/repair/node-c")
             assert status == 200 and body["changed_keys"] == ["key7"]
             assert (await http(port, "POST", "/repair/node-a"))[0] == 409

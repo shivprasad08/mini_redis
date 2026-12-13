@@ -1,9 +1,5 @@
-import asyncio
-import os
 import re
 from pathlib import Path
-
-import pytest
 
 
 def test_dockerfile_structure():

@@ -13,12 +13,10 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from typing import Optional
 
 import grpc
 import pytest
 
-from miniredis.election.election import PeerEndpoint
 from miniredis.health.proto import health_pb2, health_pb2_grpc
 from miniredis.membership.config import ConfigMember
 from miniredis.membership.gossip import Gossip
@@ -34,7 +32,7 @@ ALL = (*CORE, "node-d")
 class MemberCluster(LocalCluster):
     """Three configured voters plus an optional node-d that joins with --seed only."""
 
-    def __init__(self, data_dir: Optional[Path] = None, **kwargs) -> None:
+    def __init__(self, data_dir: Path | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
         extra_tcp, extra_grpc = _free_ports(2)
         self.tcp["node-d"], self.grpc["node-d"] = extra_tcp, extra_grpc
@@ -44,11 +42,18 @@ class MemberCluster(LocalCluster):
     def config(self, node_id: str) -> NodeConfig:
         if node_id == "node-d":
             return NodeConfig(
-                node_id="node-d", host="127.0.0.1", port=self.tcp["node-d"], grpc_port=self.grpc["node-d"],
-                role="replica", seeds=[f"127.0.0.1:{self.grpc['node-a']}"],
-                write_mode=self.write_mode, election_algo=self.election_algo,
-                reconcile_interval_seconds=0.2, rpc_filter=self.faults.filter_for("node-d"),
-                gossip_interval_ms=100, suspicion_timeout_ms=600,
+                node_id="node-d",
+                host="127.0.0.1",
+                port=self.tcp["node-d"],
+                grpc_port=self.grpc["node-d"],
+                role="replica",
+                seeds=[f"127.0.0.1:{self.grpc['node-a']}"],
+                write_mode=self.write_mode,
+                election_algo=self.election_algo,
+                reconcile_interval_seconds=0.2,
+                rpc_filter=self.faults.filter_for("node-d"),
+                gossip_interval_ms=100,
+                suspicion_timeout_ms=600,
                 data_dir=str(self.data_dir / "node-d") if self.data_dir else None,
             )
         config = super().config(node_id)
@@ -61,7 +66,7 @@ class MemberCluster(LocalCluster):
     def voters(self, node_id: str) -> set[str]:
         return set(self.nodes[node_id].membership.config.voters)
 
-    def status_seen(self, observer: str, about: str) -> Optional[str]:
+    def status_seen(self, observer: str, about: str) -> str | None:
         member = self.nodes[observer].gossip.get(about)
         return member.status if member else None
 
@@ -75,9 +80,13 @@ async def mcluster(tmp_path: Path):
         clusters.append(cluster)
         await cluster.start(*CORE)
         await _wait_until(
-            lambda: cluster.primaries() == ["node-a"]
-            and cluster.follows("node-b", "node-a") and cluster.follows("node-c", "node-a"),
-            10, "bootstrap",
+            lambda: (
+                cluster.primaries() == ["node-a"]
+                and cluster.follows("node-b", "node-a")
+                and cluster.follows("node-c", "node-a")
+            ),
+            10,
+            "bootstrap",
         )
         return cluster
 
@@ -89,7 +98,9 @@ async def mcluster(tmp_path: Path):
 async def _join_d(cluster: MemberCluster) -> None:
     await cluster.start("node-d")
     await _wait_until(
-        lambda: all("node-d" in cluster.voters(n) for n in cluster.nodes), 20, "node-d becomes a voter everywhere"
+        lambda: all("node-d" in cluster.voters(n) for n in cluster.nodes),
+        20,
+        "node-d becomes a voter everywhere",
     )
 
 
@@ -99,7 +110,9 @@ async def _join_d(cluster: MemberCluster) -> None:
 async def test_gossip_converges(mcluster) -> None:
     cluster = await mcluster()
     await _wait_until(
-        lambda: all(cluster.status_seen(o, a) == "ALIVE" for o in CORE for a in CORE if o != a), 5, "all see all ALIVE"
+        lambda: all(cluster.status_seen(o, a) == "ALIVE" for o in CORE for a in CORE if o != a),
+        5,
+        "all see all ALIVE",
     )
     report = cluster.nodes["node-b"].members_report()
     assert {m["node_id"] for m in report["members"]} == set(CORE)
@@ -113,23 +126,35 @@ async def test_killed_node_is_suspected_then_dead_and_false_suspicion_is_refuted
     # Refutation: node-c is told node-a is SUSPECT; node-a must out-rank it.
     before = cluster.nodes["node-c"].gossip.get("node-a").incarnation
     a = cluster.nodes["node-a"].gossip.get("node-a")
-    cluster.nodes["node-c"].gossip.merge(membership_pb2.MemberState(
-        node_id="node-a", grpc_address=a.grpc_address, tcp_address=a.tcp_address, status="SUSPECT", incarnation=before,
-    ))
+    cluster.nodes["node-c"].gossip.merge(
+        membership_pb2.MemberState(
+            node_id="node-a",
+            grpc_address=a.grpc_address,
+            tcp_address=a.tcp_address,
+            status="SUSPECT",
+            incarnation=before,
+        )
+    )
     assert cluster.status_seen("node-c", "node-a") == "SUSPECT"
     await _wait_until(
-        lambda: cluster.status_seen("node-c", "node-a") == "ALIVE"
-        and cluster.nodes["node-c"].gossip.get("node-a").incarnation > before,
-        5, "node-a refutes the suspicion",
+        lambda: (
+            cluster.status_seen("node-c", "node-a") == "ALIVE"
+            and cluster.nodes["node-c"].gossip.get("node-a").incarnation > before
+        ),
+        5,
+        "node-a refutes the suspicion",
     )
 
     await cluster.stop("node-b")
     await _wait_until(
         lambda: all(cluster.status_seen(o, "node-b") in ("SUSPECT", "DEAD") for o in ("node-a", "node-c")),
-        5, "node-b suspected",
+        5,
+        "node-b suspected",
     )
     await _wait_until(
-        lambda: all(cluster.status_seen(o, "node-b") == "DEAD" for o in ("node-a", "node-c")), 5, "node-b dead everywhere"
+        lambda: all(cluster.status_seen(o, "node-b") == "DEAD" for o in ("node-a", "node-c")),
+        5,
+        "node-b dead everywhere",
     )
     # Gossip status never changes the voter configuration.
     assert all(cluster.voters(n) == set(CORE) for n in ("node-a", "node-c"))
@@ -152,7 +177,9 @@ async def test_join_learner_catches_up_then_becomes_voter(mcluster) -> None:
     history = [d for _, d in cluster.nodes["node-a"].membership.history]
     assert history == ["ADD_LEARNER node-d", "PROMOTE node-d"], "learner first, voter second"
     for i in range(5):
-        assert await cluster.command("node-d", "GET", f"pre{i}") == str(i).encode(), "caught up from the snapshot"
+        assert await cluster.command("node-d", "GET", f"pre{i}") == str(i).encode(), (
+            "caught up from the snapshot"
+        )
     assert await cluster.command("node-a", "SET", "post", "join") == b"+OK"
     await _wait_until(lambda: cluster.in_sync("node-d", "node-a"), 10, "node-d receives new writes")
     assert await cluster.command("node-d", "GET", "post") == b"join"
@@ -177,7 +204,9 @@ async def test_join_refused_without_majority(mcluster) -> None:
         assert "node-d" not in cluster.nodes["node-a"].membership.config.learners
         await asyncio.sleep(0.1)
     cluster.faults.heal()
-    await _wait_until(lambda: "node-d" in cluster.voters("node-a"), 20, "join succeeds once the majority is back")
+    await _wait_until(
+        lambda: "node-d" in cluster.voters("node-a"), 20, "join succeeds once the majority is back"
+    )
 
 
 async def test_configuration_changes_are_serialized(mcluster) -> None:
@@ -192,7 +221,9 @@ async def test_configuration_changes_are_serialized(mcluster) -> None:
     assert set(manager.config.learners) == {"node-x", "node-y"}
     assert set(manager.config.voters) == set(CORE), "learners never become voters by themselves"
     await _wait_until(
-        lambda: all(cluster.nodes[n].membership.config.epoch == 2 for n in CORE), 5, "config committed everywhere"
+        lambda: all(cluster.nodes[n].membership.config.epoch == 2 for n in CORE),
+        5,
+        "config committed everywhere",
     )
 
 
@@ -201,12 +232,19 @@ async def test_leave_shrinks_the_voter_set(mcluster) -> None:
     await _join_d(cluster)
     assert await cluster.command("node-d", "LEAVE") == b"+OK"
     await _wait_until(
-        lambda: all(cluster.voters(n) == set(CORE) for n in CORE)
-        and all(cluster.nodes[n].membership.config.majority == 2 for n in CORE),
-        10, "voters back to 3, majority 2",
+        lambda: (
+            all(cluster.voters(n) == set(CORE) for n in CORE)
+            and all(cluster.nodes[n].membership.config.majority == 2 for n in CORE)
+        ),
+        10,
+        "voters back to 3, majority 2",
     )
-    await _wait_until(lambda: all(cluster.status_seen(n, "node-d") == "LEFT" for n in CORE), 5, "LEFT gossiped")
-    assert (await cluster.command("node-a", "LEAVE")).startswith(b"-ERR leave refused"), "primary cannot leave"
+    await _wait_until(
+        lambda: all(cluster.status_seen(n, "node-d") == "LEFT" for n in CORE), 5, "LEFT gossiped"
+    )
+    assert (await cluster.command("node-a", "LEAVE")).startswith(b"-ERR leave refused"), (
+        "primary cannot leave"
+    )
 
 
 async def test_split_brain_safety_after_join(mcluster) -> None:
@@ -215,7 +253,9 @@ async def test_split_brain_safety_after_join(mcluster) -> None:
     for left in ("node-a", "node-b"):
         for right in ("node-c", "node-d"):
             cluster.faults.cut(left, right)
-    await _wait_until(lambda: not cluster.write_authorized(), 10, "no side keeps write authority (2 of 4 each)")
+    await _wait_until(
+        lambda: not cluster.write_authorized(), 10, "no side keeps write authority (2 of 4 each)"
+    )
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:  # long enough for elections on both sides to be attempted
         assert not cluster.write_authorized()
@@ -232,7 +272,11 @@ async def test_election_with_four_voters(mcluster, election_algo: str) -> None:
     await cluster.stop("node-a")
     await _wait_until(lambda: cluster.primaries() == ["node-d"], 20, "highest voter node-d elected by 3 of 4")
     assert await cluster.command("node-d", "SET", "k", "v") == b"+OK"
-    await _wait_until(lambda: cluster.in_sync("node-b", "node-d") and cluster.in_sync("node-c", "node-d"), 10, "replicas follow")
+    await _wait_until(
+        lambda: cluster.in_sync("node-b", "node-d") and cluster.in_sync("node-c", "node-d"),
+        10,
+        "replicas follow",
+    )
     assert cluster.max_concurrent_primaries == 1
 
 
@@ -243,7 +287,9 @@ async def test_quorum_writes_use_the_new_majority(mcluster) -> None:
     assert await cluster.command("node-a", "SET", "k1", "v") == b"+OK", "3 of 4 voters is a majority"
     await cluster.stop("node-c")
     # node-a + node-d would be a majority of the old 3-voter set, but not of 4.
-    await _wait_until(lambda: not cluster.nodes["node-a"].write_gate.can_serve_writes, 10, "2 of 4 is a minority")
+    await _wait_until(
+        lambda: not cluster.nodes["node-a"].write_gate.can_serve_writes, 10, "2 of 4 is a minority"
+    )
     assert (await cluster.command("node-a", "SET", "k2", "v")).startswith(b"-ERR")
 
 
@@ -257,7 +303,9 @@ async def test_restart_preserves_voter_configuration(mcluster) -> None:
         assert set(cluster.nodes[node].membership.config.voters) == set(ALL)
         assert cluster.nodes[node].membership.config.epoch == epoch
     await _wait_until(
-        lambda: cluster.in_sync("node-d", "node-a") and cluster.in_sync("node-b", "node-a"), 15, "restarted voters rejoin"
+        lambda: cluster.in_sync("node-d", "node-a") and cluster.in_sync("node-b", "node-a"),
+        15,
+        "restarted voters rejoin",
     )
     assert cluster.nodes["node-a"].membership.config.epoch == epoch, "no new join after restart"
 
@@ -302,8 +350,11 @@ def test_left_is_final_until_the_node_restarts_with_a_newer_incarnation() -> Non
 
     def state(status: str, incarnation: int) -> membership_pb2.MemberState:
         return membership_pb2.MemberState(
-            node_id="node-d", grpc_address="127.0.0.1:3", tcp_address="127.0.0.1:4",
-            status=status, incarnation=incarnation,
+            node_id="node-d",
+            grpc_address="127.0.0.1:3",
+            tcp_address="127.0.0.1:4",
+            status=status,
+            incarnation=incarnation,
         )
 
     view.merge(state("ALIVE", 10))
@@ -327,9 +378,12 @@ async def test_node_that_left_rejoins_when_started_again(mcluster) -> None:
     await _join_d(cluster)
     assert cluster.nodes["node-a"].membership.config.epoch > left_epoch
     await _wait_until(
-        lambda: cluster.nodes["node-a"].gossip.get("node-d") is not None
-        and cluster.nodes["node-a"].gossip.get("node-d").status == "ALIVE",
-        10, "node-d is ALIVE again in gossip",
+        lambda: (
+            cluster.nodes["node-a"].gossip.get("node-d") is not None
+            and cluster.nodes["node-a"].gossip.get("node-d").status == "ALIVE"
+        ),
+        10,
+        "node-d is ALIVE again in gossip",
     )
 
 
@@ -367,7 +421,9 @@ class EpochMonitor:
 async def _fail_over_to_c(cluster: MemberCluster) -> None:
     await cluster.stop("node-a")
     await _wait_until(
-        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "node-c takes over"
+        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"),
+        15,
+        "node-c takes over",
     )
 
 
@@ -386,17 +442,22 @@ async def test_new_leader_completes_a_prepared_change_before_its_own(mcluster) -
     await _fail_over_to_c(cluster)
 
     c = cluster.nodes["node-c"]
-    ok, error = await c.membership.propose("ADD_LEARNER", ConfigMember("node-y", "127.0.0.1:3", "127.0.0.1:4"))
+    ok, error = await c.membership.propose(
+        "ADD_LEARNER", ConfigMember("node-y", "127.0.0.1:3", "127.0.0.1:4")
+    )
     assert ok, error
     term_c = c.election.election_epoch
     assert term_c > term_a
     final = c.membership.config
     # The predecessor's change was completed first (epoch 1), then the new one (epoch 2).
     assert final.epoch == 2 and final.term == term_c and set(final.learners) == {"node-x", "node-y"}
-    await _wait_until(lambda: cluster.nodes["node-b"].membership.config.version == final.version, 5, "node-b converges")
+    await _wait_until(
+        lambda: cluster.nodes["node-b"].membership.config.version == final.version, 5, "node-b converges"
+    )
     assert _membership(cluster.nodes["node-b"].membership.config) == _membership(final)
     assert [h for h in c.membership.history if h[0] in (1, 2)] == [
-        (1, "completed the previous leader's change"), (2, "ADD_LEARNER node-y")
+        (1, "completed the previous leader's change"),
+        (2, "ADD_LEARNER node-y"),
     ]
     # epoch 1 may be replaced within one sample, but if seen it is the completed change
     assert monitor.seen.get(1, set()) <= {(frozenset(base.voters), frozenset({"node-x"}))}
@@ -416,7 +477,9 @@ async def test_returning_old_primary_does_not_override_the_new_leader(mcluster) 
     await _fail_over_to_c(cluster)
 
     c = cluster.nodes["node-c"]
-    ok, error = await c.membership.propose("ADD_LEARNER", ConfigMember("node-y", "127.0.0.1:3", "127.0.0.1:4"))
+    ok, error = await c.membership.propose(
+        "ADD_LEARNER", ConfigMember("node-y", "127.0.0.1:3", "127.0.0.1:4")
+    )
     assert ok, error
     newer = c.membership.config
     assert newer.epoch == 1 and newer.version > stale.version  # same epoch number, newer leader term
@@ -424,7 +487,9 @@ async def test_returning_old_primary_does_not_override_the_new_leader(mcluster) 
 
     await cluster.start("node-a")  # loads its stale epoch-1 configuration from disk
     await _wait_until(
-        lambda: cluster.nodes["node-a"].membership.config.version == newer.version, 10, "node-a adopts the newer configuration"
+        lambda: cluster.nodes["node-a"].membership.config.version == newer.version,
+        10,
+        "node-a adopts the newer configuration",
     )
     # Its old leadership can no longer finish the stale change anywhere.
     replies = await cluster.nodes["node-a"].membership._broadcast(
@@ -457,7 +522,9 @@ async def test_dead_voter_fails_locks_and_snapshots_fast_until_removed(mcluster)
 
     # The operator removes the dead voter from any node; the primary commits it.
     assert await cluster.command("node-b", "LEAVE", "node-d") == b"+OK"
-    await _wait_until(lambda: all(cluster.voters(n) == set(CORE) for n in CORE), 10, "node-d removed everywhere")
+    await _wait_until(
+        lambda: all(cluster.voters(n) == set(CORE) for n in CORE), 10, "node-d removed everywhere"
+    )
     token = await a.lock_manager.acquire("res", timeout_seconds=3)
     await a.lock_manager.release("res", token=str(token))
     assert (await a.snapshots.initiate(timeout_ms=3000))["status"] == "COMPLETED"
@@ -465,9 +532,13 @@ async def test_dead_voter_fails_locks_and_snapshots_fast_until_removed(mcluster)
 
 async def test_learner_takes_part_in_locks_and_snapshots(mcluster) -> None:
     cluster = await mcluster()
-    cluster.faults.block("node-a", "node-d", {"GetProgress"})  # primary cannot confirm catch-up: stays a learner
+    cluster.faults.block(
+        "node-a", "node-d", {"GetProgress"}
+    )  # primary cannot confirm catch-up: stays a learner
     await cluster.start("node-d")
-    await _wait_until(lambda: "node-d" in cluster.nodes["node-a"].membership.config.learners, 10, "node-d is a learner")
+    await _wait_until(
+        lambda: "node-d" in cluster.nodes["node-a"].membership.config.learners, 10, "node-d is a learner"
+    )
     assert cluster.voters("node-a") == set(CORE) and cluster.nodes["node-a"].membership.config.majority == 2
 
     snapshot = await cluster.nodes["node-a"].snapshots.initiate(timeout_ms=3000)
@@ -481,12 +552,16 @@ async def test_ring_is_rebuilt_from_the_committed_voters(mcluster) -> None:
     cluster = await mcluster(election_algo="ring")
     await _join_d(cluster)
     await _wait_until(
-        lambda: all(cluster.nodes[n].election._get_ordered_ring() == sorted(ALL) for n in ALL), 10, "4-node ring"
+        lambda: all(cluster.nodes[n].election._get_ordered_ring() == sorted(ALL) for n in ALL),
+        10,
+        "4-node ring",
     )
     ok, error = await cluster.nodes["node-d"].leave()
     assert ok, error
     await _wait_until(
-        lambda: all(cluster.nodes[n].election._get_ordered_ring() == sorted(CORE) for n in CORE), 10, "3-node ring"
+        lambda: all(cluster.nodes[n].election._get_ordered_ring() == sorted(CORE) for n in CORE),
+        10,
+        "3-node ring",
     )
 
 
@@ -507,9 +582,15 @@ async def test_ping_req_is_answered() -> None:
     """Indirect probes (SWIM ping-req) relay a ping to the target and report the result."""
     view = Gossip("node-a", "127.0.0.1:1", "127.0.0.1:2")
     request = membership_pb2.PingRequest(
-        sender=membership_pb2.MemberState(node_id="node-b", grpc_address="127.0.0.1:3", tcp_address="127.0.0.1:4",
-                                          status="ALIVE", incarnation=1),
-        target_id="node-c", target_address="127.0.0.1:5",
+        sender=membership_pb2.MemberState(
+            node_id="node-b",
+            grpc_address="127.0.0.1:3",
+            tcp_address="127.0.0.1:4",
+            status="ALIVE",
+            incarnation=1,
+        ),
+        target_id="node-c",
+        target_address="127.0.0.1:5",
     )
     view._rpc_filter = lambda method, address: False  # target unreachable: no network needed
     view._on_config_hint = lambda address, epoch: None  # as on a real node: versions are compared

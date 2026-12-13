@@ -7,19 +7,20 @@ Mutex managers for M16:
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
 import logging
 import uuid
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Optional, Set
+from typing import Any
 
 import grpc
 
-from miniredis.peer_channel import open_peer_channel
 from miniredis.cluster import WriteAdmissionGate
 from miniredis.logical_clock import LamportClock, log_lamport_event
-from miniredis.mutex.protocol import FencingToken, LockState
 from miniredis.mutex.proto import mutex_pb2, mutex_pb2_grpc
+from miniredis.mutex.protocol import FencingToken, LockState
+from miniredis.peer_channel import open_peer_channel
 
 logger = logging.getLogger(__name__)
 
@@ -38,11 +39,11 @@ class ResourceState:
     our_ts: int = 0
     our_request_id: str = ""
     client_id: str = ""
-    acquired_token: Optional[FencingToken] = None
-    replies_needed: Set[str] = field(default_factory=set)
+    acquired_token: FencingToken | None = None
+    replies_needed: set[str] = field(default_factory=set)
     deferred: list[DeferredRequest] = field(default_factory=list)
-    waiter_event: Optional[asyncio.Event] = None
-    deadlock_cycle: Optional[list[str]] = None  # set when chosen as M19 victim
+    waiter_event: asyncio.Event | None = None
+    deadlock_cycle: list[str] | None = None  # set when chosen as M19 victim
 
 
 class DeadlockError(RuntimeError):
@@ -67,7 +68,7 @@ class BaseLockManager:
     async def release(
         self,
         resource_id: str,
-        token: Optional[str] = None,
+        token: str | None = None,
         client_id: str = "",
     ) -> bool:
         raise NotImplementedError
@@ -86,18 +87,23 @@ class RicartAgrawalaManager(BaseLockManager):
         self,
         node_id: str,
         peer_addresses: Mapping[str, str],
-        lamport_clock: Optional[LamportClock] = None,
-        epoch_provider: Optional[Callable[[], int]] = None,
+        lamport_clock: LamportClock | None = None,
+        epoch_provider: Callable[[], int] | None = None,
         rpc_timeout_seconds: float = 2.0,
-        rpc_filter: Optional[Callable[[str, str], bool]] = None,
+        rpc_filter: Callable[[str, str], bool] | None = None,
         probe_interval_seconds: float = 0.5,
     ) -> None:
         self._node_id = node_id
         # M19 edge-chasing state
         self._probe_interval = probe_interval_seconds
         self._seen_probes: OrderedDict[tuple[str, str], None] = OrderedDict()
-        self.deadlock_stats = {"probes_sent": 0, "probes_received": 0, "duplicates": 0,
-                               "detected": 0, "aborted": 0}
+        self.deadlock_stats = {
+            "probes_sent": 0,
+            "probes_received": 0,
+            "duplicates": 0,
+            "detected": 0,
+            "aborted": 0,
+        }
         self._peer_addresses = dict(peer_addresses)  # peer_id -> grpc_address
         self._lamport_clock = lamport_clock or LamportClock()
         self._epoch_provider = epoch_provider or (lambda: 0)
@@ -157,12 +163,12 @@ class RicartAgrawalaManager(BaseLockManager):
 
     def waiting_for(self) -> set[str]:
         """Nodes this node currently waits on (outgoing wait-for edges)."""
-        return {
-            p for r in self._resources.values() if r.state == LockState.WANTED for p in r.replies_needed
-        }
+        return {p for r in self._resources.values() if r.state == LockState.WANTED for p in r.replies_needed}
 
     async def _probe_loop(self, res: ResourceState) -> None:
-        while res.state == LockState.WANTED and res.waiter_event is not None and not res.waiter_event.is_set():
+        while (
+            res.state == LockState.WANTED and res.waiter_event is not None and not res.waiter_event.is_set()
+        ):
             await asyncio.sleep(self._probe_interval)
             if res.state != LockState.WANTED:
                 return
@@ -184,14 +190,23 @@ class RicartAgrawalaManager(BaseLockManager):
         stub = self._stubs.get(target)
         if stub is None:
             return
-        if self._rpc_filter is not None and not self._rpc_filter("Probe", self._peer_addresses.get(target, "")):
+        if self._rpc_filter is not None and not self._rpc_filter(
+            "Probe", self._peer_addresses.get(target, "")
+        ):
             return
         try:
             ts = await self._lamport_clock.tick()
             self.deadlock_stats["probes_sent"] += 1
             await asyncio.wait_for(
-                stub.Probe(mutex_pb2.ProbeMessage(initiator_id=initiator, probe_id=probe_id,
-                                                  sender_id=self._node_id, path=path, lamport_timestamp=ts)),
+                stub.Probe(
+                    mutex_pb2.ProbeMessage(
+                        initiator_id=initiator,
+                        probe_id=probe_id,
+                        sender_id=self._node_id,
+                        path=path,
+                        lamport_timestamp=ts,
+                    )
+                ),
                 timeout=self._rpc_timeout_seconds,
             )
         except Exception as exc:  # lost probe: detection is retried next interval
@@ -303,14 +318,19 @@ class RicartAgrawalaManager(BaseLockManager):
                     )
                 logger.debug(
                     "[%s] Deferring lock reply for %s to %s (req_id=%s)",
-                    self._node_id, resource_id, requesting_node_id, request_id
+                    self._node_id,
+                    resource_id,
+                    requesting_node_id,
+                    request_id,
                 )
                 return False, True, ""
             else:
                 # Grant immediately
                 logger.debug(
                     "[%s] Granting lock reply for %s immediately to %s",
-                    self._node_id, resource_id, requesting_node_id
+                    self._node_id,
+                    resource_id,
+                    requesting_node_id,
                 )
                 return True, False, ""
 
@@ -340,7 +360,10 @@ class RicartAgrawalaManager(BaseLockManager):
                     res.replies_needed.remove(responder_node_id)
                     logger.debug(
                         "[%s] Received grant from %s for %s. Remaining replies: %s",
-                        self._node_id, responder_node_id, resource_id, res.replies_needed
+                        self._node_id,
+                        responder_node_id,
+                        resource_id,
+                        res.replies_needed,
                     )
                     if not res.replies_needed and res.waiter_event:
                         res.waiter_event.set()
@@ -413,7 +436,10 @@ class RicartAgrawalaManager(BaseLockManager):
                         "[%s] Peer %s failed during LockRequest for %s: %s",
                         # str(): a retained log record must not pin the
                         # exception's traceback (and its gRPC channel).
-                        self._node_id, peer_id, resource_id, str(result)
+                        self._node_id,
+                        peer_id,
+                        resource_id,
+                        str(result),
                     )
                     # Classical Ricart-Agrawala requires affirmative replies from ALL nodes.
                     # Unreachable participant means acquisition failure.
@@ -443,16 +469,16 @@ class RicartAgrawalaManager(BaseLockManager):
         prober = asyncio.create_task(self._probe_loop(res))
         try:
             await asyncio.wait_for(res.waiter_event.wait(), timeout=timeout_seconds)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             async with self._lock:
                 logger.warning(
                     "[%s] Timed out waiting for replies for %s (needed: %s)",
-                    self._node_id, resource_id, res.replies_needed
+                    self._node_id,
+                    resource_id,
+                    res.replies_needed,
                 )
                 await self._cleanup_failed_acquisition(resource_id)
-                raise TimeoutError(
-                    f"Timed out waiting for Ricart-Agrawala replies from {res.replies_needed}"
-                )
+                raise TimeoutError(f"Timed out waiting for Ricart-Agrawala replies from {res.replies_needed}")
         finally:
             prober.cancel()
 
@@ -475,7 +501,7 @@ class RicartAgrawalaManager(BaseLockManager):
     async def _send_request_lock(
         self,
         peer_id: str,
-        stub: Optional[mutex_pb2_grpc.MutexServiceStub],
+        stub: mutex_pb2_grpc.MutexServiceStub | None,
         resource_id: str,
         request_id: str,
         lamport_ts: int,
@@ -591,7 +617,7 @@ class RicartAgrawalaManager(BaseLockManager):
     async def release(
         self,
         resource_id: str,
-        token: Optional[str] = None,
+        token: str | None = None,
         client_id: str = "",
     ) -> bool:
         """Release the held lock and grant access to deferred peer requests."""
@@ -608,9 +634,7 @@ class RicartAgrawalaManager(BaseLockManager):
                     )
 
             if client_id and res.client_id and client_id != res.client_id:
-                raise PermissionError(
-                    f"Cannot release lock owned by client {res.client_id}"
-                )
+                raise PermissionError(f"Cannot release lock owned by client {res.client_id}")
 
             res.state = LockState.RELEASED
             res.acquired_token = None
@@ -635,6 +659,7 @@ class RicartAgrawalaManager(BaseLockManager):
 # Centralized Lock Manager (Primary Baseline)
 # ────────────────────────────────────────────────────────────────────
 
+
 @dataclass
 class CentralizedHolder:
     resource_id: str
@@ -652,11 +677,11 @@ class CentralizedLockManager(BaseLockManager):
         node_id: str,
         role: str,
         primary_address: str = "",
-        write_gate: Optional[WriteAdmissionGate] = None,
-        lamport_clock: Optional[LamportClock] = None,
-        epoch_provider: Optional[Callable[[], int]] = None,
+        write_gate: WriteAdmissionGate | None = None,
+        lamport_clock: LamportClock | None = None,
+        epoch_provider: Callable[[], int] | None = None,
         rpc_timeout_seconds: float = 2.0,
-        rpc_filter: Optional[Callable[[str, str], bool]] = None,
+        rpc_filter: Callable[[str, str], bool] | None = None,
     ) -> None:
         self._node_id = node_id
         self._role = role  # "primary" or "replica"
@@ -672,8 +697,8 @@ class CentralizedLockManager(BaseLockManager):
         self._lock_condition = asyncio.Condition()
 
         # Primary stub if replica
-        self._primary_channel: Optional[grpc.aio.Channel] = None
-        self._primary_stub: Optional[mutex_pb2_grpc.MutexServiceStub] = None
+        self._primary_channel: grpc.aio.Channel | None = None
+        self._primary_stub: mutex_pb2_grpc.MutexServiceStub | None = None
         if self._role != "primary" and self._primary_address:
             self._primary_channel = open_peer_channel(self._primary_address)
             self._primary_stub = mutex_pb2_grpc.MutexServiceStub(self._primary_channel)
@@ -734,7 +759,7 @@ class CentralizedLockManager(BaseLockManager):
                     raise TimeoutError(f"Timed out waiting for centralized lock on {resource_id}")
                 try:
                     await asyncio.wait_for(self._lock_condition.wait(), timeout=remaining)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     raise TimeoutError(f"Timed out waiting for centralized lock on {resource_id}")
 
             self._counter += 1
@@ -781,7 +806,7 @@ class CentralizedLockManager(BaseLockManager):
     async def release(
         self,
         resource_id: str,
-        token: Optional[str] = None,
+        token: str | None = None,
         client_id: str = "",
     ) -> bool:
         if self._role != "primary":
@@ -802,9 +827,7 @@ class CentralizedLockManager(BaseLockManager):
                     )
 
             if client_id and holder.client_id and client_id != holder.client_id:
-                raise PermissionError(
-                    f"Cannot release lock: owned by client {holder.client_id}"
-                )
+                raise PermissionError(f"Cannot release lock: owned by client {holder.client_id}")
 
             del self._held_locks[resource_id]
             self._lock_condition.notify_all()
@@ -813,7 +836,7 @@ class CentralizedLockManager(BaseLockManager):
     async def _remote_release(
         self,
         resource_id: str,
-        token: Optional[str],
+        token: str | None,
         client_id: str,
     ) -> bool:
         req_ts = await self._lamport_clock.tick()

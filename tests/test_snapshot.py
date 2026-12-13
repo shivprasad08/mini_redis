@@ -53,7 +53,9 @@ class FakeNet:
 
     async def deliver(self, sender: str, receiver: str) -> str:
         request, future = self.queues[(sender, receiver)].popleft()
-        status = await self.managers[receiver].handle_marker(request.snapshot_id, request.initiator_id, sender)
+        status = await self.managers[receiver].handle_marker(
+            request.snapshot_id, request.initiator_id, sender
+        )
         future.set_result(replication_pb2.SnapshotMarkerAck(status=status))
         return status
 
@@ -96,15 +98,19 @@ async def test_marker_rules_channel_state_and_single_recording() -> None:
 
     # A message on c->b after b recorded and before c's marker is channel state.
     net.managers["b"].on_channel_message("c", {"sequence": 41})
-    assert await net.deliver("a", "c") == "recorded"     # c records and sends markers
+    assert await net.deliver("a", "c") == "recorded"  # c records and sends markers
     assert await net.deliver("c", "b") == "closed"
     net.managers["b"].on_channel_message("c", {"sequence": 42})  # after the marker: not recorded
     assert [m["sequence"] for m in b.channels["c"].messages] == [41]
     assert b.done.is_set()
 
     # Duplicate markers are idempotent: no second recording, counted once.
-    net.queues[("c", "b")].append((replication_pb2.SnapshotMarkerRequest(snapshot_id=SID, initiator_id="a"),
-                                   asyncio.get_running_loop().create_future()))
+    net.queues[("c", "b")].append(
+        (
+            replication_pb2.SnapshotMarkerRequest(snapshot_id=SID, initiator_id="a"),
+            asyncio.get_running_loop().create_future(),
+        )
+    )
     assert await net.deliver("c", "b") == "duplicate"
     assert net.captures["b"] == 1 and b.channels["c"].duplicate_markers == 1
 
@@ -132,10 +138,17 @@ async def test_invalid_unknown_stale_and_busy_markers() -> None:
     assert await b.handle_marker(SID, "a", "a") == "stale"
     assert not valid_snapshot_id("snap-a-xyz")
 
-    limited = SnapshotManager("b", {"a": PeerEndpoint("a", "a:1", "a:2")}, _FakeLinks(net, "b"),
-                              lambda: {}, lambda: 1, max_active=1)
-    other = SnapshotManager("c", {"x": PeerEndpoint("x", "x:1", "x:2"), "a": PeerEndpoint("a", "a:1", "a:2")},
-                            _FakeLinks(net, "c"), lambda: {}, lambda: 1, max_active=1)
+    limited = SnapshotManager(
+        "b", {"a": PeerEndpoint("a", "a:1", "a:2")}, _FakeLinks(net, "b"), lambda: {}, lambda: 1, max_active=1
+    )
+    other = SnapshotManager(
+        "c",
+        {"x": PeerEndpoint("x", "x:1", "x:2"), "a": PeerEndpoint("a", "a:1", "a:2")},
+        _FakeLinks(net, "c"),
+        lambda: {},
+        lambda: 1,
+        max_active=1,
+    )
     assert await other.handle_marker("snap-a-aaaaaaaaaaaa", "a", "a") == "recorded"  # still waiting for x
     assert await other.handle_marker("snap-a-bbbbbbbbbbbb", "a", "a") == "busy"
     del limited
@@ -158,7 +171,9 @@ def test_link_guard_enforces_per_sender_order() -> None:
 
 
 class SnapCluster(LocalCluster):
-    def __init__(self, latency_ms: dict[str, float] | None = None, snapshot_timeout_ms: int = 5000, **kw) -> None:
+    def __init__(
+        self, latency_ms: dict[str, float] | None = None, snapshot_timeout_ms: int = 5000, **kw
+    ) -> None:
         super().__init__(**kw)
         self.latency_ms = latency_ms or {}
         self.snapshot_timeout_ms = snapshot_timeout_ms
@@ -179,9 +194,11 @@ async def snap_cluster():
         clusters.append(cluster)
         await cluster.start(*NODE_IDS)
         await _wait_until(
-            lambda: cluster.primaries() == ["node-a"]
-            and cluster.follows("node-b", "node-a")
-            and cluster.follows("node-c", "node-a"),
+            lambda: (
+                cluster.primaries() == ["node-a"]
+                and cluster.follows("node-b", "node-a")
+                and cluster.follows("node-c", "node-a")
+            ),
             10,
             "bootstrap",
         )
@@ -233,7 +250,9 @@ async def test_snapshot_of_healthy_cluster(snap_cluster) -> None:
     cluster = await snap_cluster()
     for i in range(5):
         assert await cluster.command("node-a", "SET", f"k{i}", str(i)) == b"+OK"
-    await _wait_until(lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 5, "sync")
+    await _wait_until(
+        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 5, "sync"
+    )
 
     result = await _snapshot(cluster, "node-a")
     assert result["algorithm"] == "chandy-lamport"
@@ -243,7 +262,10 @@ async def test_snapshot_of_healthy_cluster(snap_cluster) -> None:
         progress = cluster.nodes[node_id].progress.snapshot()
         assert state["status"] == "COMPLETE"
         assert (state["epoch"], state["last_applied_sequence"], state["history_digest"]) == (
-            progress.epoch, 5, progress.history_digest)
+            progress.epoch,
+            5,
+            progress.history_digest,
+        )
         assert state["key_count"] == 5
     assert result["epoch"] == cluster.nodes["node-a"].election.election_epoch
     assert_consistent_cut(result)
@@ -260,7 +282,9 @@ async def test_in_flight_writes_are_recorded_as_channel_state(snap_cluster) -> N
     so node-b records before those writes arrive and must capture them on a->b."""
     cluster = await snap_cluster(latency_ms={"node-a": 150})
     for i in range(3):
-        assert await cluster.command("node-a", "SET", f"k{i}", str(i)) == b"+OK"  # async: acked before delivery
+        assert (
+            await cluster.command("node-a", "SET", f"k{i}", str(i)) == b"+OK"
+        )  # async: acked before delivery
 
     result = await _snapshot(cluster, "node-c")
     assert_consistent_cut(result)
@@ -304,7 +328,9 @@ async def test_fifo_links_keep_concurrent_writes_in_sequence(snap_cluster) -> No
     cluster = await snap_cluster(latency_ms={"node-a": 10})
     replies = await asyncio.gather(*(cluster.command("node-a", "SET", f"c{i}", str(i)) for i in range(40)))
     assert all(r == b"+OK" for r in replies)
-    await _wait_until(lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "sync")
+    await _wait_until(
+        lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "sync"
+    )
     for node_id in ("node-b", "node-c"):
         node = cluster.nodes[node_id]
         assert not node.progress.snapshot().gap_detected
@@ -319,7 +345,9 @@ async def test_snapshot_fails_fast_when_a_node_is_down(snap_cluster) -> None:
     started = asyncio.get_running_loop().time()
     reply = await cluster.command("node-a", "SNAPSHOT")
     assert reply.startswith(b"-ERR SNAPSHOT") and b"FAILED" in reply and b"node-b" in reply, reply
-    assert asyncio.get_running_loop().time() - started < 4.5, "an undeliverable marker fails the snapshot early"
+    assert asyncio.get_running_loop().time() - started < 4.5, (
+        "an undeliverable marker fails the snapshot early"
+    )
     for node in cluster.nodes.values():
         assert not node.snapshots.recording_active()
         assert not node.snapshots._snapshots, "coordination state cleaned up"  # noqa: SLF001
@@ -345,7 +373,10 @@ async def test_snapshot_times_out_when_a_marker_is_lost(snap_cluster) -> None:
 async def test_snapshot_command_errors(snap_cluster) -> None:
     cluster = await snap_cluster()
     assert await cluster.command("node-a", "SNAPSHOT", "GET", "nope") == b"-ERR invalid snapshot id"
-    assert await cluster.command("node-a", "SNAPSHOT", "GET", "snap-node-a-0123456789ab") == b"-ERR unknown snapshot id"
+    assert (
+        await cluster.command("node-a", "SNAPSHOT", "GET", "snap-node-a-0123456789ab")
+        == b"-ERR unknown snapshot id"
+    )
     assert (await cluster.command("node-a", "SNAPSHOT", "BOGUS")).startswith(b"-ERR syntax error")
 
 

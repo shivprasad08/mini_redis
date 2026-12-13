@@ -59,8 +59,9 @@ import asyncio
 import logging
 import time
 from collections import Counter, OrderedDict
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any
 
 import grpc
 
@@ -73,11 +74,16 @@ from miniredis.txn.proto import txn_pb2, txn_pb2_grpc
 logger = logging.getLogger(__name__)
 
 PREPARING, PREPARED, COMMITTED, ABORTED, UNKNOWN, IN_DOUBT = (
-    "PREPARING", "PREPARED", "COMMITTED", "ABORTED", "UNKNOWN", "IN_DOUBT",
+    "PREPARING",
+    "PREPARED",
+    "COMMITTED",
+    "ABORTED",
+    "UNKNOWN",
+    "IN_DOUBT",
 )
 DECIDED = (COMMITTED, ABORTED)
 RESOLVE_INTERVAL_SECONDS = 0.3  # while undecided transactions are known
-RESOLVE_IDLE_SECONDS = 3.0      # otherwise: poll the participants' in-doubt lists rarely
+RESOLVE_IDLE_SECONDS = 3.0  # otherwise: poll the participants' in-doubt lists rarely
 MAX_HISTORY = 500
 
 Ops = list[tuple[str, bytes, bytes]]
@@ -101,11 +107,11 @@ class Txn:
     state: str = PREPARED
     reason: str = ""
     votes: dict[str, str] = field(default_factory=dict)
-    fenced: bool = False      # a newer primary asked: this coordinator may no longer COMMIT
-    applied: bool = False     # the TXN entry is applied to this node's store
-    in_doubt: bool = False    # recovery found it blocked on an unreachable participant
+    fenced: bool = False  # a newer primary asked: this coordinator may no longer COMMIT
+    applied: bool = False  # the TXN entry is applied to this node's store
+    in_doubt: bool = False  # recovery found it blocked on an unreachable participant
     started_ms: int = field(default_factory=lambda: int(time.time() * 1000))
-    decided_ms: Optional[int] = None
+    decided_ms: int | None = None
 
     @property
     def keys(self) -> set[bytes]:
@@ -151,35 +157,35 @@ class TxnManager:
         leader_epoch: Callable[[], int],
         is_primary: Callable[[], bool],
         members: Callable[[], dict[str, Any]],
-        lamport_clock: Optional[LamportClock] = None,
-        rpc_filter: Optional[Callable[[str, str], bool]] = None,
+        lamport_clock: LamportClock | None = None,
+        rpc_filter: Callable[[str, str], bool] | None = None,
         timeout_ms: int = 2000,
     ) -> None:
         self.node_id = node_id
         self._store = store
         self._ledger = ledger
-        self._fence_epoch = epoch_provider      # highest leadership epoch this node accepted
-        self._leader_epoch = leader_epoch       # this node's election epoch
+        self._fence_epoch = epoch_provider  # highest leadership epoch this node accepted
+        self._leader_epoch = leader_epoch  # this node's election epoch
         self._is_primary = is_primary
         self._members = members
         self._lamport = lamport_clock or LamportClock()
         self._rpc_filter = rpc_filter
         self.timeout_ms = timeout_ms
-        self._txns: "OrderedDict[str, Txn]" = OrderedDict()
+        self._txns: OrderedDict[str, Txn] = OrderedDict()
         self._locks: dict[bytes, str] = {}
         self._active: set[str] = set()
         self._seq = 0
         self._channels: dict[str, grpc.aio.Channel] = {}
-        self._apply_commit: Optional[Callable[[Txn], Awaitable[list[int]]]] = None
-        self._resolver: Optional[asyncio.Task[None]] = None
+        self._apply_commit: Callable[[Txn], Awaitable[list[int]]] | None = None
+        self._resolver: asyncio.Task[None] | None = None
         self._busy = False  # undecided transactions were seen in the last recovery round
         self._last_full_poll = 0.0
-        self._polled_epoch: Optional[int] = None
+        self._polled_epoch: int | None = None
         self._stopped = False
         self.stopped = asyncio.Event()
         self.metrics: dict[str, Any] = {"commits": 0, "aborts": Counter()}
         # Tests: awaited at "local_prepared", "votes_collected", "decided".
-        self.test_hook: Optional[Callable[[str, Txn], Awaitable[None]]] = None
+        self.test_hook: Callable[[str, Txn], Awaitable[None]] | None = None
 
     def set_committer(self, apply_commit: Callable[[Txn], Awaitable[list[int]]]) -> None:
         """Dispatcher hook that applies a COMMIT as one TXN replication entry."""
@@ -187,16 +193,16 @@ class TxnManager:
 
     # ── local state ──────────────────────────────────────────────────
 
-    def lock_holder(self, key: bytes) -> Optional[str]:
+    def lock_holder(self, key: bytes) -> str | None:
         return self._locks.get(key)
 
-    def undecided_holder(self, key: bytes) -> Optional[str]:
+    def undecided_holder(self, key: bytes) -> str | None:
         """The PREPARED (undecided) transaction locking *key*, if any."""
         txid = self._locks.get(key)
         txn = self._txns.get(txid) if txid is not None else None
         return txid if txn is not None and txn.state == PREPARED else None
 
-    def get(self, txid: str) -> Optional[Txn]:
+    def get(self, txid: str) -> Txn | None:
         return self._txns.get(txid)
 
     def states(self) -> dict[str, str]:
@@ -223,7 +229,9 @@ class TxnManager:
 
     def _finish(self, txn: Txn, state: str, reason: str = "") -> None:
         if txn.state in DECIDED and txn.state != state:
-            logger.error("INVARIANT VIOLATION: txn %s %s on %s, now %s", txn.txid, txn.state, self.node_id, state)
+            logger.error(
+                "INVARIANT VIOLATION: txn %s %s on %s, now %s", txn.txid, txn.state, self.node_id, state
+            )
         txn.state = state
         txn.in_doubt = False
         txn.reason = reason or txn.reason
@@ -235,8 +243,13 @@ class TxnManager:
         if self._ledger is None:
             return None
         return self._ledger.append_txn(
-            phase=phase, txid=txn.txid, coordinator=txn.coordinator, txepoch=txn.epoch,
-            participants=txn.participants, ops=encode_ops(txn.ops) if phase == "PREPARE" else b"", reason=reason,
+            phase=phase,
+            txid=txn.txid,
+            coordinator=txn.coordinator,
+            txepoch=txn.epoch,
+            participants=txn.participants,
+            ops=encode_ops(txn.ops) if phase == "PREPARE" else b"",
+            reason=reason,
         )
 
     async def _durable(self, record: Any) -> None:
@@ -250,20 +263,33 @@ class TxnManager:
             if p["kind"] == "txn":
                 txid = p["txid"]
                 if p["phase"] == "PREPARE":
-                    txn = Txn(txid, p["coordinator"], p["txepoch"], decode_ops(unb64(p["ops"])), list(p["participants"]))
+                    txn = Txn(
+                        txid,
+                        p["coordinator"],
+                        p["txepoch"],
+                        decode_ops(unb64(p["ops"])),
+                        list(p["participants"]),
+                    )
                     self._remember(txn)
                     self._lock(txn)
                 elif p["phase"] == "APPLIED":
                     self.on_applied(txid, [])
                 else:
-                    txn = self._txns.get(txid) or Txn(txid, p["coordinator"], p["txepoch"], [], list(p["participants"]))
+                    txn = self._txns.get(txid) or Txn(
+                        txid, p["coordinator"], p["txepoch"], [], list(p["participants"])
+                    )
                     self._remember(txn)
                     self._finish(txn, COMMITTED if p["phase"] == "COMMIT" else ABORTED, p["reason"])
             elif p["kind"] == "op" and p["op"] == "TXN":
                 self.on_applied(unb64(p["key"]).decode(), decode_ops(unb64(p["value"])))
         prepared = [t.txid for t in self._txns.values() if t.state == PREPARED]
         if prepared:
-            logger.warning("Node %s restored %d in-doubt transaction(s), keys stay locked: %s", self.node_id, len(prepared), prepared)
+            logger.warning(
+                "Node %s restored %d in-doubt transaction(s), keys stay locked: %s",
+                self.node_id,
+                len(prepared),
+                prepared,
+            )
 
     def on_applied(self, txid: str, ops: Ops) -> None:
         """The transaction's TXN entry was applied here (replication, replay or commit)."""
@@ -278,7 +304,11 @@ class TxnManager:
 
     def snapshot_states(self) -> list[tuple[str, str, bool]]:
         """(txid, state, applied) for every known transaction — sent with a snapshot."""
-        return [(t.txid, t.state, t.applied) for t in self._txns.values() if t.state in (PREPARED, COMMITTED, ABORTED)]
+        return [
+            (t.txid, t.state, t.applied)
+            for t in self._txns.values()
+            if t.state in (PREPARED, COMMITTED, ABORTED)
+        ]
 
     def merge_snapshot_states(self, states: list[tuple[str, str, bool]]) -> list[str]:
         """After installing a snapshot: merge, never replace. Local PREPARE records,
@@ -316,7 +346,9 @@ class TxnManager:
 
     # ── participant ──────────────────────────────────────────────────
 
-    def _prepare_sync(self, txid: str, coordinator: str, epoch: int, ops: Ops, participants: list[str]) -> tuple[bool, str, Any]:
+    def _prepare_sync(
+        self, txid: str, coordinator: str, epoch: int, ops: Ops, participants: list[str]
+    ) -> tuple[bool, str, Any]:
         existing = self._txns.get(txid)
         if existing is not None:
             if existing.state == PREPARED:
@@ -338,7 +370,9 @@ class TxnManager:
         self._lock(txn)
         return True, "", record
 
-    async def handle_prepare(self, txid: str, coordinator: str, epoch: int, ops: Ops, participants: list[str]) -> tuple[bool, str]:
+    async def handle_prepare(
+        self, txid: str, coordinator: str, epoch: int, ops: Ops, participants: list[str]
+    ) -> tuple[bool, str]:
         yes, reason, record = self._prepare_sync(txid, coordinator, epoch, ops, participants)
         if record is not None:
             try:
@@ -347,7 +381,9 @@ class TxnManager:
                 return False, f"PREPARE not durable: {exc}"
         return yes, reason
 
-    async def handle_decide(self, txid: str, decision: str, epoch: int, reason: str, sender: str) -> tuple[bool, str]:
+    async def handle_decide(
+        self, txid: str, decision: str, epoch: int, reason: str, sender: str
+    ) -> tuple[bool, str]:
         fence = self._fence_epoch()
         if epoch < fence:
             return False, f"stale epoch {epoch} < {fence}"
@@ -358,7 +394,9 @@ class TxnManager:
             self._remember(txn)
         if txn.state in DECIDED:
             if txn.state != target:
-                logger.error("Refusing %s for txn %s already %s on %s", decision, txid, txn.state, self.node_id)
+                logger.error(
+                    "Refusing %s for txn %s already %s on %s", decision, txid, txn.state, self.node_id
+                )
                 return False, txn.state
             return True, txn.state
         try:
@@ -374,14 +412,30 @@ class TxnManager:
         if txn is None:
             if resolve:
                 # Never prepared here: make sure it never will be.
-                self._remember(Txn(txid, "", epoch, [], [], state=ABORTED, reason="not prepared here; aborted by recovery"))
+                self._remember(
+                    Txn(
+                        txid,
+                        "",
+                        epoch,
+                        [],
+                        [],
+                        state=ABORTED,
+                        reason="not prepared here; aborted by recovery",
+                    )
+                )
             return txn_pb2.TxnInfo(txid=txid, state=UNKNOWN, node_id=self.node_id)
         if resolve and txn.state == PREPARED and epoch > txn.epoch:
             txn.fenced = True  # its coordinator (if this node) may no longer decide COMMIT
         return txn_pb2.TxnInfo(
-            txid=txid, state=txn.state, coordinator_id=txn.coordinator, epoch=txn.epoch,
-            ops=_ops_to_proto(txn.ops), participants=txn.participants, reason=txn.reason,
-            node_id=self.node_id, applied=txn.applied,
+            txid=txid,
+            state=txn.state,
+            coordinator_id=txn.coordinator,
+            epoch=txn.epoch,
+            ops=_ops_to_proto(txn.ops),
+            participants=txn.participants,
+            reason=txn.reason,
+            node_id=self.node_id,
+            applied=txn.applied,
         )
 
     def in_doubt(self) -> list[Txn]:
@@ -397,19 +451,27 @@ class TxnManager:
     def _allowed(self, method: str, address: str) -> bool:
         return self._rpc_filter is None or self._rpc_filter(method, address)
 
-    def _address(self, node_id: str) -> Optional[str]:
+    def _address(self, node_id: str) -> str | None:
         member = self._members().get(node_id)
         return member.grpc_address if member is not None else None
 
-    async def _query(self, address: Optional[str], txid: str, resolve: bool) -> Optional[txn_pb2.TxnInfo]:
+    async def _query(self, address: str | None, txid: str, resolve: bool) -> txn_pb2.TxnInfo | None:
         if address is None or not self._allowed("Query", address):
             return None
         try:
-            return await asyncio.wait_for(self._stub(address).Query(txn_pb2.QueryRequest(
-                txid=txid, epoch=self._leader_epoch(), requester_id=self.node_id, resolve=resolve,
-                lamport_timestamp=await self._lamport.tick(),
-            )), timeout=self.timeout_ms / 1000.0)
-        except (asyncio.TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
+            return await asyncio.wait_for(
+                self._stub(address).Query(
+                    txn_pb2.QueryRequest(
+                        txid=txid,
+                        epoch=self._leader_epoch(),
+                        requester_id=self.node_id,
+                        resolve=resolve,
+                        lamport_timestamp=await self._lamport.tick(),
+                    )
+                ),
+                timeout=self.timeout_ms / 1000.0,
+            )
+        except (TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
             return None
 
     async def _send_decide(self, node_id: str, txid: str, decision: str, reason: str) -> bool:
@@ -417,12 +479,21 @@ class TxnManager:
         if address is None or not self._allowed("Decide", address):
             return False
         try:
-            ack = await asyncio.wait_for(self._stub(address).Decide(txn_pb2.DecideRequest(
-                txid=txid, decision=decision, epoch=self._leader_epoch(), reason=reason,
-                sender_id=self.node_id, lamport_timestamp=await self._lamport.tick(),
-            )), timeout=self.timeout_ms / 1000.0)
+            ack = await asyncio.wait_for(
+                self._stub(address).Decide(
+                    txn_pb2.DecideRequest(
+                        txid=txid,
+                        decision=decision,
+                        epoch=self._leader_epoch(),
+                        reason=reason,
+                        sender_id=self.node_id,
+                        lamport_timestamp=await self._lamport.tick(),
+                    )
+                ),
+                timeout=self.timeout_ms / 1000.0,
+            )
             return ack.ok
-        except (asyncio.TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
+        except (TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
             return False
 
     async def _broadcast_decision(self, txn: Txn, decision: str, reason: str) -> None:
@@ -435,16 +506,27 @@ class TxnManager:
             return node_id, False, f"{node_id} unreachable", "unreachable"
         while True:
             try:
-                vote = await asyncio.wait_for(self._stub(address).Prepare(txn_pb2.PrepareRequest(
-                    txid=txn.txid, coordinator_id=self.node_id, epoch=txn.epoch, ops=_ops_to_proto(txn.ops),
-                    participants=txn.participants, lamport_timestamp=await self._lamport.tick(),
-                )), timeout=max(0.01, deadline - time.monotonic()))
-            except asyncio.TimeoutError:
+                vote = await asyncio.wait_for(
+                    self._stub(address).Prepare(
+                        txn_pb2.PrepareRequest(
+                            txid=txn.txid,
+                            coordinator_id=self.node_id,
+                            epoch=txn.epoch,
+                            ops=_ops_to_proto(txn.ops),
+                            participants=txn.participants,
+                            lamport_timestamp=await self._lamport.tick(),
+                        )
+                    ),
+                    timeout=max(0.01, deadline - time.monotonic()),
+                )
+            except TimeoutError:
                 return node_id, False, f"no vote from {node_id} within {self.timeout_ms} ms", "timeout"
             except (grpc.aio.AioRpcError, OSError, ConnectionError) as exc:
                 # A peer that just restarted may still sit in this channel's reconnect
                 # backoff (<= 1 s): keep trying until the vote deadline, then abort.
-                unavailable = isinstance(exc, grpc.aio.AioRpcError) and exc.code() == grpc.StatusCode.UNAVAILABLE
+                unavailable = (
+                    isinstance(exc, grpc.aio.AioRpcError) and exc.code() == grpc.StatusCode.UNAVAILABLE
+                )
                 if unavailable and deadline - time.monotonic() > 0.2:
                     await asyncio.sleep(0.1)
                     continue
@@ -480,9 +562,13 @@ class TxnManager:
             self._active.discard(txid)
 
     async def _execute(self, txn: Txn, watch: dict[bytes, Any]) -> dict[str, Any]:
-        def outcome(results: Optional[list[int]] = None) -> dict[str, Any]:
-            return {"txid": txn.txid, "decision": "COMMIT" if txn.state == COMMITTED else "ABORT",
-                    "reason": txn.reason, "results": results}
+        def outcome(results: list[int] | None = None) -> dict[str, Any]:
+            return {
+                "txid": txn.txid,
+                "decision": "COMMIT" if txn.state == COMMITTED else "ABORT",
+                "reason": txn.reason,
+                "results": results,
+            }
 
         changed = [k for k, version in watch.items() if self._store.version(k) != version]
         if changed:
@@ -494,7 +580,11 @@ class TxnManager:
 
         yes, reason = await self.handle_prepare(txn.txid, self.node_id, txn.epoch, txn.ops, txn.participants)
         if not yes:
-            txn.state, txn.reason, txn.votes = ABORTED, f"{self.node_id} voted NO: {reason}", {self.node_id: f"NO: {reason}"}
+            txn.state, txn.reason, txn.votes = (
+                ABORTED,
+                f"{self.node_id} voted NO: {reason}",
+                {self.node_id: f"NO: {reason}"},
+            )
             txn.decided_ms = int(time.time() * 1000)
             if txn.txid not in self._txns:
                 self._remember(txn)
@@ -507,11 +597,14 @@ class TxnManager:
         deadline = time.monotonic() + self.timeout_ms / 1000.0
         others = [p for p in txn.participants if p != self.node_id]
         replies = await asyncio.gather(*(self._remote_prepare(p, txn, deadline) for p in others))
-        failure: Optional[tuple[str, str]] = None
+        failure: tuple[str, str] | None = None
         for node_id, vote_yes, vote_reason, category in replies:
             txn.votes[node_id] = "YES" if vote_yes else f"NO: {vote_reason}"
             if not vote_yes and failure is None:
-                failure = (f"{node_id} voted NO: {vote_reason}" if category == "participant_no" else vote_reason, category)
+                failure = (
+                    f"{node_id} voted NO: {vote_reason}" if category == "participant_no" else vote_reason,
+                    category,
+                )
         await self._hook("votes_collected", txn)
 
         # Decide, with no await between the checks and the durable record.
@@ -558,11 +651,17 @@ class TxnManager:
                 candidates[txn.txid] = (txn.coordinator, txn.participants, txn.ops)
         if poll_peers:
             members = self._members()
-            lists = await asyncio.gather(*(self._list_in_doubt(m.grpc_address) for nid, m in members.items() if nid != self.node_id))
+            lists = await asyncio.gather(
+                *(self._list_in_doubt(m.grpc_address) for nid, m in members.items() if nid != self.node_id)
+            )
             for txns in lists:
                 for info in txns:
                     if info.txid not in candidates and info.txid not in self._active:
-                        candidates[info.txid] = (info.coordinator_id, list(info.participants), _ops_from_proto(info.ops))
+                        candidates[info.txid] = (
+                            info.coordinator_id,
+                            list(info.participants),
+                            _ops_from_proto(info.ops),
+                        )
             self._last_full_poll = time.monotonic()
             self._polled_epoch = self._leader_epoch()
         self._busy = bool(candidates)
@@ -575,11 +674,17 @@ class TxnManager:
         if not self._allowed("ListInDoubt", address):
             return []
         try:
-            reply = await asyncio.wait_for(self._stub(address).ListInDoubt(txn_pb2.ListRequest(
-                requester_id=self.node_id, lamport_timestamp=await self._lamport.tick(),
-            )), timeout=self.timeout_ms / 1000.0)
+            reply = await asyncio.wait_for(
+                self._stub(address).ListInDoubt(
+                    txn_pb2.ListRequest(
+                        requester_id=self.node_id,
+                        lamport_timestamp=await self._lamport.tick(),
+                    )
+                ),
+                timeout=self.timeout_ms / 1000.0,
+            )
             return list(reply.txns)
-        except (asyncio.TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
+        except (TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
             return []
 
     async def _resolve(self, txid: str, coordinator: str, participants: list[str], ops: Ops) -> None:
@@ -589,7 +694,7 @@ class TxnManager:
         everyone = sorted(set(participants))
         if not everyone:
             return
-        states: dict[str, Optional[str]] = {}
+        states: dict[str, str | None] = {}
         # The coordinator first: a resolving query fences it before anything is decided.
         for node_id in sorted(everyone, key=lambda n: n != coordinator):
             if node_id == self.node_id:
@@ -610,9 +715,7 @@ class TxnManager:
         else:
             if local is not None and local.state == PREPARED and not local.in_doubt:
                 local.in_doubt = True
-                local.reason = (
-                    f"in doubt: coordinator {coordinator or '?'} unreachable and every reachable participant prepared"
-                )
+                local.reason = f"in doubt: coordinator {coordinator or '?'} unreachable and every reachable participant prepared"
                 logger.warning("Txn %s is IN_DOUBT (coordinator %s unreachable)", txid, coordinator)
             return
         logger.info("Txn %s resolved by %s: %s (%s) states=%s", txid, self.node_id, decision, reason, states)
@@ -640,7 +743,9 @@ class TxnManager:
                 await self._durable(record)
             self._abort_count("recovery")
         local.participants = local.participants or everyone
-        await asyncio.gather(*(self._send_decide(n, txid, decision, reason) for n in everyone if n != self.node_id))
+        await asyncio.gather(
+            *(self._send_decide(n, txid, decision, reason) for n in everyone if n != self.node_id)
+        )
 
     async def _resolve_loop(self) -> None:
         while not self._stopped:
@@ -687,7 +792,7 @@ class TxnManager:
         """TXSTATUS <txid>: this node's record plus every member's state."""
         local = self._txns.get(txid)
         nodes: dict[str, str] = {}
-        info_any: Optional[txn_pb2.TxnInfo] = None
+        info_any: txn_pb2.TxnInfo | None = None
         for node_id, member in sorted(self._members().items()):
             if node_id == self.node_id:
                 nodes[node_id] = local.display_state if local is not None else UNKNOWN
@@ -697,12 +802,24 @@ class TxnManager:
             if info is not None and info.state != UNKNOWN and info_any is None:
                 info_any = info
         states = set(nodes.values())
-        decision = COMMITTED if COMMITTED in states else ABORTED if ABORTED in states else (
-            IN_DOUBT if PREPARED in states or IN_DOUBT in states else UNKNOWN)
-        body = self._summary(local) if local is not None else {
-            "txid": txid, "coordinator": info_any.coordinator_id if info_any else "", "votes": {},
-            "reason": info_any.reason if info_any else "", "state": decision,
-        }
+        decision = (
+            COMMITTED
+            if COMMITTED in states
+            else ABORTED
+            if ABORTED in states
+            else (IN_DOUBT if PREPARED in states or IN_DOUBT in states else UNKNOWN)
+        )
+        body = (
+            self._summary(local)
+            if local is not None
+            else {
+                "txid": txid,
+                "coordinator": info_any.coordinator_id if info_any else "",
+                "votes": {},
+                "reason": info_any.reason if info_any else "",
+                "state": decision,
+            }
+        )
         body.update({"decision": decision, "nodes": nodes})
         return body
 
@@ -731,9 +848,18 @@ class TxnServicer(txn_pb2_grpc.TxnServiceServicer):
         del context
         await self._lamport.receive(request.lamport_timestamp)
         yes, reason = await self._manager.handle_prepare(
-            request.txid, request.coordinator_id, int(request.epoch), _ops_from_proto(request.ops), list(request.participants)
+            request.txid,
+            request.coordinator_id,
+            int(request.epoch),
+            _ops_from_proto(request.ops),
+            list(request.participants),
         )
-        return txn_pb2.Vote(yes=yes, reason=reason, node_id=self._manager.node_id, lamport_timestamp=await self._lamport.tick())
+        return txn_pb2.Vote(
+            yes=yes,
+            reason=reason,
+            node_id=self._manager.node_id,
+            lamport_timestamp=await self._lamport.tick(),
+        )
 
     async def Decide(self, request, context):
         del context

@@ -41,7 +41,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Awaitable, Callable, Optional
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 import grpc
 
@@ -60,7 +61,7 @@ class ConfigManager:
         self,
         me: ConfigMember,
         initial: VoterConfig,
-        data_dir: Optional[str],
+        data_dir: str | None,
         lamport_clock: LamportClock,
         is_primary: Callable[[], bool],
         leader_id: Callable[[], str],
@@ -68,7 +69,7 @@ class ConfigManager:
         apply: Callable[[VoterConfig], Awaitable[None]],
         peer_progress: Callable[[str, str], Awaitable[Any]],
         local_progress: Callable[[], Any],
-        rpc_filter: Optional[Callable[[str, str], bool]] = None,
+        rpc_filter: Callable[[str, str], bool] | None = None,
         rpc_timeout_seconds: float = 2.0,
         leader_term: Callable[[], int] = lambda: 0,
     ) -> None:
@@ -86,9 +87,9 @@ class ConfigManager:
         self._timeout = rpc_timeout_seconds
         self._leader_term = leader_term
         self._change_lock = asyncio.Lock()
-        self._pending: Optional[VoterConfig] = None  # prepared, not yet committed
+        self._pending: VoterConfig | None = None  # prepared, not yet committed
         self._promised = max(load_promised_term(data_dir), initial.term)
-        self._recovered_term: Optional[int] = None  # term whose recovery has run
+        self._recovered_term: int | None = None  # term whose recovery has run
         self.history: list[tuple[int, str]] = []  # (epoch, description) for observers
 
     # ── local state ──────────────────────────────────────────────────
@@ -114,11 +115,16 @@ class ConfigManager:
         self.config = config
         if self._pending is not None and self._pending.version <= config.version:
             self._pending = None
-        self.history.append((config.epoch, reason or f"voters={sorted(config.voters)} learners={sorted(config.learners)}"))
+        self.history.append(
+            (config.epoch, reason or f"voters={sorted(config.voters)} learners={sorted(config.learners)}")
+        )
         del self.history[:-50]
         logger.info(
             "config epoch %s (term %s): voters=%s learners=%s",
-            config.epoch, config.term, sorted(config.voters), sorted(config.learners),
+            config.epoch,
+            config.term,
+            sorted(config.voters),
+            sorted(config.learners),
         )
         await self._apply(config)
         return True
@@ -148,10 +154,12 @@ class ConfigManager:
         finally:
             await channel.close()
 
-    async def fetch_config(self, address: str) -> Optional[membership_pb2.ConfigMsg]:
+    async def fetch_config(self, address: str) -> membership_pb2.ConfigMsg | None:
         try:
-            return await self._call(address, "GetConfig", membership_pb2.ConfigQuery(requester_id=self.me.node_id))
-        except (asyncio.TimeoutError, grpc.aio.AioRpcError, ConnectionError, OSError):
+            return await self._call(
+                address, "GetConfig", membership_pb2.ConfigQuery(requester_id=self.me.node_id)
+            )
+        except (TimeoutError, grpc.aio.AioRpcError, ConnectionError, OSError):
             return None
 
     async def refresh_from(self, address: str, epoch_hint: int = 0) -> None:
@@ -169,7 +177,9 @@ class ConfigManager:
         def ack(ok: bool) -> membership_pb2.ConfigAck:
             return membership_pb2.ConfigAck(ok=ok, epoch=self.config.epoch, promised_term=self._promised)
 
-        if msg.phase not in ("PREPARE", "COMMIT", "ABORT", "QUERY") or not self._promise(int(msg.leader_term)):
+        if msg.phase not in ("PREPARE", "COMMIT", "ABORT", "QUERY") or not self._promise(
+            int(msg.leader_term)
+        ):
             return ack(False)
         if msg.phase == "QUERY":
             reply = ack(True)
@@ -222,12 +232,12 @@ class ConfigManager:
                 return False, "no majority of the current voters is reachable"
             return await self._two_phase(current, proposed, term, f"{action} {member.node_id}")
 
-    async def _send(self, m: ConfigMember, msg: membership_pb2.ConfigMsg) -> Optional[membership_pb2.ConfigAck]:
+    async def _send(self, m: ConfigMember, msg: membership_pb2.ConfigMsg) -> membership_pb2.ConfigAck | None:
         try:
             copy = membership_pb2.ConfigMsg()
             copy.CopyFrom(msg)
             return await self._call(m.grpc_address, "ApplyConfig", copy)
-        except (asyncio.TimeoutError, grpc.aio.AioRpcError, ConnectionError, OSError):
+        except (TimeoutError, grpc.aio.AioRpcError, ConnectionError, OSError):
             return None
 
     def _others(self, *configs: VoterConfig) -> dict[str, ConfigMember]:
@@ -241,7 +251,9 @@ class ConfigManager:
         replies = await asyncio.gather(*(self._send(m, msg) for m in members.values()))
         return {nid: r for nid, r in zip(members, replies) if r is not None}
 
-    async def _two_phase(self, current: VoterConfig, proposed: VoterConfig, term: int, reason: str) -> tuple[bool, str]:
+    async def _two_phase(
+        self, current: VoterConfig, proposed: VoterConfig, term: int, reason: str
+    ) -> tuple[bool, str]:
         """PREPARE to the old and new members; COMMIT on a majority of both voter sets."""
         if not self._promise(term):
             return False, "a newer leader exists"
@@ -263,9 +275,14 @@ class ConfigManager:
         if not self._promise(term):
             return False, "a newer leader exists"
         current = self.config
-        replies = await self._broadcast(self._others(current), membership_pb2.ConfigMsg(
-            phase="QUERY", leader_id=self.me.node_id, leader_term=term,
-        ))
+        replies = await self._broadcast(
+            self._others(current),
+            membership_pb2.ConfigMsg(
+                phase="QUERY",
+                leader_id=self.me.node_id,
+                leader_term=term,
+            ),
+        )
         if any(not r.ok for r in replies.values()):
             return False, "a newer leader exists"
         answered = set(replies) | {self.me.node_id}
@@ -289,12 +306,16 @@ class ConfigManager:
         if found.epoch == base.epoch + 1:
             redo = VoterConfig(base.epoch + 1, dict(found.voters), dict(found.learners), term)
             ok, _ = await self._two_phase(base, redo, term, "completed the previous leader's change")
-            logger.info("config recovery (term %s): previous leader's change %s", term, "completed" if ok else "aborted")
+            logger.info(
+                "config recovery (term %s): previous leader's change %s",
+                term,
+                "completed" if ok else "aborted",
+            )
         else:
             logger.info("config recovery (term %s): stale prepared configuration aborted", term)
         return True, ""
 
-    async def _learner_lag(self, member: ConfigMember) -> Optional[int]:
+    async def _learner_lag(self, member: ConfigMember) -> int | None:
         theirs = await self._peer_progress(member.node_id, member.grpc_address)
         mine = self._local_progress()
         if theirs is None or theirs.gap_detected or int(theirs.epoch) != mine.epoch:
@@ -303,20 +324,28 @@ class ConfigManager:
 
     # ── joining / leaving node ───────────────────────────────────────
 
-    async def request(self, leader_address: str, action: str, member: Optional[ConfigMember] = None) -> tuple[bool, str]:
+    async def request(
+        self, leader_address: str, action: str, member: ConfigMember | None = None
+    ) -> tuple[bool, str]:
         m = member or self.me
         try:
-            reply = await self._call(leader_address, "ProposeChange", membership_pb2.ChangeRequest(
-                action=action,
-                member=membership_pb2.ConfigMember(node_id=m.node_id, grpc_address=m.grpc_address, tcp_address=m.tcp_address),
-            ))
-        except (asyncio.TimeoutError, grpc.aio.AioRpcError, ConnectionError, OSError) as exc:
+            reply = await self._call(
+                leader_address,
+                "ProposeChange",
+                membership_pb2.ChangeRequest(
+                    action=action,
+                    member=membership_pb2.ConfigMember(
+                        node_id=m.node_id, grpc_address=m.grpc_address, tcp_address=m.tcp_address
+                    ),
+                ),
+            )
+        except (TimeoutError, grpc.aio.AioRpcError, ConnectionError, OSError) as exc:
             return False, f"leader unreachable: {type(exc).__name__}"
         if reply.ok and VoterConfig.from_proto(reply.config).version > self.config.version:
             await self.adopt(VoterConfig.from_proto(reply.config), f"{action} accepted")
         return reply.ok, reply.error
 
-    def _leader_address(self) -> Optional[str]:
+    def _leader_address(self) -> str | None:
         leader = self.config.voters.get(self._leader_id() or "")
         return leader.grpc_address if leader else None
 
@@ -343,7 +372,10 @@ class ConfigManager:
         logger.info("join: %s is now a voter (config epoch %s)", self.me.node_id, self.config.epoch)
 
     async def _refresh_from_seeds(self, seeds: list[str]) -> None:
-        for seed in [*seeds, *(m.grpc_address for m in self.config.members().values() if m.node_id != self.me.node_id)]:
+        for seed in [
+            *seeds,
+            *(m.grpc_address for m in self.config.members().values() if m.node_id != self.me.node_id),
+        ]:
             msg = await self.fetch_config(seed)
             if msg is not None:
                 if VoterConfig.from_proto(msg).version > self.config.version or not self.config.members():
@@ -400,8 +432,11 @@ class MembershipServicer(membership_pb2_grpc.MembershipServiceServicer):
         member = ConfigMember(request.member.node_id, request.member.grpc_address, request.member.tcp_address)
         ok, error = await self._manager.propose(request.action, member)
         return membership_pb2.ChangeReply(
-            ok=ok, error=error, config=self._manager.handle_get_config(),
-            leader_hint=self._manager._leader_id() or "", lamport_timestamp=await self._lamport.tick(),
+            ok=ok,
+            error=error,
+            config=self._manager.handle_get_config(),
+            leader_hint=self._manager._leader_id() or "",
+            lamport_timestamp=await self._lamport.tick(),
         )
 
     async def ApplyConfig(self, request, context):

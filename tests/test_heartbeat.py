@@ -5,7 +5,6 @@ Tests for heartbeat-based health monitoring.
 from __future__ import annotations
 
 import asyncio
-import time
 
 import grpc
 import pytest
@@ -16,9 +15,7 @@ from miniredis.health.proto import health_pb2, health_pb2_grpc
 
 async def _start_health_server(node_id: str = "node-a", role: str = "primary") -> tuple[grpc.aio.Server, str]:
     server = grpc.aio.server()
-    health_pb2_grpc.add_HealthServiceServicer_to_server(
-        HealthServicer(node_id=node_id, role=role), server
-    )
+    health_pb2_grpc.add_HealthServiceServicer_to_server(HealthServicer(node_id=node_id, role=role), server)
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
     return server, f"127.0.0.1:{port}"
@@ -131,9 +128,7 @@ async def test_state_change_callback_fires_only_on_transitions() -> None:
     )
     events: list[tuple[str, str]] = []
 
-    detector.on_state_change(
-        lambda peer_id, old_state, new_state: events.append((old_state, new_state))
-    )
+    detector.on_state_change(lambda peer_id, old_state, new_state: events.append((old_state, new_state)))
 
     try:
         await detector.start()

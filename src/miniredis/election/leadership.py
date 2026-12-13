@@ -52,14 +52,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Mapping, Optional, Protocol
+from typing import Any, Protocol
 
 import grpc
 
 from miniredis.cluster import majority_count
-from miniredis.peer_channel import open_peer_channel
 from miniredis.logical_clock import LamportClock, log_lamport_event
+from miniredis.peer_channel import open_peer_channel
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 
 logger = logging.getLogger(__name__)
@@ -94,7 +95,7 @@ class ClusterView:
     def max_epoch(self) -> int:
         return max((int(r.epoch) for r in self.responses.values()), default=0)
 
-    def confirmed_leader(self, min_epoch: int = 0) -> Optional[str]:
+    def confirmed_leader(self, min_epoch: int = 0) -> str | None:
         """Peer that *itself* reports role=primary in the newest epoch seen.
 
         A claim relayed by a replica is not enough: the old leader may be
@@ -128,8 +129,8 @@ async def probe_peer_progress(
     requester_id: str,
     lamport_clock: LamportClock,
     timeout_seconds: float,
-    rpc_filter: Optional[RpcFilter] = None,
-) -> Optional[replication_pb2.ProgressResponse]:
+    rpc_filter: RpcFilter | None = None,
+) -> replication_pb2.ProgressResponse | None:
     """Query one peer's ``GetProgress``; ``None`` means unreachable."""
     if rpc_filter is not None and not rpc_filter("GetProgress", grpc_address):
         return None
@@ -156,7 +157,7 @@ async def probe_peer_progress(
         )
         await lamport_clock.receive(response.lamport_timestamp)
         return response
-    except (asyncio.TimeoutError, grpc.aio.AioRpcError, ConnectionError, OSError) as exc:
+    except (TimeoutError, grpc.aio.AioRpcError, ConnectionError, OSError) as exc:
         detail = exc.details() if isinstance(exc, grpc.aio.AioRpcError) else repr(exc)
         logger.debug("GetProgress to %s (%s) failed: %s", peer_id, grpc_address, detail)
         return None
@@ -169,7 +170,7 @@ async def survey_cluster(
     self_node_id: str,
     lamport_clock: LamportClock,
     timeout_seconds: float,
-    rpc_filter: Optional[RpcFilter] = None,
+    rpc_filter: RpcFilter | None = None,
 ) -> ClusterView:
     """Probe every peer concurrently and collect what they report."""
     peer_items = [(peer_id, peer) for peer_id, peer in peers.items() if peer_id != self_node_id]
@@ -210,11 +211,11 @@ class LeadershipMixin:
     ``_rpc_filter``, ``_rpc_timeout_seconds``, ``_current_primary_*``).
     """
 
-    _state_syncer: Optional[StateSyncer] = None
-    _leadership_listener: Optional[Callable[[], None]] = None
-    _links: Optional[Any] = None  # LinkManager: FIFO links used by replicators (M17)
+    _state_syncer: StateSyncer | None = None
+    _leadership_listener: Callable[[], None] | None = None
+    _links: Any | None = None  # LinkManager: FIFO links used by replicators (M17)
     # Committed voter ids (membership config). None: every configured peer votes.
-    _voter_ids: Optional[set[str]] = None
+    _voter_ids: set[str] | None = None
 
     def is_voter(self, node_id: str) -> bool:
         return self._voter_ids is None or node_id in self._voter_ids
@@ -259,22 +260,23 @@ class LeadershipMixin:
         targets = [p.grpc_address for p in peers.values()]
         voters = {p.grpc_address for pid, p in peers.items() if self.is_voter(pid)}
         return targets, voters, {p.grpc_address: pid for pid, p in peers.items()}
-    _step_down_task: Optional["asyncio.Task[None]"] = None
 
-    def attach_state_syncer(self, state_syncer: Optional[StateSyncer]) -> None:
+    _step_down_task: asyncio.Task[None] | None = None
+
+    def attach_state_syncer(self, state_syncer: StateSyncer | None) -> None:
         """Attach the coroutine used to pull a snapshot from another node."""
         self._state_syncer = state_syncer
 
-    def attach_links(self, links: Optional[Any]) -> None:
+    def attach_links(self, links: Any | None) -> None:
         """Attach the node's FIFO links; replicators created on promotion use them."""
         self._links = links
 
-    def attach_leadership_listener(self, listener: Optional[Callable[[], None]]) -> None:
+    def attach_leadership_listener(self, listener: Callable[[], None] | None) -> None:
         """Attach a callback fired when a leadership conflict is observed."""
         self._leadership_listener = listener
 
     @property
-    def time_synchronizer(self) -> Optional[Any]:
+    def time_synchronizer(self) -> Any | None:
         return self._time_synchronizer  # type: ignore[attr-defined]
 
     def observe_higher_epoch(self, epoch: int) -> None:
@@ -288,9 +290,7 @@ class LeadershipMixin:
         if epoch <= self._election_epoch:  # type: ignore[attr-defined]
             return
         if self._role == "primary":  # type: ignore[attr-defined]
-            reason = (
-                f"stale leader: epoch {epoch} supersedes local epoch {self._election_epoch}"  # type: ignore[attr-defined]
-            )
+            reason = f"stale leader: epoch {epoch} supersedes local epoch {self._election_epoch}"  # type: ignore[attr-defined]
             logger.warning("Node %s fencing itself: %s", self._node_id, reason)  # type: ignore[attr-defined]
             self._dispatcher.set_writes_enabled(False)  # type: ignore[attr-defined]
             self._write_gate.block_writes(reason)  # type: ignore[attr-defined]
@@ -342,9 +342,7 @@ class LeadershipMixin:
         """
         view = await self.survey_peers()
         if view.max_epoch > self._election_epoch:  # type: ignore[attr-defined]
-            await self.step_down(
-                f"peer reports newer epoch {view.max_epoch} after majority restored"
-            )
+            await self.step_down(f"peer reports newer epoch {view.max_epoch} after majority restored")
             if self._leadership_listener is not None:
                 self._leadership_listener()
             return False
@@ -362,7 +360,7 @@ class LeadershipMixin:
         view = await self.survey_peers()
         local = self._progress.snapshot()  # type: ignore[attr-defined]
         local_position = (local.epoch, local.last_applied_sequence)
-        best_id: Optional[str] = None
+        best_id: str | None = None
         best_position = local_position
         for peer_id, response in sorted(view.responses.items()):
             position = (int(response.epoch), int(response.last_applied_sequence))
@@ -403,8 +401,8 @@ class LeadershipReconciler:
         probe_timeout_seconds: float = 0.8,
         leaderless_threshold: int = 5,
         stalled_threshold: int = 3,
-        rpc_filter: Optional[RpcFilter] = None,
-        on_follow: Optional[Callable[[str, Any], Awaitable[None]]] = None,
+        rpc_filter: RpcFilter | None = None,
+        on_follow: Callable[[str, Any], Awaitable[None]] | None = None,
     ) -> None:
         self._election = election
         self._progress = progress
@@ -422,10 +420,10 @@ class LeadershipReconciler:
 
         self._wake_event = asyncio.Event()
         self._stop_event = asyncio.Event()
-        self._task: Optional[asyncio.Task[None]] = None
-        self._election_task: Optional[asyncio.Task[None]] = None
+        self._task: asyncio.Task[None] | None = None
+        self._election_task: asyncio.Task[None] | None = None
         self._leaderless_checks = 0
-        self._last_position: Optional[tuple[int, int]] = None
+        self._last_position: tuple[int, int] | None = None
         self._stalled_checks = 0
 
     # ── lifecycle ────────────────────────────────────────────────────
@@ -463,7 +461,7 @@ class LeadershipReconciler:
                 logger.exception("Leadership reconciliation failed on %s", self._node_id)
             try:
                 await asyncio.wait_for(self._wake_event.wait(), timeout=self._interval_seconds)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
             self._wake_event.clear()
 
@@ -501,9 +499,7 @@ class LeadershipReconciler:
             logger.warning("Node %s cannot follow unknown leader %s", self._node_id, leader_id)
             return False
 
-        logger.warning(
-            "Node %s following confirmed leader %s (epoch %s)", self._node_id, leader_id, epoch
-        )
+        logger.warning("Node %s following confirmed leader %s (epoch %s)", self._node_id, leader_id, epoch)
         await self._election.accept_coordinator(
             new_primary_id=leader_id,
             new_primary_address=peer.tcp_address,
@@ -517,9 +513,7 @@ class LeadershipReconciler:
         self._reset_counters()
         synced = await self._state_syncer(peer.grpc_address)
         if not synced:
-            logger.warning(
-                "Node %s follows %s but could not sync yet; will retry", self._node_id, leader_id
-            )
+            logger.warning("Node %s follows %s but could not sync yet; will retry", self._node_id, leader_id)
         return synced
 
     # ── startup ──────────────────────────────────────────────────────
@@ -649,8 +643,7 @@ class LeadershipReconciler:
         if self._election_task is not None and not self._election_task.done():
             return
         logger.warning(
-            "Node %s sees an established cluster (epoch %s) with no confirmed primary; "
-            "starting an election",
+            "Node %s sees an established cluster (epoch %s) with no confirmed primary; starting an election",
             self._node_id,
             max(view.max_epoch, self._election.election_epoch),
         )
@@ -677,11 +670,10 @@ class LeadershipReconciler:
             self._last_position = position
             self._stalled_checks = 0
 
-        reason: Optional[str] = None
+        reason: str | None = None
         if snap.gap_detected:
             reason = (
-                f"sequence gap (expected {snap.gap_expected_sequence}, "
-                f"observed {snap.gap_observed_sequence})"
+                f"sequence gap (expected {snap.gap_expected_sequence}, observed {snap.gap_observed_sequence})"
             )
         elif snap.epoch < leader_epoch:
             reason = f"local epoch {snap.epoch} older than leader epoch {leader_epoch}"

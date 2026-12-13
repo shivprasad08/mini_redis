@@ -5,19 +5,20 @@ Tests multi-node Ricart-Agrawala coordination, fencing tokens, timeouts, and cen
 
 import asyncio
 import socket
-import pytest
-import grpc
 
-from miniredis.logical_clock import LamportClock
+import grpc
+import pytest
+
 from miniredis.cluster import WriteAdmissionGate
-from miniredis.storage import Store
-from miniredis.pubsub import PubSub
 from miniredis.dispatcher import Dispatcher
-from miniredis.protocol import Command, CommandParser, ErrorReply
-from miniredis.mutex.protocol import FencingToken, LockState
-from miniredis.mutex.manager import RicartAgrawalaManager, CentralizedLockManager
-from miniredis.mutex.service import MutexServicer
+from miniredis.logical_clock import LamportClock
+from miniredis.mutex.manager import CentralizedLockManager, RicartAgrawalaManager
 from miniredis.mutex.proto import mutex_pb2_grpc
+from miniredis.mutex.protocol import FencingToken, LockState
+from miniredis.mutex.service import MutexServicer
+from miniredis.protocol import Command, CommandParser, ErrorReply
+from miniredis.pubsub import PubSub
+from miniredis.storage import Store
 
 
 def decode_resp(data: bytes):

@@ -1,6 +1,4 @@
-
 import socket
-import time
 
 HOST = "127.0.0.1"
 PORTS = [6380, 6381, 6382]

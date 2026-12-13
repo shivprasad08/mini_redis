@@ -2,13 +2,12 @@
 Unit tests for M16 Distributed Mutual Exclusion (Ricart-Agrawala & Centralized Baseline).
 """
 
-import asyncio
 import pytest
 
-from miniredis.logical_clock import LamportClock
-from miniredis.mutex.protocol import FencingToken, FencingWatermarkError, LockState
-from miniredis.mutex.manager import RicartAgrawalaManager, CentralizedLockManager
 from miniredis.cluster import WriteAdmissionGate
+from miniredis.logical_clock import LamportClock
+from miniredis.mutex.manager import CentralizedLockManager, RicartAgrawalaManager
+from miniredis.mutex.protocol import FencingToken, FencingWatermarkError, LockState
 from miniredis.storage import Store
 
 

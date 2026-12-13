@@ -67,7 +67,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from typing import Any, Optional
+from typing import Any
 
 from miniredis.protocol import (
     CommandParser,
@@ -77,8 +77,8 @@ from miniredis.protocol import (
     encode_bulk_string,
 )
 
-
 # ── Response formatting ─────────────────────────────────────────────
+
 
 def format_resp(val: Any, indent: str = "") -> str:
     """Recursively format a RESP parsed value for human-friendly display."""
@@ -119,6 +119,7 @@ def format_resp(val: Any, indent: str = "") -> str:
 
 
 # ── Background read loop ────────────────────────────────────────────
+
 
 async def read_loop(
     reader: asyncio.StreamReader,
@@ -167,6 +168,7 @@ async def read_loop(
 
 # ── Helpers ──────────────────────────────────────────────────────────
 
+
 async def async_input(prompt: str) -> str:
     """Read a line from stdin without blocking the asyncio event loop."""
     loop = asyncio.get_running_loop()
@@ -178,6 +180,7 @@ _KEY_COMMANDS = frozenset({"GET", "SET", "DEL", "EXPIRE", "EXISTS"})
 
 
 # ── Single-server REPL ──────────────────────────────────────────────
+
 
 async def run_client(host: str, port: int) -> None:
     """Connect to a single server and run the REPL loop."""
@@ -217,9 +220,7 @@ async def run_client(host: str, port: int) -> None:
                 print("Note: Quoted arguments with spaces are not supported in this simple REPL.")
                 continue
 
-            encoded = encode_array([
-                encode_bulk_string(arg.encode("utf-8")) for arg in parts
-            ])
+            encoded = encode_array([encode_bulk_string(arg.encode("utf-8")) for arg in parts])
 
             response_ready.clear()
             writer.write(encoded)
@@ -231,7 +232,7 @@ async def run_client(host: str, port: int) -> None:
 
             try:
                 await asyncio.wait_for(response_ready.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass  # don't hang forever if the server never replies
 
     except KeyboardInterrupt:
@@ -243,6 +244,7 @@ async def run_client(host: str, port: int) -> None:
 
 
 # ── Sharded REPL ────────────────────────────────────────────────────
+
 
 async def run_sharded_client(shards: dict[str, tuple[str, int]]) -> None:
     """Connect to multiple shard servers and route commands by key.
@@ -319,9 +321,7 @@ async def run_sharded_client(shards: dict[str, tuple[str, int]]) -> None:
             reader, writer = connections[target_node]
             ev = shard_events[target_node]
 
-            encoded = encode_array([
-                encode_bulk_string(arg.encode("utf-8")) for arg in parts
-            ])
+            encoded = encode_array([encode_bulk_string(arg.encode("utf-8")) for arg in parts])
 
             ev.clear()
             writer.write(encoded)
@@ -333,7 +333,7 @@ async def run_sharded_client(shards: dict[str, tuple[str, int]]) -> None:
 
             try:
                 await asyncio.wait_for(ev.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
 
     except KeyboardInterrupt:
@@ -348,42 +348,43 @@ async def run_sharded_client(shards: dict[str, tuple[str, int]]) -> None:
 
 # ── CLI entry point ──────────────────────────────────────────────────
 
+
 def _parse_shard(value: str) -> tuple[str, str, int]:
     """Parse a ``node_id=host:port`` string.
 
     Returns ``(node_id, host, port)``.
     """
     if "=" not in value:
-        raise argparse.ArgumentTypeError(
-            f"Invalid shard format: {value!r}. Expected node_id=host:port"
-        )
+        raise argparse.ArgumentTypeError(f"Invalid shard format: {value!r}. Expected node_id=host:port")
     node_id, addr = value.split("=", 1)
     if ":" not in addr:
-        raise argparse.ArgumentTypeError(
-            f"Invalid address in shard: {addr!r}. Expected host:port"
-        )
+        raise argparse.ArgumentTypeError(f"Invalid address in shard: {addr!r}. Expected host:port")
     host, port_str = addr.rsplit(":", 1)
     try:
         port = int(port_str)
     except ValueError:
-        raise argparse.ArgumentTypeError(
-            f"Invalid port in shard: {port_str!r}"
-        )
+        raise argparse.ArgumentTypeError(f"Invalid port in shard: {port_str!r}")
     return node_id, host, port
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="mini-redis CLI client")
     parser.add_argument(
-        "--host", type=str, default="127.0.0.1",
+        "--host",
+        type=str,
+        default="127.0.0.1",
         help="Server hostname (default: 127.0.0.1). Used in single-server mode.",
     )
     parser.add_argument(
-        "--port", type=int, default=6380,
+        "--port",
+        type=int,
+        default=6380,
         help="Server port (default: 6380). Used in single-server mode.",
     )
     parser.add_argument(
-        "--shard", action="append", default=[],
+        "--shard",
+        action="append",
+        default=[],
         metavar="NODE_ID=HOST:PORT",
         help=(
             "Add a shard for consistent-hash routing. Repeatable. "

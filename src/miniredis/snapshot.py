@@ -48,8 +48,9 @@ import re
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any
 
 import grpc
 
@@ -96,8 +97,8 @@ class _LocalSnapshot:
     channels: dict[str, _Channel]
     recorded: asyncio.Event = field(default_factory=asyncio.Event)
     done: asyncio.Event = field(default_factory=asyncio.Event)
-    state: Optional[dict[str, Any]] = None
-    recorded_epoch: Optional[int] = None
+    state: dict[str, Any] | None = None
+    recorded_epoch: int | None = None
     recorded_at_ms: int = 0
     errors: list[str] = field(default_factory=list)
 
@@ -116,11 +117,11 @@ class SnapshotManager:
         links: Any,  # LinkManager
         capture_state: Callable[[], dict[str, Any]],
         epoch_provider: Callable[[], int],
-        commit_lock: Optional[asyncio.Lock] = None,
-        lamport_clock: Optional[LamportClock] = None,
+        commit_lock: asyncio.Lock | None = None,
+        lamport_clock: LamportClock | None = None,
         default_timeout_ms: int = 5000,
         max_active: int = 4,
-        rpc_filter: Optional[Callable[[str, str], bool]] = None,
+        rpc_filter: Callable[[str, str], bool] | None = None,
     ) -> None:
         self.node_id = node_id
         self._peers = {pid: peer for pid, peer in peers.items() if pid != node_id}
@@ -146,10 +147,10 @@ class SnapshotManager:
         """True while any snapshot has recorded state but not yet closed all channels."""
         return any(s.state is not None and not s.done.is_set() for s in self._snapshots.values())
 
-    def get_result(self, snapshot_id: str) -> Optional[dict[str, Any]]:
+    def get_result(self, snapshot_id: str) -> dict[str, Any] | None:
         return self._results.get(snapshot_id)
 
-    def local_snapshot(self, snapshot_id: str) -> Optional[_LocalSnapshot]:
+    def local_snapshot(self, snapshot_id: str) -> _LocalSnapshot | None:
         return self._snapshots.get(snapshot_id)
 
     # ── message hooks ────────────────────────────────────────────────
@@ -236,10 +237,13 @@ class SnapshotManager:
         snap.check_done()
         logger.info(
             "Snapshot %s: %s recorded local state (epoch=%s), markers queued to %s",
-            snap.snapshot_id, self.node_id, snap.recorded_epoch, sorted(self._peers),
+            snap.snapshot_id,
+            self.node_id,
+            snap.recorded_epoch,
+            sorted(self._peers),
         )
 
-    def _marker_sent(self, snap: _LocalSnapshot, peer_id: str, future: "asyncio.Future[Any]") -> None:
+    def _marker_sent(self, snap: _LocalSnapshot, peer_id: str, future: asyncio.Future[Any]) -> None:
         if future.cancelled():
             snap.errors.append(f"marker to {peer_id} cancelled")
             return
@@ -265,11 +269,14 @@ class SnapshotManager:
             await asyncio.sleep(0.01)
             snap = self._snapshots.get(snapshot_id)
         if snap is None:
-            return {"node_id": self.node_id, "status": NODE_UNKNOWN,
-                    "errors": ["no marker received for this snapshot"]}
+            return {
+                "node_id": self.node_id,
+                "status": NODE_UNKNOWN,
+                "errors": ["no marker received for this snapshot"],
+            }
         try:
             await asyncio.wait_for(snap.done.wait(), timeout=max(0.0, deadline - time.monotonic()))
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
         return self._report(snap)
 
@@ -314,14 +321,17 @@ class SnapshotManager:
 
     # ── coordinator ──────────────────────────────────────────────────
 
-    async def initiate(self, timeout_ms: Optional[int] = None) -> dict[str, Any]:
+    async def initiate(self, timeout_ms: int | None = None) -> dict[str, Any]:
         timeout_ms = timeout_ms or self.default_timeout_ms
         self._gc()
         if self._active_count() >= self._max_active:
-            return self._store_result({
-                "snapshot_id": None, "status": STATUS_FAILED,
-                "reason": "too many concurrent snapshots on this node",
-            })
+            return self._store_result(
+                {
+                    "snapshot_id": None,
+                    "status": STATUS_FAILED,
+                    "reason": "too many concurrent snapshots on this node",
+                }
+            )
         snapshot_id = f"snap-{self.node_id}-{uuid.uuid4().hex[:12]}"
         started_ms = _now_ms()
         deadline = time.monotonic() + timeout_ms / 1000.0
@@ -340,7 +350,7 @@ class SnapshotManager:
                         break
                     try:
                         await asyncio.wait_for(snap.done.wait(), timeout=min(0.05, remaining))
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         pass
                 return self._report(snap)
 
@@ -359,8 +369,11 @@ class SnapshotManager:
                 try:
                     reports[peer_id] = await task
                 except asyncio.CancelledError:
-                    reports[peer_id] = {"node_id": peer_id, "status": NODE_INCOMPLETE,
-                                        "errors": ["collection aborted: snapshot already failed"]}
+                    reports[peer_id] = {
+                        "node_id": peer_id,
+                        "status": NODE_INCOMPLETE,
+                        "errors": ["collection aborted: snapshot already failed"],
+                    }
         finally:
             await self._release_everywhere(snapshot_id)
 
@@ -379,17 +392,21 @@ class SnapshotManager:
             stub = replication_pb2_grpc.ReplicationServiceStub(channel)
             ts = await self._lamport.tick()
             response = await asyncio.wait_for(
-                stub.CollectSnapshot(replication_pb2.CollectSnapshotRequest(
-                    snapshot_id=snapshot_id, wait_ms=wait_ms,
-                    requester_id=self.node_id, lamport_timestamp=ts,
-                )),
+                stub.CollectSnapshot(
+                    replication_pb2.CollectSnapshotRequest(
+                        snapshot_id=snapshot_id,
+                        wait_ms=wait_ms,
+                        requester_id=self.node_id,
+                        lamport_timestamp=ts,
+                    )
+                ),
                 timeout=wait_ms / 1000.0 + 0.5,  # never far beyond the snapshot deadline
             )
             await self._lamport.receive(response.lamport_timestamp)
             report = json.loads(response.report_json)
             report["node_id"] = peer_id
             return report
-        except (asyncio.TimeoutError, grpc.aio.AioRpcError, ConnectionError, ValueError) as exc:
+        except (TimeoutError, grpc.aio.AioRpcError, ConnectionError, ValueError) as exc:
             return {"node_id": peer_id, "status": NODE_UNREACHABLE, "errors": [_describe(exc)]}
         finally:
             await channel.close()
@@ -405,18 +422,23 @@ class SnapshotManager:
             try:
                 stub = replication_pb2_grpc.ReplicationServiceStub(channel)
                 await asyncio.wait_for(
-                    stub.ReleaseSnapshot(replication_pb2.ReleaseSnapshotRequest(
-                        snapshot_id=snapshot_id, requester_id=self.node_id)),
+                    stub.ReleaseSnapshot(
+                        replication_pb2.ReleaseSnapshotRequest(
+                            snapshot_id=snapshot_id, requester_id=self.node_id
+                        )
+                    ),
                     timeout=1.0,
                 )
-            except (asyncio.TimeoutError, grpc.aio.AioRpcError, ConnectionError):
+            except (TimeoutError, grpc.aio.AioRpcError, ConnectionError):
                 pass  # peers also garbage-collect stale snapshot state on their own
             finally:
                 await channel.close()
 
         await asyncio.gather(*(release_remote(p) for p in self._peers))
 
-    def _assemble(self, snapshot_id: str, started_ms: int, reports: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    def _assemble(
+        self, snapshot_id: str, started_ms: int, reports: dict[str, dict[str, Any]]
+    ) -> dict[str, Any]:
         participants = sorted([self.node_id, *self._peers])
         problems: list[str] = []
         nodes: dict[str, Any] = {}
@@ -426,8 +448,10 @@ class SnapshotManager:
             report = reports.get(node_id, {"status": NODE_UNREACHABLE, "errors": ["no report"]})
             status = report.get("status")
             if status != NODE_COMPLETE:
-                problems.append(f"{node_id}: {status}" + (f" ({'; '.join(report.get('errors') or [])})"
-                                                          if report.get("errors") else ""))
+                problems.append(
+                    f"{node_id}: {status}"
+                    + (f" ({'; '.join(report.get('errors') or [])})" if report.get("errors") else "")
+                )
             state = report.get("state") or {}
             nodes[node_id] = {"status": status, "recorded_at_ms": report.get("recorded_at_ms"), **state}
             if report.get("recorded_epoch") is not None:
@@ -438,14 +462,16 @@ class SnapshotManager:
                 ch = (report.get("channels") or {}).get(sender)
                 if ch is None or not ch.get("marker_received"):
                     problems.append(f"channel {sender}->{node_id}: marker not received")
-                channels.append({
-                    "from": sender,
-                    "to": node_id,
-                    "marker_received": bool(ch and ch.get("marker_received")),
-                    "in_flight": len(ch["messages"]) if ch else 0,
-                    "messages": ch["messages"] if ch else [],
-                    "duplicate_markers": ch.get("duplicate_markers", 0) if ch else 0,
-                })
+                channels.append(
+                    {
+                        "from": sender,
+                        "to": node_id,
+                        "marker_received": bool(ch and ch.get("marker_received")),
+                        "in_flight": len(ch["messages"]) if ch else 0,
+                        "messages": ch["messages"] if ch else [],
+                        "duplicate_markers": ch.get("duplicate_markers", 0) if ch else 0,
+                    }
+                )
         if len(epochs) > 1:
             problems.append(f"nodes recorded different leadership epochs {sorted(epochs)}")
         completed_ms = _now_ms()

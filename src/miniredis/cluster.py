@@ -12,13 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Callable, Literal, Mapping, Optional
+from typing import Literal
 
 import grpc
 
-from miniredis.health.proto import health_pb2
-from miniredis.health.proto import health_pb2_grpc
+from miniredis.health.proto import health_pb2, health_pb2_grpc
 from miniredis.logical_clock import LamportClock, log_lamport_event
 from miniredis.peer_channel import open_peer_channel
 
@@ -68,8 +68,8 @@ class ClusterMajorityMonitor:
         gate: WriteAdmissionGate,
         heartbeat_interval_seconds: float = 1.0,
         heartbeat_timeout_seconds: float = 0.5,
-        rpc_filter: Optional[Callable[[str, str], bool]] = None,
-        lamport_clock: Optional[LamportClock] = None,
+        rpc_filter: Callable[[str, str], bool] | None = None,
+        lamport_clock: LamportClock | None = None,
     ) -> None:
         self._node_id = node_id
         self._peer_health_addresses = dict(peer_health_addresses)
@@ -90,14 +90,20 @@ class ClusterMajorityMonitor:
             self._stubs[peer_id] = health_pb2_grpc.HealthServiceStub(channel)
 
         self._state: MajorityState = "majority"
-        self._task: Optional[asyncio.Task[None]] = None
+        self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._callbacks: list[StateChangeCallback] = []
 
-    def update_peers(self, peer_health_addresses: Mapping[str, str], total_cluster_size: int, voter: bool = True) -> None:
+    def update_peers(
+        self, peer_health_addresses: Mapping[str, str], total_cluster_size: int, voter: bool = True
+    ) -> None:
         """Adopt a committed voter configuration (voters only; learners never count)."""
         wanted = {pid: a for pid, a in peer_health_addresses.items() if pid != self._node_id}
-        for pid in [pid for pid in self._stubs if pid not in wanted or wanted[pid] != self._peer_health_addresses.get(pid)]:
+        for pid in [
+            pid
+            for pid in self._stubs
+            if pid not in wanted or wanted[pid] != self._peer_health_addresses.get(pid)
+        ]:
             self._stubs.pop(pid)
         for pid, address in wanted.items():
             if pid not in self._stubs:
@@ -140,7 +146,9 @@ class ClusterMajorityMonitor:
     async def probe_majority(self) -> bool:
         """Probe peers once and update the gate based on current reachability."""
         reachable_peers = 0
-        tasks = [asyncio.create_task(self._probe_peer(peer_id, stub)) for peer_id, stub in self._stubs.items()]
+        tasks = [
+            asyncio.create_task(self._probe_peer(peer_id, stub)) for peer_id, stub in self._stubs.items()
+        ]
         try:
             for task in asyncio.as_completed(tasks):
                 if await task:
@@ -152,7 +160,9 @@ class ClusterMajorityMonitor:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        has_majority = (reachable_peers + getattr(self, "_self_votes", 1)) >= majority_count(self._total_cluster_size)
+        has_majority = (reachable_peers + getattr(self, "_self_votes", 1)) >= majority_count(
+            self._total_cluster_size
+        )
         await self._set_state("majority" if has_majority else "minority")
         return has_majority
 
@@ -161,10 +171,8 @@ class ClusterMajorityMonitor:
             while not self._stop_event.is_set():
                 await self.probe_majority()
                 try:
-                    await asyncio.wait_for(
-                        self._stop_event.wait(), timeout=self._heartbeat_interval_seconds
-                    )
-                except asyncio.TimeoutError:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=self._heartbeat_interval_seconds)
+                except TimeoutError:
                     continue
         except asyncio.CancelledError:
             raise
@@ -172,7 +180,9 @@ class ClusterMajorityMonitor:
             logger.exception("Majority monitor for %s stopped unexpectedly", self._node_id)
 
     async def _probe_peer(self, peer_id: str, stub: health_pb2_grpc.HealthServiceStub) -> bool:
-        if self._rpc_filter is not None and not self._rpc_filter("Heartbeat", self._peer_health_addresses[peer_id]):
+        if self._rpc_filter is not None and not self._rpc_filter(
+            "Heartbeat", self._peer_health_addresses[peer_id]
+        ):
             return False
 
         request_ts = await self._lamport_clock.tick()
@@ -189,7 +199,9 @@ class ClusterMajorityMonitor:
             lamport_timestamp=request_ts,
         )
         try:
-            response = await asyncio.wait_for(stub.Heartbeat(request), timeout=self._heartbeat_timeout_seconds)
+            response = await asyncio.wait_for(
+                stub.Heartbeat(request), timeout=self._heartbeat_timeout_seconds
+            )
             recv_ts = await self._lamport_clock.receive(response.lamport_timestamp)
             log_lamport_event(
                 timestamp=recv_ts,
@@ -199,7 +211,7 @@ class ClusterMajorityMonitor:
                 description="majority probe response",
             )
             return True
-        except (asyncio.TimeoutError, grpc.aio.AioRpcError, ConnectionError):
+        except (TimeoutError, grpc.aio.AioRpcError, ConnectionError):
             return False
 
     async def _set_state(self, new_state: MajorityState) -> None:

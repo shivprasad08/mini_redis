@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional
 
 import grpc
 
-from miniredis.peer_channel import open_peer_channel
 from miniredis.logical_clock import LamportClock, log_lamport_event
-from miniredis.time_sync.clock import SyncSample, SynchronizedClock
+from miniredis.peer_channel import open_peer_channel
+from miniredis.time_sync.clock import SynchronizedClock, SyncSample
 from miniredis.time_sync.proto import time_pb2, time_pb2_grpc
 
 logger = logging.getLogger(__name__)
@@ -22,7 +21,7 @@ class TimeServicer(time_pb2_grpc.TimeServiceServicer):
         *,
         node_id: str,
         clock: SynchronizedClock,
-        lamport_clock: Optional[LamportClock] = None,
+        lamport_clock: LamportClock | None = None,
     ) -> None:
         self._node_id = node_id
         self._clock = clock
@@ -61,7 +60,7 @@ class TimeSynchronizer:
         clock: SynchronizedClock,
         interval_seconds: float = 1.0,
         timeout_seconds: float = 0.5,
-        lamport_clock: Optional[LamportClock] = None,
+        lamport_clock: LamportClock | None = None,
     ) -> None:
         self._node_id = node_id
         self._peer_address = peer_address
@@ -71,7 +70,7 @@ class TimeSynchronizer:
         self._lamport_clock = lamport_clock or LamportClock()
         self._channel = open_peer_channel(peer_address)
         self._stub = time_pb2_grpc.TimeServiceStub(self._channel)
-        self._task: Optional[asyncio.Task[None]] = None
+        self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
 
     @property
@@ -79,7 +78,7 @@ class TimeSynchronizer:
         return self._peer_address
 
     @property
-    def last_sample(self) -> Optional[SyncSample]:
+    def last_sample(self) -> SyncSample | None:
         return self._clock.last_sample
 
     async def update_peer(self, peer_address: str) -> None:
@@ -119,9 +118,7 @@ class TimeSynchronizer:
             lamport_timestamp=request_ts,
         )
         try:
-            response = await asyncio.wait_for(
-                self._stub.GetTime(request), timeout=self._timeout_seconds
-            )
+            response = await asyncio.wait_for(self._stub.GetTime(request), timeout=self._timeout_seconds)
             receive_ms = self._clock.raw_time_ms()
             await self._lamport_clock.receive(response.lamport_timestamp)
             return self._clock.apply_sample(
@@ -129,7 +126,7 @@ class TimeSynchronizer:
                 server_time_ms=response.server_time_ms,
                 client_receive_ms=receive_ms,
             )
-        except (asyncio.TimeoutError, grpc.aio.AioRpcError, OSError):
+        except (TimeoutError, grpc.aio.AioRpcError, OSError):
             logger.warning("Time synchronization with %s failed", self._peer_address)
             return self._clock.mark_unsynchronized()
 
@@ -139,7 +136,7 @@ class TimeSynchronizer:
                 await self.sync_once()
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=self._interval_seconds)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     continue
         except asyncio.CancelledError:
             raise

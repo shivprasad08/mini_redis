@@ -24,8 +24,8 @@ import logging
 import math
 import random
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Optional
 
 import grpc
 
@@ -49,6 +49,7 @@ async def cancel_and_wait(task: asyncio.Task) -> None:
     if not task.cancelled() and task.exception() is not None:
         logger.debug("task %s ended with %r", task.get_name(), task.exception())
 
+
 ALIVE, SUSPECT, DEAD, LEFT = "ALIVE", "SUSPECT", "DEAD", "LEFT"
 _RANK = {ALIVE: 0, SUSPECT: 1, DEAD: 2, LEFT: 3}
 MAX_PIGGYBACK = 8
@@ -65,8 +66,11 @@ class Member:
 
     def to_proto(self) -> membership_pb2.MemberState:
         return membership_pb2.MemberState(
-            node_id=self.node_id, grpc_address=self.grpc_address, tcp_address=self.tcp_address,
-            status=self.status, incarnation=self.incarnation,
+            node_id=self.node_id,
+            grpc_address=self.grpc_address,
+            tcp_address=self.tcp_address,
+            status=self.status,
+            incarnation=self.incarnation,
         )
 
 
@@ -76,14 +80,14 @@ class Gossip:
         node_id: str,
         grpc_address: str,
         tcp_address: str,
-        lamport_clock: Optional[LamportClock] = None,
+        lamport_clock: LamportClock | None = None,
         interval_seconds: float = 1.0,
         suspicion_timeout_seconds: float = 5.0,
         ping_timeout_seconds: float = 0.5,
         indirect_k: int = 2,
-        rpc_filter: Optional[Callable[[str, str], bool]] = None,
+        rpc_filter: Callable[[str, str], bool] | None = None,
         config_version: Callable[[], tuple[int, int]] = lambda: (0, 0),
-        on_config_hint: Optional[Callable[[str, int], object]] = None,
+        on_config_hint: Callable[[str, int], object] | None = None,
     ) -> None:
         self.node_id = node_id
         self._self = Member(node_id, grpc_address, tcp_address, ALIVE, int(time.time() * 1000))
@@ -98,7 +102,7 @@ class Gossip:
         self._on_config_hint = on_config_hint
         self._updates: dict[str, int] = {}  # node_id -> remaining retransmissions
         self._channels: dict[str, grpc.aio.Channel] = {}
-        self._task: Optional[asyncio.Task[None]] = None
+        self._task: asyncio.Task[None] | None = None
         self._stopping = False
         self.events: list[tuple[float, str, str]] = []  # (time, node_id, status) for observers
 
@@ -107,7 +111,7 @@ class Gossip:
     def members(self) -> list[Member]:
         return [self._self, *self._members.values()]
 
-    def get(self, node_id: str) -> Optional[Member]:
+    def get(self, node_id: str) -> Member | None:
         return self._self if node_id == self.node_id else self._members.get(node_id)
 
     def add_seed_member(self, node_id: str, grpc_address: str, tcp_address: str) -> None:
@@ -130,14 +134,20 @@ class Gossip:
             if update.status in (SUSPECT, DEAD) and update.incarnation >= self._self.incarnation:
                 self._self.incarnation = update.incarnation + 1  # refute
                 self._queue(self.node_id)
-                logger.info("gossip: refuting %s about myself, incarnation now %s", update.status, self._self.incarnation)
+                logger.info(
+                    "gossip: refuting %s about myself, incarnation now %s",
+                    update.status,
+                    self._self.incarnation,
+                )
                 return True
             return False
         current = self._members.get(update.node_id)
         if current is None:
             if not update.grpc_address:
                 return False
-            current = Member(update.node_id, update.grpc_address, update.tcp_address, update.status, update.incarnation)
+            current = Member(
+                update.node_id, update.grpc_address, update.tcp_address, update.status, update.incarnation
+            )
             current.suspect_since = time.monotonic() if update.status == SUSPECT else 0.0
             self._members[update.node_id] = current
             self._queue(update.node_id)
@@ -147,7 +157,9 @@ class Gossip:
             return False  # left for good, unless a newer process (incarnation) rejoins
         newer = update.incarnation > current.incarnation
         stronger = update.incarnation == current.incarnation and _RANK[update.status] > _RANK[current.status]
-        if not (newer or stronger) or (update.status == current.status and update.incarnation == current.incarnation):
+        if not (newer or stronger) or (
+            update.status == current.status and update.incarnation == current.incarnation
+        ):
             return False
         current.status, current.incarnation = update.status, update.incarnation
         if update.grpc_address:
@@ -173,7 +185,11 @@ class Gossip:
             self.merge(sender)
         for update in updates:
             self.merge(update)
-        if self._on_config_hint is not None and config_version > self._config_version() and sender.grpc_address:
+        if (
+            self._on_config_hint is not None
+            and config_version > self._config_version()
+            and sender.grpc_address
+        ):
             result = self._on_config_hint(sender.grpc_address, config_version[1])
             if asyncio.iscoroutine(result):
                 asyncio.ensure_future(result)
@@ -189,16 +205,21 @@ class Gossip:
         await self._lamport.receive(request.lamport_timestamp)
         self._absorb(request.sender, request.updates, (request.config_term, request.config_epoch))
         return membership_pb2.GossipAck(
-            responder=self._self.to_proto(), updates=self._piggyback(),
-            config_term=self._config_version()[0], config_epoch=self._config_version()[1],
-            ok=True, lamport_timestamp=await self._lamport.tick(),
+            responder=self._self.to_proto(),
+            updates=self._piggyback(),
+            config_term=self._config_version()[0],
+            config_epoch=self._config_version()[1],
+            ok=True,
+            lamport_timestamp=await self._lamport.tick(),
         )
 
     async def handle_ping_req(self, request: membership_pb2.PingRequest) -> membership_pb2.GossipAck:
         await self._lamport.receive(request.lamport_timestamp)
         self._absorb(request.sender, request.updates, (0, 0))  # PingReq carries no configuration version
         ok = await self._ping(request.target_id, request.target_address) is not None
-        return membership_pb2.GossipAck(responder=self._self.to_proto(), ok=ok, lamport_timestamp=await self._lamport.tick())
+        return membership_pb2.GossipAck(
+            responder=self._self.to_proto(), ok=ok, lamport_timestamp=await self._lamport.tick()
+        )
 
     # ── probing ──────────────────────────────────────────────────────
 
@@ -207,19 +228,23 @@ class Gossip:
             self._channels[address] = open_peer_channel(address, isolated=True)
         return membership_pb2_grpc.MembershipServiceStub(self._channels[address])
 
-    async def _ping(self, node_id: str, address: str) -> Optional[membership_pb2.GossipAck]:
+    async def _ping(self, node_id: str, address: str) -> membership_pb2.GossipAck | None:
         if self._rpc_filter is not None and not self._rpc_filter("Ping", address):
             return None
         try:
             ack = await asyncio.wait_for(
-                self._stub(address).Ping(membership_pb2.GossipPing(
-                    sender=self._self.to_proto(), updates=self._piggyback(),
-                    config_term=self._config_version()[0], config_epoch=self._config_version()[1],
-                    lamport_timestamp=await self._lamport.tick(),
-                )),
+                self._stub(address).Ping(
+                    membership_pb2.GossipPing(
+                        sender=self._self.to_proto(),
+                        updates=self._piggyback(),
+                        config_term=self._config_version()[0],
+                        config_epoch=self._config_version()[1],
+                        lamport_timestamp=await self._lamport.tick(),
+                    )
+                ),
                 timeout=self._ping_timeout,
             )
-        except (asyncio.TimeoutError, grpc.aio.AioRpcError, OSError):
+        except (TimeoutError, grpc.aio.AioRpcError, OSError):
             return None
         await self._lamport.receive(ack.lamport_timestamp)
         self._absorb(ack.responder, ack.updates, (ack.config_term, ack.config_epoch))
@@ -234,14 +259,18 @@ class Gossip:
                 return False
             try:
                 ack = await asyncio.wait_for(
-                    self._stub(helper.grpc_address).PingReq(membership_pb2.PingRequest(
-                        sender=self._self.to_proto(), target_id=target.node_id,
-                        target_address=target.grpc_address, lamport_timestamp=await self._lamport.tick(),
-                    )),
+                    self._stub(helper.grpc_address).PingReq(
+                        membership_pb2.PingRequest(
+                            sender=self._self.to_proto(),
+                            target_id=target.node_id,
+                            target_address=target.grpc_address,
+                            lamport_timestamp=await self._lamport.tick(),
+                        )
+                    ),
                     timeout=self._ping_timeout * 2,
                 )
                 return bool(ack.ok)
-            except (asyncio.TimeoutError, grpc.aio.AioRpcError, OSError):
+            except (TimeoutError, grpc.aio.AioRpcError, OSError):
                 return False
 
         results = await asyncio.gather(*(via(h) for h in helpers[: self._k]))
@@ -251,19 +280,31 @@ class Gossip:
         candidates = [m for m in self._members.values() if m.status in (ALIVE, SUSPECT)]
         if candidates:
             target = random.choice(candidates)
-            if await self._ping(target.node_id, target.grpc_address) is None and not await self._ping_indirect(target):
+            if await self._ping(
+                target.node_id, target.grpc_address
+            ) is None and not await self._ping_indirect(target):
                 if target.status == ALIVE:
-                    self.merge(membership_pb2.MemberState(
-                        node_id=target.node_id, grpc_address=target.grpc_address,
-                        tcp_address=target.tcp_address, status=SUSPECT, incarnation=target.incarnation,
-                    ))
+                    self.merge(
+                        membership_pb2.MemberState(
+                            node_id=target.node_id,
+                            grpc_address=target.grpc_address,
+                            tcp_address=target.tcp_address,
+                            status=SUSPECT,
+                            incarnation=target.incarnation,
+                        )
+                    )
         now = time.monotonic()
         for member in list(self._members.values()):
             if member.status == SUSPECT and now - member.suspect_since >= self._suspicion_timeout:
-                self.merge(membership_pb2.MemberState(
-                    node_id=member.node_id, grpc_address=member.grpc_address,
-                    tcp_address=member.tcp_address, status=DEAD, incarnation=member.incarnation,
-                ))
+                self.merge(
+                    membership_pb2.MemberState(
+                        node_id=member.node_id,
+                        grpc_address=member.grpc_address,
+                        tcp_address=member.tcp_address,
+                        status=DEAD,
+                        incarnation=member.incarnation,
+                    )
+                )
 
     async def _run(self) -> None:
         while not self._stopping:

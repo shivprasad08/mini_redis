@@ -84,20 +84,32 @@ class Cluster:
     def config(self, node_id: str) -> NodeConfig:
         primary = node_id == "node-a"
         return NodeConfig(
-            node_id=node_id, host="127.0.0.1", port=self.tcp[node_id], grpc_port=self.grpc[node_id],
+            node_id=node_id,
+            host="127.0.0.1",
+            port=self.tcp[node_id],
+            grpc_port=self.grpc[node_id],
             role="primary" if primary else "replica",
             replica_of=[f"127.0.0.1:{self.grpc[o]}" for o in NODES if o != node_id] if primary else [],
             primary_address=None if primary else f"127.0.0.1:{self.grpc['node-a']}",
             primary_node_id=None if primary else "node-a",
-            peers={o: PeerEndpoint(o, f"127.0.0.1:{self.grpc[o]}", f"127.0.0.1:{self.tcp[o]}") for o in NODES if o != node_id},
+            peers={
+                o: PeerEndpoint(o, f"127.0.0.1:{self.grpc[o]}", f"127.0.0.1:{self.tcp[o]}")
+                for o in NODES
+                if o != node_id
+            },
             reconcile_interval_seconds=1.0,
         )
 
     async def start(self) -> None:
         self.nodes = {n: MiniRedisNode(self.config(n)) for n in NODES}
         await asyncio.gather(*(node.start() for node in self.nodes.values()))
-        await self.wait(lambda: self.nodes["node-a"].election.role == "primary" and all(
-            self.nodes[n].election.current_primary_id == "node-a" for n in ("node-b", "node-c")), 20)
+        await self.wait(
+            lambda: (
+                self.nodes["node-a"].election.role == "primary"
+                and all(self.nodes[n].election.current_primary_id == "node-a" for n in ("node-b", "node-c"))
+            ),
+            20,
+        )
 
     async def stop(self) -> None:
         await asyncio.gather(*(node.stop() for node in self.nodes.values()), return_exceptions=True)
@@ -118,7 +130,9 @@ class Cluster:
                 batch = range(start, min(n, start + 500))
                 payload = b"".join(
                     b"*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n" % (len(k), k, len(v), v)
-                    for k, v in ((f"key:{i:06d}".encode(), f"value-{i:06d}-{'x' * 24}".encode()) for i in batch)
+                    for k, v in (
+                        (f"key:{i:06d}".encode(), f"value-{i:06d}-{'x' * 24}".encode()) for i in batch
+                    )
                 )
                 writer.write(payload)
                 await writer.drain()
@@ -127,8 +141,13 @@ class Cluster:
         finally:
             writer.close()
         a = self.nodes["node-a"].progress
-        await self.wait(lambda: self.nodes["node-b"].progress.snapshot().last_applied_sequence
-                        == a.snapshot().last_applied_sequence, 60)
+        await self.wait(
+            lambda: (
+                self.nodes["node-b"].progress.snapshot().last_applied_sequence
+                == a.snapshot().last_applied_sequence
+            ),
+            60,
+        )
 
     def diverge(self, keys: list[bytes]) -> None:
         store = self.nodes["node-b"].store
@@ -152,7 +171,12 @@ async def measure(cluster: Cluster, n_keys: int, pct: float, runs: int, seed: in
         cluster.diverge(divergent)
         assert not cluster.roots_match()
         result = await merkle_repair_from_primary(
-            primary, b.store, b.replica_servicer, b.progress, b.lamport_clock, "node-b",
+            primary,
+            b.store,
+            b.replica_servicer,
+            b.progress,
+            b.lamport_clock,
+            "node-b",
             undecided_holder=b.txn.undecided_holder,
         )
         if not result.ok or not cluster.roots_match():
@@ -163,12 +187,15 @@ async def measure(cluster: Cluster, n_keys: int, pct: float, runs: int, seed: in
         channel = open_peer_channel(primary)
         try:  # size of exactly the response a full-snapshot catch-up receives
             resp = await replication_pb2_grpc.ReplicationServiceStub(channel).SyncSnapshot(
-                replication_pb2.SyncSnapshotRequest(requester_node_id="benchmark"))
+                replication_pb2.SyncSnapshotRequest(requester_node_id="benchmark")
+            )
             snapshot_bytes = resp.ByteSize()
         finally:
             await channel.close()
         started = time.perf_counter()
-        ok = await sync_state_from_primary(primary, b.store, b.replica_servicer, b.progress, b.lamport_clock, "node-b")
+        ok = await sync_state_from_primary(
+            primary, b.store, b.replica_servicer, b.progress, b.lamport_clock, "node-b"
+        )
         duration = (time.perf_counter() - started) * 1000
         if not ok or not cluster.roots_match():
             raise RuntimeError("full snapshot did not converge")
@@ -250,8 +277,11 @@ async def main() -> None:
             for pct in (0.01, 0.10):
                 row = await measure(cluster, n_keys, pct, args.runs, seed=n_keys + int(pct * 100))
                 rows.append(row)
-                print(f"{n_keys:>6} keys, {pct:>4.0%} divergent: Merkle {row['merkle_bytes']:,.0f} B "
-                      f"{row['merkle_ms']:.1f} ms vs full {row['full_bytes']:,.0f} B {row['full_ms']:.1f} ms", flush=True)
+                print(
+                    f"{n_keys:>6} keys, {pct:>4.0%} divergent: Merkle {row['merkle_bytes']:,.0f} B "
+                    f"{row['merkle_ms']:.1f} ms vs full {row['full_bytes']:,.0f} B {row['full_ms']:.1f} ms",
+                    flush=True,
+                )
         finally:
             await cluster.stop()
     text = render(rows, args.runs)

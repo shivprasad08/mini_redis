@@ -54,10 +54,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Callable, Optional
+from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
+from miniredis.cluster import WriteAdmissionGate
+from miniredis.ledger import LedgerRecord, LedgerWriteError
 from miniredis.protocol import (
     Command,
     encode_array,
@@ -66,18 +68,16 @@ from miniredis.protocol import (
     encode_integer,
     encode_simple_string,
 )
-from miniredis.storage import Store
 from miniredis.pubsub import PubSub
-from miniredis.cluster import WriteAdmissionGate
-from miniredis.ledger import LedgerRecord, LedgerWriteError
 from miniredis.replication.replicator import Replicator
+from miniredis.storage import Store
 
 
 class _TxnSession:
     """Per-connection MULTI/WATCH state."""
 
     def __init__(self) -> None:
-        self.queue: Optional[list[tuple[str, bytes, bytes]]] = None  # None: not inside MULTI
+        self.queue: list[tuple[str, bytes, bytes]] | None = None  # None: not inside MULTI
         self.watch: dict[bytes, object] = {}
         self.error = False
 
@@ -86,24 +86,26 @@ def pubsub_message_framer(channel: str, message: bytes) -> bytes:
     """Builds the RESP array for a published message.
     Format: *3\\r\\n$7\\r\\nmessage\\r\\n$<len>\\r\\n<channel>\\r\\n$<len>\\r\\n<payload>\\r\\n
     """
-    return encode_array([
-        encode_bulk_string(b"message"),
-        encode_bulk_string(channel.encode("utf-8")),
-        encode_bulk_string(message),
-    ])
+    return encode_array(
+        [
+            encode_bulk_string(b"message"),
+            encode_bulk_string(channel.encode("utf-8")),
+            encode_bulk_string(message),
+        ]
+    )
 
 
 class Dispatcher:
     """Route parsed client commands to the storage and pubsub backends."""
 
     def __init__(
-        self, 
-        store: Store, 
-        pubsub: PubSub, 
-        replicator: Optional[Replicator] = None,
+        self,
+        store: Store,
+        pubsub: PubSub,
+        replicator: Replicator | None = None,
         writes_enabled: bool = True,
-        write_gate: Optional[WriteAdmissionGate] = None,
-        clock: Optional[Callable[[], float]] = None,
+        write_gate: WriteAdmissionGate | None = None,
+        clock: Callable[[], float] | None = None,
         progress=None,  # Optional[ReplicationProgress] — avoid circular import at module level
         lock_manager=None,  # Optional[BaseLockManager] — M16 mutual exclusion
     ) -> None:
@@ -127,12 +129,12 @@ class Dispatcher:
         self._debug_commands = False
         self._sessions: dict[object, _TxnSession] = {}
 
-    def set_replicator(self, replicator: Optional[Replicator]) -> None:
+    def set_replicator(self, replicator: Replicator | None) -> None:
         """Swap the replication backend at runtime."""
         self._replicator = replicator
 
     @property
-    def replicator(self) -> Optional[Replicator]:
+    def replicator(self) -> Replicator | None:
         return self._replicator
 
     def set_writes_enabled(self, enabled: bool) -> None:
@@ -188,7 +190,7 @@ class Dispatcher:
         if manager is not None:
             manager.set_committer(self.apply_transaction)
 
-    def _locked(self, *keys: bytes) -> Optional[bytes]:
+    def _locked(self, *keys: bytes) -> bytes | None:
         if self._txn is None:
             return None
         for key in keys:
@@ -233,7 +235,7 @@ class Dispatcher:
 
     # ── commit helpers ──────────────────────────────────────────────
 
-    def _write_refusal(self) -> Optional[bytes]:
+    def _write_refusal(self) -> bytes | None:
         if not self._write_gate.can_serve_writes:
             return encode_error("ERR minority partition, refusing writes")
         if not self._writes_enabled:
@@ -248,7 +250,7 @@ class Dispatcher:
         ttl_seconds: int = 0,
         expiry_deadline_ms: int = 0,
         fencing_token: str = "",
-    ) -> Optional[LedgerRecord]:
+    ) -> LedgerRecord | None:
         """Append the write about to be applied (raises LedgerWriteError)."""
         if self._ledger is None:
             return None
@@ -259,13 +261,19 @@ class Dispatcher:
             epoch = self._progress.epoch if self._progress is not None else 0
             seq = self._ledger.next_local_sequence(epoch)
         return self._ledger.append_op(
-            epoch=epoch, seq=seq, op=op, key=key, value=value,
-            ttl_seconds=ttl_seconds, deadline_ms=expiry_deadline_ms, token=fencing_token,
+            epoch=epoch,
+            seq=seq,
+            op=op,
+            key=key,
+            value=value,
+            ttl_seconds=ttl_seconds,
+            deadline_ms=expiry_deadline_ms,
+            token=fencing_token,
         )
 
     def _record_progress(
         self,
-        record: Optional[LedgerRecord],
+        record: LedgerRecord | None,
         op: str,
         key: bytes,
         value: bytes = b"",
@@ -295,7 +303,7 @@ class Dispatcher:
                 expiry_deadline_ms=expiry_deadline_ms,
             )
 
-    async def _acknowledge(self, record: Optional[LedgerRecord], reply: bytes) -> bytes:
+    async def _acknowledge(self, record: LedgerRecord | None, reply: bytes) -> bytes:
         """Return *reply* only once the ledger's durability rule is satisfied."""
         if record is not None and self._ledger is not None:
             try:
@@ -306,9 +314,7 @@ class Dispatcher:
 
     # ── public entry points ─────────────────────────────────────────
 
-    async def handle_command(
-        self, command: Command, writer: asyncio.StreamWriter
-    ) -> bytes:
+    async def handle_command(self, command: Command, writer: asyncio.StreamWriter) -> bytes:
         """Execute *command* and return the RESP-encoded response bytes.
         Takes the connection's *writer* to register subscriptions.
         """
@@ -342,8 +348,10 @@ class Dispatcher:
         }
 
         session = self._sessions.get(writer)
-        if session is not None and session.queue is not None and command.name not in (
-            "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH"
+        if (
+            session is not None
+            and session.queue is not None
+            and command.name not in ("MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH")
         ):
             return self._queue_command(session, command)
 
@@ -404,9 +412,7 @@ class Dispatcher:
                 return refusal
 
             expiry_deadline_ms = (
-                int(self._clock() * 1000) + (ttl * 1000)
-                if ttl is not None and self._clock is not None
-                else 0
+                int(self._clock() * 1000) + (ttl * 1000) if ttl is not None and self._clock is not None else 0
             )
 
             if self._replicator:
@@ -484,9 +490,7 @@ class Dispatcher:
 
             existed = self._store.exists(key)
             expiry_deadline_ms = (
-                int(self._clock() * 1000) + (seconds * 1000)
-                if self._clock is not None
-                else 0
+                int(self._clock() * 1000) + (seconds * 1000) if self._clock is not None else 0
             )
 
             if existed and self._replicator:
@@ -507,7 +511,9 @@ class Dispatcher:
             result = (
                 self._store.expire_at(key, expiry_deadline_ms / 1000.0)
                 if existed and expiry_deadline_ms
-                else self._store.expire(key, seconds) if existed else 0
+                else self._store.expire(key, seconds)
+                if existed
+                else 0
             )
             if existed and result:
                 self._record_progress(record, "EXPIRE", key, b"", seconds, expiry_deadline_ms)
@@ -526,54 +532,48 @@ class Dispatcher:
     def _handle_subscribe(self, command: Command, writer: asyncio.StreamWriter) -> bytes:
         if len(command.args) != 1:
             return encode_error("ERR wrong number of arguments for 'SUBSCRIBE' command")
-        
+
         channel = command.args[0].decode("utf-8", errors="replace")
         self._pubsub.subscribe(channel, writer)
-        
+
         count = self._pubsub.subscription_count(writer)
-        
-        return encode_array([
-            encode_bulk_string(b"subscribe"),
-            encode_bulk_string(channel.encode("utf-8")),
-            encode_integer(count)
-        ])
+
+        return encode_array(
+            [
+                encode_bulk_string(b"subscribe"),
+                encode_bulk_string(channel.encode("utf-8")),
+                encode_integer(count),
+            ]
+        )
 
     async def _handle_publish(self, command: Command, writer: asyncio.StreamWriter) -> bytes:
         if len(command.args) != 2:
             return encode_error("ERR wrong number of arguments for 'PUBLISH' command")
-            
+
         channel = command.args[0].decode("utf-8", errors="replace")
         message = command.args[1]
-        
+
         delivered = await self._pubsub.publish(channel, message)
         return encode_integer(delivered)
 
-    async def _handle_staleness(
-        self, command: Command, writer: asyncio.StreamWriter
-    ) -> bytes:
+    async def _handle_staleness(self, command: Command, writer: asyncio.StreamWriter) -> bytes:
         """Return a JSON cluster staleness report.
 
         Only the current primary can serve this command.  A replica or
         unconfigured node returns an informative error.
         """
         if len(command.args) != 0:
-            return encode_error(
-                "ERR wrong number of arguments for 'STALENESS' command"
-            )
+            return encode_error("ERR wrong number of arguments for 'STALENESS' command")
 
         if not self._writes_enabled:
-            return encode_error(
-                "ERR STALENESS must be run on the primary node"
-            )
+            return encode_error("ERR STALENESS must be run on the primary node")
 
         if self._replicator is None:
             # Primary with no replica configuration — return local-only report.
             if self._progress is not None:
                 snap = self._progress.snapshot()
             else:
-                return encode_error(
-                    "ERR no replication configured on this node"
-                )
+                return encode_error("ERR no replication configured on this node")
             report = {
                 "primary_node_id": snap.node_id,
                 "primary_epoch": snap.epoch,
@@ -593,9 +593,7 @@ class Dispatcher:
             return encode_bulk_string(json.dumps(report, indent=2).encode("utf-8"))
 
         if self._progress is None:
-            return encode_error(
-                "ERR progress tracking is not initialised on this node"
-            )
+            return encode_error("ERR progress tracking is not initialised on this node")
 
         from miniredis.staleness import collect_staleness_report
 
@@ -724,11 +722,13 @@ class Dispatcher:
         value = command.args[1]
         token_str = command.args[2].decode("utf-8", errors="replace")
 
-        ttl: Optional[int] = None
+        ttl: int | None = None
         if len(command.args) == 5:
             opt = command.args[3].upper()
             if opt != b"EX":
-                return encode_error(f"ERR syntax error: unexpected option '{command.args[3].decode(errors='replace')}'")
+                return encode_error(
+                    f"ERR syntax error: unexpected option '{command.args[3].decode(errors='replace')}'"
+                )
             try:
                 ttl = int(command.args[4])
                 if ttl <= 0:
@@ -768,7 +768,12 @@ class Dispatcher:
 
             if self._replicator is not None:
                 quorum_ok = await self._replicator.propagate_write(
-                    "SET", key, value, ttl_seconds=ttl or 0, expiry_deadline_ms=expiry_deadline_ms, fencing_token=str(token)
+                    "SET",
+                    key,
+                    value,
+                    ttl_seconds=ttl or 0,
+                    expiry_deadline_ms=expiry_deadline_ms,
+                    fencing_token=str(token),
                 )
                 if not quorum_ok:
                     return encode_error(f"READONLY quorum write failed: {self._write_gate.reason}")
@@ -867,10 +872,12 @@ class Dispatcher:
         except TxnUncertain as exc:
             return encode_error(f"UNCERTAIN {exc}")
         if outcome["decision"] == "COMMIT":
-            return encode_array([
-                encode_simple_string("OK") if op == "SET" else encode_integer(result)
-                for (op, _, _), result in zip(session.queue, outcome["results"])
-            ])
+            return encode_array(
+                [
+                    encode_simple_string("OK") if op == "SET" else encode_integer(result)
+                    for (op, _, _), result in zip(session.queue, outcome["results"])
+                ]
+            )
         if outcome["decision"] == "UNKNOWN":
             return encode_error(f"UNCERTAIN transaction {outcome['txid']}: {outcome['reason']}")
         return encode_error(f"ERR transaction {outcome['txid']} aborted: {outcome['reason']}")
@@ -910,7 +917,9 @@ class Dispatcher:
     def _handle_debug(self, command: Command, writer) -> bytes:
         """Demo only: diverge this node's store without replication or a ledger record."""
         if not self._debug_commands:
-            return encode_error("ERR DEBUG commands are disabled (start the node with --enable-debug-commands)")
+            return encode_error(
+                "ERR DEBUG commands are disabled (start the node with --enable-debug-commands)"
+            )
         sub = command.args[0].upper() if command.args else b""
         if sub == b"CORRUPT" and len(command.args) == 3:
             self._store.set(command.args[1], command.args[2])
