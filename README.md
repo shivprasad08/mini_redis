@@ -247,6 +247,33 @@ python -m pytest
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and commit style.
 
+## P3 — Correctness Testing (Chaos, Linearizability, Properties)
+
+```bash
+python -m miniredis.testing.chaos --nodes 3 --duration 120 --seed 42 --write-mode quorum
+python -m miniredis.testing.linearizability_report artifacts/chaos/<run>/history.jsonl
+```
+
+- **Chaos runner** (Docker Desktop or Docker Engine; Windows and Linux): builds `miniredis:chaos`,
+  starts a generated `docker-compose.chaos.yml` where every node has its own network and all
+  node-to-node gRPC traffic goes through Toxiproxy (one proxy per directed link), runs N recorded
+  clients against the primary while a seeded nemesis kills, pauses, restarts, partitions
+  (majority/minority, isolate primary) and slows links, then checks the history. Options:
+  `--nodes --duration --seed --nemesis kill,pause,partition,isolate-primary,latency,restart
+  --write-mode async|quorum --clients --keys --reads primary|any --quorum-error-as fail|unknown`.
+  Each run writes `artifacts/chaos/<time>-n<nodes>-<mode>-s<seed>/` (history, fault timeline,
+  node logs, `verdict.json` with host and container details) and exits 0 linearizable,
+  1 violation, 2 inconclusive, 3 run failed.
+- **`--seed` reproduces the fault schedule and the operation mix, not the outcome**: timing,
+  elections and the target of `isolate-primary` differ between runs.
+- **Checker** (`miniredis.testing.linearizability`): WGL search with memoization over a per-key
+  register; unknown results (timeouts) may take effect later or never; a key that exhausts its
+  time budget is `inconclusive`, never a pass; a violation is shrunk to the smallest failing window.
+- **Property tests** (`tests/property`, Hypothesis): RESP round trips under any chunking, the Store
+  against a model with TTLs, ledger replay (also after a torn final record).
+- **Known items** (`tests/known_items`): one deterministic test per suspected defect, a confirmed
+  one as `xfail(strict=True)`. Results: [docs/chaos/baseline_report.md](docs/chaos/baseline_report.md).
+
 ---
 
 ## FA-2: Latency Benchmark, Lamport Timeline, and Clock Sync
