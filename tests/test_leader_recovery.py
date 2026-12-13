@@ -396,7 +396,7 @@ class LocalCluster:
             theirs.history_digest,
         )
 
-    async def command(self, node_id: str, *args: str) -> bytes:
+    async def command(self, node_id: str, *args: str, timeout: float = 5) -> bytes:
         reader, writer = await asyncio.open_connection("127.0.0.1", self.tcp[node_id])
         try:
             writer.write(
@@ -404,9 +404,9 @@ class LocalCluster:
                 + b"".join(f"${len(a.encode())}\r\n".encode() + a.encode() + b"\r\n" for a in args)
             )
             await writer.drain()
-            header = await asyncio.wait_for(reader.readline(), timeout=5)
+            header = await asyncio.wait_for(reader.readline(), timeout=timeout)
             if header.startswith(b"$") and header != b"$-1\r\n":
-                body = await asyncio.wait_for(reader.readexactly(int(header[1:-2]) + 2), timeout=5)
+                body = await asyncio.wait_for(reader.readexactly(int(header[1:-2]) + 2), timeout=timeout)
                 return body[:-2]
             return header.rstrip(b"\r\n")
         finally:

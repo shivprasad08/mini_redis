@@ -210,7 +210,11 @@ async def snap_cluster():
 
 
 async def _snapshot(cluster: SnapCluster, node: str) -> dict:
-    reply = await cluster.command(node, "SNAPSHOT")
+    # Wait well past the snapshot deadline (15 s vs 5 s by default), so a snapshot
+    # that fails on time reports the server's FAILED reason instead of the client
+    # timing out first with a bare TimeoutError.
+    timeout = cluster.snapshot_timeout_ms / 1000 + 10
+    reply = await cluster.command(node, "SNAPSHOT", timeout=timeout)
     assert not reply.startswith(b"-"), reply
     return json.loads(reply)
 
