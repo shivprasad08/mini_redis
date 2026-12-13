@@ -66,7 +66,7 @@ jobs:
             cat "$run_dir/verdict.txt" 2>/dev/null || tail -20 chaos.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: chaos-n${{ matrix.nodes }}-${{ matrix.write_mode }}-s${{ matrix.seed }}
@@ -117,7 +117,7 @@ jobs:
           cp fuzz/corpus/* artifacts/fuzz/corpus/
           python fuzz/fuzz_protocol.py -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 \
             -artifact_prefix=artifacts/fuzz/ artifacts/fuzz/corpus 2>&1 | tail -40
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: fuzz
