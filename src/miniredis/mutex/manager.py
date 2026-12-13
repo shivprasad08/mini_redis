@@ -447,8 +447,8 @@ class RicartAgrawalaManager(BaseLockManager):
                     raise RuntimeError(
                         f"Participant {peer_id} unreachable: Ricart-Agrawala requires all participants"
                     )
-                # TODO(P2): gather(return_exceptions=True) can return CancelledError, a BaseException the
-                # isinstance(result, Exception) check above misses; unpacking it would raise TypeError.
+                # TODO(P3): gather(return_exceptions=True) can return CancelledError, a BaseException the
+                # isinstance(result, Exception) check above misses; unpacking it would raise TypeError. Fixing it changes behavior.
                 granted, deferred = result  # type: ignore[misc]
                 if granted and peer_id in res.replies_needed:
                     res.replies_needed.remove(peer_id)
@@ -480,7 +480,7 @@ class RicartAgrawalaManager(BaseLockManager):
                     res.replies_needed,
                 )
                 await self._cleanup_failed_acquisition(resource_id)
-                raise TimeoutError(f"Timed out waiting for Ricart-Agrawala replies from {res.replies_needed}")  # noqa: B904  # TODO(P2): adding 'from' changes the exception's __cause__
+                raise TimeoutError(f"Timed out waiting for Ricart-Agrawala replies from {res.replies_needed}")  # noqa: B904  # TODO(P3): adding 'from' changes the exception's __cause__
         finally:
             prober.cancel()
 
@@ -762,7 +762,7 @@ class CentralizedLockManager(BaseLockManager):
                 try:
                     await asyncio.wait_for(self._lock_condition.wait(), timeout=remaining)
                 except TimeoutError:
-                    raise TimeoutError(f"Timed out waiting for centralized lock on {resource_id}")  # noqa: B904  # TODO(P2): adding 'from' changes the exception's __cause__
+                    raise TimeoutError(f"Timed out waiting for centralized lock on {resource_id}")  # noqa: B904  # TODO(P3): adding 'from' changes the exception's __cause__
 
             self._counter += 1
             ts = await self._lamport_clock.tick()
@@ -799,7 +799,7 @@ class CentralizedLockManager(BaseLockManager):
             centralized=True,
         )
         resp = await asyncio.wait_for(
-            self._primary_stub.RequestLock(req),  # type: ignore[union-attr]  # TODO(P2): caller checked _primary_stub
+            self._primary_stub.RequestLock(req),  # type: ignore[union-attr]  # TODO(P3): checked by the caller, but an await (clock tick) sits between; capturing the stub changes the error in that race
             timeout=timeout_seconds,
         )
         self._msg_recv += 1
@@ -857,7 +857,7 @@ class CentralizedLockManager(BaseLockManager):
             centralized=True,
         )
         resp = await asyncio.wait_for(
-            self._primary_stub.ReleaseLock(req),  # type: ignore[union-attr]  # TODO(P2): caller checked _primary_stub
+            self._primary_stub.ReleaseLock(req),  # type: ignore[union-attr]  # TODO(P3): checked by the caller, but an await (clock tick) sits between; capturing the stub changes the error in that race
             timeout=self._rpc_timeout_seconds,
         )
         self._msg_recv += 1

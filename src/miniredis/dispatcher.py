@@ -354,7 +354,7 @@ class Dispatcher:
             and session.queue is not None
             and command.name not in ("MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH")
         ):
-            return self._queue_command(session, command)
+            return self._queue_command(session, session.queue, command)
 
         handler = dispatch.get(command.name)
         if handler is None:
@@ -809,12 +809,15 @@ class Dispatcher:
             session = self._sessions[writer] = _TxnSession()
         return session
 
-    def _queue_command(self, session: _TxnSession, command: Command) -> bytes:
+    def _queue_command(
+        self, session: _TxnSession, queue: list[tuple[str, bytes, bytes]], command: Command
+    ) -> bytes:
+        """Queue a command inside MULTI; *queue* is ``session.queue`` (not None there)."""
         args = command.args
         if command.name == "SET" and len(args) == 2:
-            session.queue.append(("SET", args[0], args[1]))  # type: ignore[union-attr]  # TODO(P2): only called inside MULTI
+            queue.append(("SET", args[0], args[1]))
         elif command.name == "DEL" and len(args) == 1:
-            session.queue.append(("DEL", args[0], b""))  # type: ignore[union-attr]  # TODO(P2): only called inside MULTI
+            queue.append(("DEL", args[0], b""))
         else:
             session.error = True
             return encode_error(

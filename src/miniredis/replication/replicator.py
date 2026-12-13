@@ -343,10 +343,10 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
                 },
             )
 
-        if record is not None:
+        if record is not None and self._ledger is not None:
             # Acknowledge only once the configured durability rule is met.
             try:
-                await self._ledger.wait_durable(record)  # type: ignore[union-attr]  # TODO(P2): record implies ledger
+                await self._ledger.wait_durable(record)
             except LedgerWriteError as exc:
                 logger.error(
                     "Replica %s: seq %s applied but not durable: %s", self._node_id, request.sequence, exc
@@ -1306,9 +1306,9 @@ async def sync_state_from_primary(
         # 2PC state is merged, never replaced: local PREPAREs, locks and tombstones
         # stay; transactions the source had applied are released.
         txn_merge([(t.txid, t.state, t.applied) for t in resp.txn_states])
-    if record is not None:
+    if record is not None and ledger is not None:
         try:
-            await ledger.wait_durable(record)  # type: ignore[union-attr]  # TODO(P2): record implies ledger
+            await ledger.wait_durable(record)
         except LedgerWriteError as exc:
             logger.error(
                 "Snapshot from %s installed but checkpoint not durable: %s", primary_grpc_address, exc
@@ -1558,9 +1558,9 @@ async def _merkle_repair(
                 logger.error(
                     "Merkle repair from %s left a different root (expiry race?)", primary_grpc_address
                 )
-            if record is not None:
+            if record is not None and ledger is not None:
                 try:
-                    await ledger.wait_durable(record)  # type: ignore[union-attr]  # TODO(P2): record implies ledger
+                    await ledger.wait_durable(record)
                 except LedgerWriteError as exc:
                     logger.error("Merkle repair applied but not durable: %s", exc)
             result.ok = True
