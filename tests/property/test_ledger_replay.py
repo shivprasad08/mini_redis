@@ -44,6 +44,16 @@ def state(store: Store) -> tuple[list[tuple[bytes, bytes, float | None]], str]:
     return sorted(store.snapshot_items()), store.merkle.root
 
 
+def close(ledger: WriteLedger) -> None:
+    """Close on a private loop: asyncio.run() would also unset the thread's current
+    loop, which later synchronous tests still look up."""
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(ledger.close())
+    finally:
+        loop.close()
+
+
 def append(ledger: WriteLedger, seq: int, op: tuple[str, bytes, bytes, int | None]) -> None:
     name, key, value, deadline_ms = op
     ledger.append_op(epoch=1, seq=seq, op=name, key=key, value=value, deadline_ms=deadline_ms or 0)
@@ -66,7 +76,7 @@ def test_replay_rebuilds_the_keyspace_and_merkle_root(
             apply(live, *op)
         if torn is not None:  # crash in the middle of one more append: never applied
             append(ledger, len(ops) + 1, torn[0])
-        asyncio.run(ledger.close())
+        close(ledger)
         if torn is not None:
             path = Path(directory) / LEDGER_FILE
             data = path.read_bytes()
@@ -77,5 +87,5 @@ def test_replay_rebuilds_the_keyspace_and_merkle_root(
         reopened = WriteLedger(directory, fsync_policy="interval")
         replay(reopened.open(), rebuilt)
         assert reopened.record_count == len(ops)
-        asyncio.run(reopened.close())
+        close(reopened)
         assert state(rebuilt) == state(live)
