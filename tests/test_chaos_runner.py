@@ -97,3 +97,60 @@ async def test_workload_against_a_single_node_is_linearizable(tmp_path: Path) ->
     assert len(ops) > 50 and {o.op for o in ops} == {"get", "set", "del"}
     assert len({o.value for o in ops if o.op == "set"}) == sum(o.op == "set" for o in ops), "unique values"
     assert check(ops).status == "linearizable"
+
+
+def test_summary_is_a_short_table_and_a_capped_window() -> None:
+    from miniredis.testing.chaos.summary import summarize
+
+    def op(i: int) -> dict:
+        return {
+            "client_id": f"c{i % 10}",
+            "op": "set",
+            "key": "k0",
+            "value": f"v{i}",
+            "invoke_ts": i * 1000,
+            "complete_ts": None if i % 7 == 0 else i * 1000 + 500,
+            "result": "ok",
+            "output": None,
+            "error": "",
+            "index": i,
+        }
+
+    big = [op(i) for i in range(30_000)]
+    small = [op(i) for i in range(3)]
+    verdict = {
+        "status": "violation",
+        "quorum_error_as": "fail",
+        "keys": [
+            {
+                "key": "k0",
+                "status": "violation",
+                "operations": 60_000,
+                "seconds": 54.7,
+                "window": big,
+                "window_initial_state": "absent",
+            },
+            {
+                "key": "k1",
+                "status": "violation",
+                "operations": 60_000,
+                "seconds": 12.6,
+                "window": small,
+                "window_initial_state": "any",
+            },
+            {
+                "key": "k2",
+                "status": "linearizable",
+                "operations": 60_000,
+                "seconds": 1.0,
+                "window": [],
+                "window_initial_state": "absent",
+            },
+        ],
+    }
+    text = summarize(verdict, "3 nodes, async, seed 1: exit 1")
+    assert "| k0 | violation | 60000 | 54.7 | 30000 ops |" in text
+    assert "key `k1`, 3 ops" in text and len(text.splitlines()) < 20
+    verdict["keys"] = verdict["keys"][:1]
+    capped = summarize(verdict, max_lines=50)
+    assert "29950 more ops" in capped and len(capped.encode()) < 10_000
