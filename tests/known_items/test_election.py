@@ -19,7 +19,7 @@ from miniredis.election.election import PeerEndpoint
 from miniredis.node import MiniRedisNode
 from miniredis.pubsub import PubSub
 from miniredis.storage import Store
-from tests.known_items._setup import confirm_replication, known_item_setup, require
+from tests.known_items._setup import KnownItemSetupError, confirm_replication, known_item_setup, require
 from tests.test_leader_recovery import _bootstrap, _free_ports, _wait_until
 
 README = Path(__file__).resolve().parents[2] / "README.md"
@@ -91,25 +91,44 @@ async def test_d_readme_three_node_demonstration_makes_node_a_primary() -> None:
 
 
 async def _start_like_the_readme() -> str:
+    """Start the nodes in the README's order. node-a starts only once node-b and node-c
+    have elected node-c, the state a person reaches before opening terminal 3; without
+    that wait a slow start could let node-a join first (XPASS(strict), CI run 49337982349)."""
     commands = _readme_commands("### Three-Node Demonstration", "#### 2. Perform Writes")
-    assert [argv[argv.index("--node-id") + 1] for argv in commands] == ["node-b", "node-c", "node-a"]
+    require(
+        [argv[argv.index("--node-id") + 1] for argv in commands] == ["node-b", "node-c", "node-a"],
+        "the README no longer starts node-b, node-c, node-a",
+    )
     ports = dict(zip(["6380", "6381", "6382", "7380", "7381", "7382"], map(str, _free_ports(6)), strict=True))
-    nodes: list[MiniRedisNode] = []
+    nodes: dict[str, MiniRedisNode] = {}
+
+    def primaries() -> list[str]:
+        return [nid for nid, n in nodes.items() if n.election.role == "primary"]
+
+    def agreed() -> bool:
+        found = primaries()
+        return len(found) == 1 and all(
+            n.election.current_primary_id == found[0] for nid, n in nodes.items() if nid != found[0]
+        )
+
     try:
         for argv in commands:
             argv = [re.sub(r"\b(638[0-2]|738[0-2])\b", lambda m: ports[m.group(1)], a) for a in argv]
-            node = MiniRedisNode(load_config(argv, environ={}))
+            config = load_config(argv, environ={})
+            if config.node_id == "node-a":
+                try:
+                    await _wait_until(lambda: primaries() == ["node-c"] and agreed(), 15, "node-c")
+                except AssertionError:
+                    raise KnownItemSetupError(
+                        f"node-b and node-c did not elect node-c within 15 s (primaries: {primaries()})"
+                    ) from None
+            node = MiniRedisNode(config)
             await node.start()
-            nodes.append(node)
-            await asyncio.sleep(3 if len(nodes) == 2 else 0.2)  # a person opening terminal 3
-
-        def primaries() -> list[str]:
-            return [n._config.node_id for n in nodes if n.election.role == "primary"]
-
-        await _wait_until(lambda: len(primaries()) == 1, 15, "one primary")
+            nodes[config.node_id] = node
+        await _wait_until(agreed, 15, "all three nodes agree on one primary")
         return primaries()[0]
     finally:
-        await asyncio.gather(*(n.stop() for n in nodes), return_exceptions=True)
+        await asyncio.gather(*(n.stop() for n in nodes.values()), return_exceptions=True)
 
 
 async def test_k_characterize_one_missed_probe_round_closes_the_write_gate() -> None:
