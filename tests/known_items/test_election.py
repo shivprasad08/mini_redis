@@ -27,6 +27,7 @@ README = Path(__file__).resolve().parents[2] / "README.md"
 
 @pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,
     reason="item (b): a ring election proposes int(time.time_ns()) as its epoch (ring.py:222), "
     "not max(current + 1, time_ns()) like Bully (leadership.py:79), so a node whose clock is "
     "behind proposes an epoch every node ignores as obsolete (ring.py:327), and the epochs a "
@@ -78,12 +79,15 @@ def _readme_commands(start: str, end: str) -> list[list[str]]:
 
 @pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,
     reason="item (d): in the README's Three-Node Demonstration node-b and node-c know each "
     "other, form a majority before node-a starts and elect node-c (Bully: highest id), so the "
     "README's next step (cli_client --port 6380, SET) reaches a replica (P4 or README)",
 )
 async def test_d_readme_three_node_demonstration_makes_node_a_primary() -> None:
-    assert await _start_like_the_readme() == "node-a"
+    with known_item_setup("item (d): start the nodes like the README"):
+        primary = await _start_like_the_readme()
+    assert primary == "node-a"
 
 
 async def _start_like_the_readme() -> str:
@@ -197,6 +201,7 @@ async def _stale_node_b_starts_an_election(cluster) -> None:
 
 @pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,
     reason="item (p): a lower-priority Bully node whose Election probe times out declares victory "
     "although the higher-priority primary is alive (election.py:316-333; accept_coordinator at "
     ":561-579 does not abort the running round), its catch-up ignores peers that did not answer "
