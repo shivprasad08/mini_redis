@@ -19,6 +19,7 @@ from miniredis.election.election import PeerEndpoint
 from miniredis.node import MiniRedisNode
 from miniredis.pubsub import PubSub
 from miniredis.storage import Store
+from tests.known_items._setup import confirm_replication, known_item_setup, require
 from tests.test_leader_recovery import _bootstrap, _free_ports, _wait_until
 
 README = Path(__file__).resolve().parents[2] / "README.md"
@@ -168,31 +169,30 @@ async def _stale_node_b_starts_an_election(cluster) -> None:
     and node-a acknowledge as a quorum; then node-b starts an election while its
     Election and GetProgress RPCs time out (nightly run 49141811033: a 400 ms latency
     fault)."""
-    await _bootstrap(cluster)
-    await cluster.stop("node-a")
-    await _wait_until(lambda: cluster.primaries() == ["node-c"], 15, "node-c takes over")
-    await cluster.start("node-a")
-    await _wait_until(
-        lambda: cluster.follows("node-a", "node-c") and cluster.follows("node-b", "node-c"),
-        15,
-        "node-a and node-b follow node-c",
-    )
-    assert await cluster.command("node-c", "SET", "k", "old") == b"+OK"
-    # node-a restarted: until it has caught up it rejects the next write as a sequence
-    # gap, and node-c alone is not a quorum (CI run 49201420693, Linux and macOS).
-    await _wait_until(
-        lambda: cluster.in_sync("node-a", "node-c") and cluster.in_sync("node-b", "node-c"),
-        10,
-        "node-a and node-b have k=old",
-    )
-    cluster.faults.block("node-c", "node-b", {"ReplicateWrite"})
-    assert await cluster.command("node-c", "SET", "k", "new") == b"+OK"  # quorum: node-c + node-a
-    for peer in ("node-a", "node-c"):
-        cluster.faults.block("node-b", peer, {"Election", "GetProgress"})
-    await cluster.nodes["node-b"].election.start_election()
-    await asyncio.sleep(3)
-    cluster.faults.heal()
-    await asyncio.sleep(3)
+    with known_item_setup("item (p) setup"):
+        await _bootstrap(cluster)
+        await cluster.stop("node-a")
+        await _wait_until(lambda: cluster.primaries() == ["node-c"], 15, "node-c takes over")
+        await cluster.start("node-a")
+        await _wait_until(
+            lambda: cluster.follows("node-a", "node-c") and cluster.follows("node-b", "node-c"),
+            15,
+            "node-a and node-b follow node-c",
+        )
+        require(await cluster.command("node-c", "SET", "k", "old") == b"+OK", "SET k old refused")
+        # Caught up is not enough: node-a re-syncs by pulling from node-c while node-c's
+        # channel to the restarted node-a can still refuse (CI runs 49201420693 and
+        # 49205997083), and node-c alone is not a quorum for SET k new.
+        await confirm_replication(cluster, "node-c", ("node-a", "node-b"), timeout=10)
+        cluster.faults.block("node-c", "node-b", {"ReplicateWrite"})
+        reply = await cluster.command("node-c", "SET", "k", "new")
+        require(reply == b"+OK", f"SET k new (quorum: node-c + node-a) got {reply!r}")
+        for peer in ("node-a", "node-c"):
+            cluster.faults.block("node-b", peer, {"Election", "GetProgress"})
+        await cluster.nodes["node-b"].election.start_election()
+        await asyncio.sleep(3)
+        cluster.faults.heal()
+        await asyncio.sleep(3)
 
 
 @pytest.mark.xfail(
