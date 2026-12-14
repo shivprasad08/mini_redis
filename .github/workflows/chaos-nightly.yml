@@ -60,12 +60,14 @@ jobs:
           code=${PIPESTATUS[0]}
           echo "code=$code" >> "$GITHUB_OUTPUT"
           run_dir=$(ls -d artifacts/chaos/*/ | tail -1)
-          {
-            echo "### ${{ matrix.nodes }} nodes, ${{ matrix.write_mode }}, seed ${{ matrix.seed }}: exit $code"
-            echo '```'
-            cat "$run_dir/verdict.txt" 2>/dev/null || tail -20 chaos.log
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          title="${{ matrix.nodes }} nodes, ${{ matrix.write_mode }}, seed ${{ matrix.seed }}: exit $code"
+          # Short table and the smallest window only (a job summary is capped at 1 MiB;
+          # a long async run's verdict.txt is ~10 MB). The full verdict is in the artifact.
+          if [ -f "$run_dir/verdict.json" ]; then
+            python -m miniredis.testing.chaos.summary "$run_dir" --title "$title" >> "$GITHUB_STEP_SUMMARY"
+          else
+            { echo "### $title"; echo '```'; tail -20 chaos.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -95,7 +97,7 @@ jobs:
               echo "::warning::quorum violation explained by item (a) only (linearizable with quorum errors as unknown)"
               exit 0
             fi
-            cat recheck.txt
+            grep -E "^verdict|^  key" recheck.txt
           fi
           if [ "$code" = 2 ]; then echo "::warning::checker inconclusive"; exit 0; fi
           echo "::error::unexpected chaos outcome: exit $code in $mode mode"; exit 1

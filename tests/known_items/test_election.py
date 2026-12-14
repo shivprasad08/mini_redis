@@ -1,4 +1,4 @@
-"""Items (b), (d), (k): elections, epochs and the majority gate."""
+"""Items (b), (d), (k), (p): elections, epochs and the majority gate."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from miniredis.election.election import PeerEndpoint
 from miniredis.node import MiniRedisNode
 from miniredis.pubsub import PubSub
 from miniredis.storage import Store
-from tests.test_leader_recovery import _free_ports, _wait_until
+from tests.test_leader_recovery import _bootstrap, _free_ports, _wait_until
 
 README = Path(__file__).resolve().parents[2] / "README.md"
 
@@ -161,3 +161,58 @@ async def test_k_characterize_a_slow_fsync_stalls_every_node_on_the_loop(tmp_pat
     assert await task >= 0.5, "the probe's 10 ms wait lasted as long as the fsync"
     monkeypatch.setattr(ledger_module.os, "fsync", real_fsync)
     await ledger.close()
+
+
+async def _stale_node_b_starts_an_election(cluster) -> None:
+    """node-c (highest Bully priority) leads; node-b misses ``SET k new``, which node-c
+    and node-a acknowledge as a quorum; then node-b starts an election while its
+    Election and GetProgress RPCs time out (nightly run 49141811033: a 400 ms latency
+    fault)."""
+    await _bootstrap(cluster)
+    await cluster.stop("node-a")
+    await _wait_until(lambda: cluster.primaries() == ["node-c"], 15, "node-c takes over")
+    await cluster.start("node-a")
+    await _wait_until(
+        lambda: cluster.follows("node-a", "node-c") and cluster.follows("node-b", "node-c"),
+        15,
+        "node-a and node-b follow node-c",
+    )
+    assert await cluster.command("node-c", "SET", "k", "old") == b"+OK"
+    # node-a restarted: until it has caught up it rejects the next write as a sequence
+    # gap, and node-c alone is not a quorum (CI run 49201420693, Linux and macOS).
+    await _wait_until(
+        lambda: cluster.in_sync("node-a", "node-c") and cluster.in_sync("node-b", "node-c"),
+        10,
+        "node-a and node-b have k=old",
+    )
+    cluster.faults.block("node-c", "node-b", {"ReplicateWrite"})
+    assert await cluster.command("node-c", "SET", "k", "new") == b"+OK"  # quorum: node-c + node-a
+    for peer in ("node-a", "node-c"):
+        cluster.faults.block("node-b", peer, {"Election", "GetProgress"})
+    await cluster.nodes["node-b"].election.start_election()
+    await asyncio.sleep(3)
+    cluster.faults.heal()
+    await asyncio.sleep(3)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="item (p): a lower-priority Bully node whose Election probe times out declares victory "
+    "although the higher-priority primary is alive (election.py:316-333; accept_coordinator at "
+    ":561-579 does not abort the running round), its catch-up ignores peers that did not answer "
+    "GetProgress (leadership.py:365-370), and the followers adopt its stale state: a write "
+    "acknowledged by a quorum is rolled back on every node. Fix in P4 (Raft election restriction).",
+)
+async def test_p_a_quorum_acknowledged_write_survives_an_election(cluster_factory) -> None:
+    cluster = cluster_factory(election_algo="bully", write_mode="quorum")
+    await _stale_node_b_starts_an_election(cluster)
+    values = [await cluster.command(n, "GET", "k") for n in ("node-a", "node-b", "node-c")]
+    assert values == [b"new"] * 3
+
+
+async def test_p_characterize_a_stale_node_wins_and_rolls_back_the_write(cluster_factory) -> None:
+    cluster = cluster_factory(election_algo="bully", write_mode="quorum")
+    await _stale_node_b_starts_an_election(cluster)
+    assert cluster.primaries() == ["node-b"]
+    values = [await cluster.command(n, "GET", "k") for n in ("node-a", "node-b", "node-c")]
+    assert values == [b"old"] * 3

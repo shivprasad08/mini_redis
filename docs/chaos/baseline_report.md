@@ -51,6 +51,9 @@ explained only by (a) is a warning, any other fails the job. The recheck is temp
 (`TODO(P5)` in `chaos-nightly.yml`): it is removed once Raft log replication fixes item
 (a), so every quorum violation fails the nightly again.
 
+Nightly red on quorum seeds is expected until P4 if the failure is item (p) (V4); any
+other quorum violation is new.
+
 **V2: async, seeds 1, 2, 7 → item (e), expected.** Every failing window starts within
 about 1 s of a primary kill, restart or isolation (k2 at node-c's kill in seed 1, k2 at
 node-b's restart in seed 2, all five keys at the isolate-primary faults in seed 7). A
@@ -63,10 +66,29 @@ older `c5-94` from node-c, which is still catching up. Reads from replicas are e
 consistent by design; this run shows the checker catches stale reads. Linearizable reads
 from replicas are P6.
 
-## 3. Known items (a)–(o)
+**V4: nightly run 49141811033, 3 nodes, quorum, seed 2 (300 s) → new item (p).** All five
+keys fail within 3 s of node-c's pause at 265.9 s (17:46:41). Every read after that
+returns the state of 17:46:22 (writes numbered about 5720–5800), and about 2 200 writes
+acknowledged by node-c and node-a with `+OK` between 260 s and 265.9 s are never read
+again: an acknowledged quorum write was rolled back. The smallest window (k0, 5 ops):
+`get k0 -> 'c4-5973'` at 265.94 s, then `get k0 -> 'c8-5724'` (written at 246.97 s) from
+node-b at 269.16 s. Rechecked with `--quorum-error-as unknown`: violation on CI,
+inconclusive within the 60 s budget locally; not item (a), since the lost writes were
+answered `+OK`. Timeline from the node logs: during the 400 ms latency fault
+(248–260 s) node-b logged "now follows primary node-c" at 17:46:34.739 and "WON the
+election" 45 ms later, promoted itself with its 17:46:22 state (its last sync, seq 6306)
+while node-c also led; after node-c paused, node-a followed node-b and adopted its
+state (Merkle repair, 17:46:43), and the workload's clients moved to node-b. Reproduced
+locally with the same seed and settings in 1 of 3 runs
+(`20261213-234708-n3-quorum-s2`: node-b "WON" 39 ms after following node-c, then
+served an older value than node-c had 31 ms before). The fault schedule is fixed by the
+seed; the race is not.
 
-**Top severity: (h).** After a partition heals, a replica accepts and acknowledges a
-FENCED_SET that is never replicated, so the cluster diverges silently. Fix in P4/P5.
+## 3. Known items (a)–(p)
+
+**Top severity: (h) and (p).** (p): an election can roll back writes acknowledged by a
+quorum (V4); fix in P4. (h): after a partition heals, a replica accepts and acknowledges a
+FENCED_SET that is never replicated, so the cluster diverges silently; fix in P4/P5.
 
 | Item | Result | Test | Root cause | Fix in |
 |---|---|---|---|---|
@@ -85,6 +107,7 @@ FENCED_SET that is never replicated, so the cluster diverges silently. Fix in P4
 | (m) other flaky entries | See below | | | |
 | (n) deeply nested arrays (new) | **Confirmed** | `test_protocol_and_mutex.py::test_n_*` | Arrays nest by recursion (`protocol.py:253`, `:363`, two frames per level): about 500 nested `*1` headers (2 KB) raise `RecursionError`, not `ProtocolError`; the server logs it as an unexpected error and drops the connection. The fuzz target tolerates it until fixed (`FUZZ_STRICT=1` to see it). | P12 |
 | (o) lenient length parsing (new) | **Confirmed** | `test_protocol_and_mutex.py::test_o_*` | Lengths go through `int()` (`protocol.py:300`), which accepts `" 1"`, `"+1"` and `"1_0"` (= 10). | P12 |
+| (p) stale Bully winner rolls back acknowledged quorum writes (new) | **Confirmed** (nightly V4; local 1 of 3 at seed 2) | `test_election.py::test_p_*` (deterministic) | Three steps. (1) A lower-priority node whose Election probe to the higher-priority peer times out declares victory (`election.py:316-333`, `_probe_higher_peer` returns False on timeout, `:367-370`), even when it has just accepted that peer's Coordinator: `accept_coordinator` (`:561-579`) resets `_is_electing` but does not stop the round already running. (2) `_catch_up_before_leading` compares positions only among peers that answered `GetProgress` (`leadership.py:365-370`); peers that time out count as not newer, and no majority of answers is required, so a stale node leads. (3) Followers then adopt the new leader's state, older than what they acknowledged, and the writes acknowledged by the previous quorum are gone on every node. The test blocks node-b's Election and GetProgress RPCs (in place of the latency timeouts) after node-b missed `SET k new` (acknowledged by node-c + node-a): node-b leads and every node reads `old`, 10 of 10 runs. | P4 (Raft: votes only for a candidate whose log is at least as up to date as the voter's, terms) |
 
 ### TODO(P3) items in the code
 
