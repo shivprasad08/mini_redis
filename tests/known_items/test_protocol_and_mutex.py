@@ -25,6 +25,7 @@ def feed_in_chunks(parser: CommandParser, total: int, chunk: int = 1 << 20) -> N
 
 @pytest.mark.xfail(
     strict=True,
+    raises=pytest.fail.Exception,  # pytest.raises: DID NOT RAISE ProtocolError
     reason="item (c): a bulk length is never bounded (protocol.py:332), so '$2000000000' makes "
     "the server buffer up to 2 GB per connection before it can parse anything (P12)",
 )
@@ -46,6 +47,7 @@ def test_c_characterize_the_buffer_grows_with_every_byte_sent() -> None:
 
 @pytest.mark.xfail(
     strict=True,
+    raises=pytest.fail.Exception,  # pytest.raises: DID NOT RAISE ProtocolError
     reason="item (c): a header line has no length limit (protocol.py:247): a client that never "
     "sends CRLF grows the buffer without bound, and each read rescans it (P12)",
 )
@@ -58,6 +60,7 @@ def test_c_a_header_line_without_crlf_is_bounded() -> None:
 
 @pytest.mark.xfail(
     strict=True,
+    raises=RecursionError,
     reason="item (n), found in P3: arrays nest by recursion (protocol.py:253 and :363, two frames "
     "per level), so about 500 nested '*1' headers (2 KB) raise RecursionError instead of "
     "ProtocolError; the server logs it as an unexpected error (server.py:153) (P12)",
@@ -72,6 +75,7 @@ def test_n_deeply_nested_arrays_are_a_protocol_error(parse: str) -> None:
 
 @pytest.mark.xfail(
     strict=True,
+    raises=pytest.fail.Exception,  # pytest.raises: DID NOT RAISE ProtocolError
     reason="item (o), found in P3: lengths are parsed with int() (protocol.py:300), which accepts "
     "' 1', '+1' and '1_0' (= 10); RESP allows only digits (and -1) (P12)",
 )
@@ -95,6 +99,7 @@ async def cancelled_request(**_kwargs):
 
 @pytest.mark.xfail(
     strict=True,
+    raises=TypeError,
     reason="item (g): gather(return_exceptions=True) returns a cancelled peer request as a "
     "CancelledError (a BaseException), which the isinstance(result, Exception) check at "
     "ricart_agrawala.py:268 misses; unpacking it raises TypeError and leaves the lock WANTED (P12)",

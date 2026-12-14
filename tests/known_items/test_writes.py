@@ -22,6 +22,7 @@ from miniredis.replication.replicator import ReplicaServicer, Replicator
 from miniredis.storage import Store
 from miniredis.testing.history import HistoryRecorder, RecordingClient
 from miniredis.testing.linearizability import Operation, check, load_jsonl
+from tests.known_items._setup import known_item_setup, require
 from tests.test_leader_recovery import LocalCluster, _bootstrap, _free_ports, _wait_until
 from tests.test_transactions import TRANSFER, _locked
 
@@ -85,25 +86,27 @@ async def test_a_characterize_failed_quorum_write_is_applied_on_the_replica_that
 
 @pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,
     reason="item (a): replicas apply a write before the quorum is known, so a write reported "
     "'not applied' is readable on a replica and is adopted if that replica becomes primary "
     "(P5: commit only after a quorum, then apply)",
 )
 async def test_a_failed_quorum_write_is_not_visible_anywhere(one_of_five) -> None:
     reply = await one_of_five.dispatcher.handle_command(Command("SET", [b"k", b"v"]), object())
-    assert reply.startswith(b"-ERR quorum not reached")
+    require(reply.startswith(b"-ERR quorum not reached"), f"the write did not fail its quorum: {reply!r}")
     assert one_of_five.replica_store.get(b"k") is None
 
 
 @pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,
     reason="item (i): FENCED_SET's quorum failure is '-READONLY quorum write failed: ' with an "
     "empty reason (strings.py:219 formats the write gate's reason, which is empty while the gate "
     "is open) and a READONLY code for what SET reports as '-ERR quorum not reached' (P12)",
 )
 async def test_i_fenced_set_quorum_failure_names_its_reason(one_of_five) -> None:
     reply = await one_of_five.dispatcher.handle_command(Command("FENCED_SET", [b"k", b"v", TOKEN]), object())
-    assert reply.startswith(b"-")
+    require(reply.startswith(b"-"), f"FENCED_SET did not fail its quorum: {reply!r}")
     message = reply.decode().strip("-\r\n")
     assert message.split(":", 1)[-1].strip(), f"no reason in {message!r}"
 
@@ -115,6 +118,7 @@ async def test_i_characterize_empty_reason(one_of_five) -> None:
 
 @pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,
     reason="item (h): FENCED_SET's plan checks only the write gate (open on any node in the "
     "majority), never WritePath.refusal(), so a replica applies it locally and replies +OK "
     "(strings.py:179; P12)",
@@ -123,10 +127,8 @@ async def test_h_fenced_set_on_a_replica_is_refused() -> None:
     store = Store()
     gate = WriteAdmissionGate(can_serve_writes=True)  # a replica on the majority side
     replica = Dispatcher(store, PubSub(pubsub_message_framer), writes_enabled=False, write_gate=gate)
-    assert (
-        await replica.handle_command(Command("SET", [b"k", b"v"]), object())
-        == b"-ERR node is not primary\r\n"
-    )
+    refused = await replica.handle_command(Command("SET", [b"k", b"v"]), object())
+    require(refused == b"-ERR node is not primary\r\n", f"SET on the replica got {refused!r}")
     reply = await replica.handle_command(Command("FENCED_SET", [b"k", b"v", TOKEN]), object())
     assert reply.startswith(b"-"), reply
     assert store.get(b"k") is None
@@ -184,13 +186,15 @@ async def test_e_async_mode_loses_an_acknowledged_write_on_failover(cluster_fact
 
 @pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,
     reason="item (j): if the coordinator's ledger refuses the committed TXN entry "
     "(write_path.py:218), the transaction stays COMMITTED but unapplied on the coordinator, "
     "so its keys stay locked there until a restart or snapshot install (P5)",
 )
 async def test_j_keys_are_released_after_an_unpersisted_commit(tcluster) -> None:
-    cluster = await tcluster(persistent=True)
-    a = await _commit_with_one_ledger_failure(cluster)
+    with known_item_setup("item (j): commit with one ledger failure"):
+        cluster = await tcluster(persistent=True)
+        a = await _commit_with_one_ledger_failure(cluster)
     await asyncio.sleep(3)  # several reconcile rounds: time for any recovery to run
     assert not _locked(await cluster.get("node-a", "acct:a")), "acct:a still locked on node-a"
     assert a.ledger is not None and a.ledger.failed is None

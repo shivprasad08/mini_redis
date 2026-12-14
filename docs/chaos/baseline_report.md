@@ -109,6 +109,35 @@ FENCED_SET that is never replicated, so the cluster diverges silently; fix in P4
 | (o) lenient length parsing (new) | **Confirmed** | `test_protocol_and_mutex.py::test_o_*` | Lengths go through `int()` (`protocol.py:300`), which accepts `" 1"`, `"+1"` and `"1_0"` (= 10). | P12 |
 | (p) stale Bully winner rolls back acknowledged quorum writes (new) | **Confirmed** (nightly V4; local 1 of 3 at seed 2) | `test_election.py::test_p_*` (deterministic) | Three steps. (1) A lower-priority node whose Election probe to the higher-priority peer times out declares victory (`election.py:316-333`, `_probe_higher_peer` returns False on timeout, `:367-370`), even when it has just accepted that peer's Coordinator: `accept_coordinator` (`:561-579`) resets `_is_electing` but does not stop the round already running. (2) `_catch_up_before_leading` compares positions only among peers that answered `GetProgress` (`leadership.py:365-370`); peers that time out count as not newer, and no majority of answers is required, so a stale node leads. (3) Followers then adopt the new leader's state, older than what they acknowledged, and the writes acknowledged by the previous quorum are gone on every node. The test blocks node-b's Election and GetProgress RPCs (in place of the latency timeouts) after node-b missed `SET k new` (acknowledged by node-c + node-a): node-b leads and every node reads `old`, 10 of 10 runs. | P4 (Raft: votes only for a candidate whose log is at least as up to date as the voter's, terms) |
 
+### Known-item xfails under `--runxfail`
+
+Each known-item xfail is `strict=True` with `raises=` the exception its check raises,
+so it counts as xfailed only when that check fails. Setup and preconditions raise
+`KnownItemSetupError` (`tests/known_items/_setup.py`), which no xfail accepts: a broken
+setup is an error, not an expected failure. `tests/known_items/conftest.py` refuses to
+collect a known-item xfail without `strict=True` and `raises=`. Run with
+`pytest --runxfail tests/known_items` (Windows, Python 3.11), every xfail fails on its check:
+
+| Test | `raises=` | Failing check |
+|---|---|---|
+| `test_election.py::test_b_ring_election_epoch_is_newer_than_the_current_one` | `AssertionError` | `:39` `assert proposed > current` (proposed is 5 s behind) |
+| `test_election.py::test_d_readme_three_node_demonstration_makes_node_a_primary` | `AssertionError` | `:90` `assert 'node-c' == 'node-a'` |
+| `test_election.py::test_p_a_quorum_acknowledged_write_survives_an_election` | `AssertionError` | `:215` `assert [b'old', b'old', b'old'] == [b'new', b'new', b'new']` |
+| `test_protocol_and_mutex.py::test_c_a_bulk_string_longer_than_the_limit_is_refused_at_its_header` | `pytest.fail.Exception` | `:35` `DID NOT RAISE ProtocolError` |
+| `test_protocol_and_mutex.py::test_c_a_header_line_without_crlf_is_bounded` | `pytest.fail.Exception` | `:57` `DID NOT RAISE ProtocolError` |
+| `test_protocol_and_mutex.py::test_n_deeply_nested_arrays_are_a_protocol_error[try_parse, try_parse_response]` | `RecursionError` | `protocol.py:250` maximum recursion depth exceeded |
+| `test_protocol_and_mutex.py::test_o_non_digit_lengths_are_refused[$ 1, $+1, $1_0]` | `pytest.fail.Exception` | `:86` `DID NOT RAISE ProtocolError` |
+| `test_protocol_and_mutex.py::test_g_a_cancelled_peer_request_fails_the_acquisition_cleanly` | `TypeError` | `ricart_agrawala.py:287` cannot unpack non-iterable CancelledError object |
+| `test_writes.py::test_a_failed_quorum_write_is_not_visible_anywhere` | `AssertionError` | `:97` `assert b'v' is None` (replica store) |
+| `test_writes.py::test_i_fenced_set_quorum_failure_names_its_reason` | `AssertionError` | `:111` no reason in `'READONLY quorum write failed: '` |
+| `test_writes.py::test_h_fenced_set_on_a_replica_is_refused` | `AssertionError` | `:133` `reply.startswith(b"-")`: got `+OK` |
+| `test_writes.py::test_j_keys_are_released_after_an_unpersisted_commit` | `AssertionError` | `:199` acct:a still locked on node-a |
+
+The item (p) setup confirms, before the scenario write, that one probe write through
+node-c is acknowledged by both node-a and node-b (`confirm_replication`); being caught
+up is not enough, since node-c's channel to the restarted node-a can still refuse (CI
+runs 49201420693 and 49205997083).
+
 ### TODO(P3) items in the code
 
 - **B904** (`protocol.py:303`, `:329`, `centralized.py:124`, `ricart_agrawala.py:318`, `cli_client.py:366`):
