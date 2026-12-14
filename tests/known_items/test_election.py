@@ -178,7 +178,13 @@ async def _stale_node_b_starts_an_election(cluster) -> None:
         "node-a and node-b follow node-c",
     )
     assert await cluster.command("node-c", "SET", "k", "old") == b"+OK"
-    await _wait_until(lambda: cluster.in_sync("node-b", "node-c"), 10, "node-b has k=old")
+    # node-a restarted: until it has caught up it rejects the next write as a sequence
+    # gap, and node-c alone is not a quorum (CI run 49201420693, Linux and macOS).
+    await _wait_until(
+        lambda: cluster.in_sync("node-a", "node-c") and cluster.in_sync("node-b", "node-c"),
+        10,
+        "node-a and node-b have k=old",
+    )
     cluster.faults.block("node-c", "node-b", {"ReplicateWrite"})
     assert await cluster.command("node-c", "SET", "k", "new") == b"+OK"  # quorum: node-c + node-a
     for peer in ("node-a", "node-c"):
