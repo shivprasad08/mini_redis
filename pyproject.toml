@@ -32,7 +32,7 @@ dev = [
     "pytest-github-actions-annotate-failures>=0.4",
     "ruff==0.17.7",  # keep in step with .pre-commit-config.yaml
     "mypy>=1.11",
-    "pre-commit>=3.7",
+    "pre-commit>=4.7.0",
 ]
 
 [tool.pytest.ini_options]
