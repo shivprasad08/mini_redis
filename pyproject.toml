@@ -4,7 +4,7 @@
 # older than the grpcio-tools that generated it (even by a patch release), and
 # *_pb2.py does the same for protobuf. The runtime floors below must equal this pin.
 # Bump all three together.
-requires = ["setuptools>=77.0.1", "grpcio-tools==1.86.0"]
+requires = ["setuptools>=84.2.1", "grpcio-tools==1.86.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
