@@ -29,7 +29,7 @@ class LiveGrpc:
         parts = []
         if self.channels:
             parts.append(
-                f"{len(self.channels)} open channel(s): {sorted(c._channel.target().decode() for c in self.channels)}"
+                f"{len(self.channels)} open channel(s): {sorted(channel_target(c) for c in self.channels)}"
             )
         if self.servers:
             parts.append(f"{len(self.servers)} running server(s)")
@@ -38,6 +38,14 @@ class LiveGrpc:
                 f"{len(self.pending_callbacks)} pending call callback(s), held by {sorted(self.pending_callbacks)}"
             )
         return "; ".join(parts) or "nothing"
+
+
+def channel_target(channel: Any) -> str:
+    """The address a grpc.aio channel was opened to (``target`` is a method on
+    some channel classes and a bytes attribute on others)."""
+    target = getattr(getattr(channel, "_channel", None), "target", b"?")
+    target = target() if callable(target) else target
+    return target.decode() if isinstance(target, bytes) else str(target)
 
 
 def _holders(obj: Any) -> list[str]:
