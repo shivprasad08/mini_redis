@@ -31,7 +31,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import cancel_in_flight, close_peer_channel, open_peer_channel
 from miniredis.replication.proto import replication_pb2_grpc
 
 logger = logging.getLogger(__name__)
@@ -167,7 +167,16 @@ class PeerLink:
         return await asyncio.wait_for(method(item.request), timeout=item.timeout_seconds)
 
     async def close(self) -> None:
+        """Stop the link; idempotent, and safe while a send is failing.
+
+        The in-flight call is cancelled and its cancellation delivered first
+        (bounded, peer_channel.cancel_in_flight), then the send task stops,
+        queued items fail with ConnectionError and the channel closes. Closing
+        the channel under a call whose cancellation is still undelivered is
+        what left gRPC's exit hanging (item (l)).
+        """
         self._closed = True
+        await cancel_in_flight([self._channel])
         task = self._task
         if task is not None:
             # Python 3.11's wait_for can swallow a cancellation that races with
@@ -185,7 +194,7 @@ class PeerLink:
             item = self._queue.get_nowait()
             if item is not None and not item.future.done():
                 item.future.set_exception(ConnectionError(f"link to {self.peer_id} closed"))
-        await self._channel.close()
+        await close_peer_channel(self._channel)
 
 
 class LinkManager:

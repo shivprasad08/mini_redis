@@ -47,7 +47,7 @@ from miniredis.ledger import WriteLedger, replay
 from miniredis.links import LinkGuard, LinkManager
 from miniredis.logical_clock import LamportClock, set_lamport_event_logging
 from miniredis.membership.config import ConfigMember, VoterConfig, load_config
-from miniredis.membership.gossip import Gossip, cancel_and_wait
+from miniredis.membership.gossip import Gossip
 from miniredis.membership.manager import ConfigManager, MembershipServicer
 from miniredis.membership.proto import membership_pb2_grpc
 from miniredis.mutex import CentralizedLockManager, MutexServicer, RicartAgrawalaManager
@@ -60,6 +60,7 @@ from miniredis.replication.replicator import (
     merkle_repair_from_primary,
     sync_state_from_primary,
 )
+from miniredis.shutdown import shutdown
 from miniredis.snapshot import SnapshotManager
 from miniredis.storage import Store
 from miniredis.time_sync.clock import SynchronizedClock
@@ -119,6 +120,8 @@ class MiniRedisNode:
         self.write_gate.block_writes("joining cluster, leader not established yet")
 
         self._grpc_server: grpc.aio.Server | None = None
+        self._grpc_started = False
+        self._stop_task: asyncio.Future[None] | None = None
         self._tcp_server: asyncio.AbstractServer | None = None
         self._majority_monitor: ClusterMajorityMonitor | None = None
         self._reconciler: LeadershipReconciler | None = None
@@ -645,6 +648,7 @@ class MiniRedisNode:
         )
         self._grpc_server.add_insecure_port(self.grpc_address)
         await self._grpc_server.start()
+        self._grpc_started = True
         logger.info("gRPC server listening on %s", self.grpc_address)
 
         voters = self.membership.config.voters
@@ -744,38 +748,12 @@ class MiniRedisNode:
             )
 
     async def stop(self) -> None:
-        """Stop every background task and server (simulates a process exit)."""
-        if self._join_task is not None:
-            await cancel_and_wait(self._join_task)
-        await self.txn.stop()
-        await self.gossip.stop()
-        if self._reconciler is not None:
-            await self._reconciler.stop()
-        if self._lifecycle_task is not None and not self._lifecycle_task.done():
-            self._lifecycle_task.cancel()
-            try:
-                await self._lifecycle_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        if self._majority_monitor is not None:
-            await self._majority_monitor.stop()
-        if self.election is not None:
-            if self.election.failure_detector is not None:
-                await self.election.failure_detector.stop()
-            if self.election.time_synchronizer is not None:
-                await self.election.time_synchronizer.stop()
-        replicator = self.dispatcher.replicator
-        if replicator is not None:
-            await replicator.aclose()
-        if self.lock_manager is not None:
-            await self.lock_manager.stop()
-        if self.election is not None:
-            await self.election.aclose()
-        if self._tcp_server is not None:
-            self._tcp_server.close()
-            await self._tcp_server.wait_closed()
-        if self._grpc_server is not None:
-            await self._grpc_server.stop(grace=0)
-        await self.links.close()
-        if self.ledger is not None:
-            await self.ledger.close()
+        """Stop every background task and server (simulates a process exit).
+
+        Idempotent (a second or concurrent call waits for the first), and safe
+        after a failed or partial start(). Every step runs even if an earlier
+        one fails; the first failure is raised at the end.
+        """
+        if self._stop_task is None:
+            self._stop_task = asyncio.ensure_future(shutdown(self))
+        await asyncio.shield(self._stop_task)

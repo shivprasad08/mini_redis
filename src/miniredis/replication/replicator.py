@@ -58,7 +58,7 @@ from miniredis.logical_clock import LamportClock, log_lamport_event
 from miniredis.merkle import bucket_of as merkle_bucket_of
 from miniredis.merkle import children as merkle_children
 from miniredis.merkle import expiry_ms as merkle_expiry_ms
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import close_peer_channels, dropped_closes, open_peer_channel
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 from miniredis.storage import Store
@@ -759,7 +759,7 @@ class Replicator:
             channel = self._channels.pop(index)
             self._stubs.pop(index)
             self._links.pop(self._targets.pop(index), None)
-            asyncio.ensure_future(channel.close())
+            dropped_closes(self).close(channel)
         for target in targets:
             if target not in self._targets:
                 channel = open_peer_channel(target)
@@ -1171,8 +1171,8 @@ class Replicator:
         channels = list(self._channels)
         self._channels.clear()
         self._stubs.clear()
-        if channels:
-            await asyncio.gather(*(channel.close() for channel in channels), return_exceptions=True)
+        await close_peer_channels(channels)
+        await dropped_closes(self).wait()
 
 
 def _describe_error(exc: BaseException) -> str:
@@ -1238,7 +1238,7 @@ async def sync_state_from_primary(
         logger.warning("Failed to sync snapshot from %s: %s", primary_grpc_address, _describe_error(exc))
         return False
     finally:
-        await channel.close()
+        await close_peer_channels([channel])
 
     if require_primary and resp.role != "primary":
         logger.warning(
@@ -1587,4 +1587,4 @@ async def _merkle_repair(
                 )
             except (TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
                 pass
-        await channel.close()
+        await close_peer_channels([channel])

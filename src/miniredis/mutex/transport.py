@@ -11,7 +11,7 @@ import grpc
 from miniredis.logical_clock import LamportClock, log_lamport_event
 from miniredis.mutex.base import ResourceState
 from miniredis.mutex.proto import mutex_pb2, mutex_pb2_grpc
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import close_peer_channels, open_peer_channel
 
 logger = logging.getLogger("miniredis.mutex.manager")  # same logger name as before the split
 
@@ -37,8 +37,7 @@ class PeerTransportMixin:
         raise NotImplementedError
 
     async def stop(self) -> None:
-        for channel in self._channels.values():
-            await channel.close()
+        await close_peer_channels(self._channels.values())
 
     def update_peers(self, peer_addresses: Mapping[str, str]) -> None:
         """Update peer address map dynamically upon cluster changes."""

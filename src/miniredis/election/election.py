@@ -26,10 +26,10 @@ from miniredis.dispatcher import Dispatcher
 from miniredis.election.leadership import LeadershipMixin, next_epoch
 from miniredis.election.metrics import ElectionMetrics
 from miniredis.election.proto import election_pb2, election_pb2_grpc
-from miniredis.health.heartbeat import FailureDetector
+from miniredis.health.heartbeat import FailureDetector, stop_watchers
 from miniredis.health.proto import health_pb2, health_pb2_grpc
 from miniredis.logical_clock import LamportClock, log_lamport_event
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import close_peer_channels, dropped_closes, open_peer_channel
 from miniredis.replication.replicator import Replicator
 
 logger = logging.getLogger(__name__)
@@ -493,12 +493,13 @@ class BullyElection(LeadershipMixin):
 
     async def aclose(self) -> None:
         """Close every peer channel this election instance opened."""
+        await stop_watchers(self)
         channels = list(self._channels.values())
         self._channels.clear()
         self._stubs.clear()
         self._health_stubs.clear()
-        if channels:
-            await asyncio.gather(*(channel.close() for channel in channels), return_exceptions=True)
+        await close_peer_channels(channels)
+        await dropped_closes(self).wait()
 
     async def promote_self(self) -> None:
         """Promote this node to primary and enable client writes."""
@@ -606,9 +607,7 @@ class BullyElection(LeadershipMixin):
             await self._failure_detector.update_peer(new_primary_id, detector_address)
             if self._time_synchronizer is not None:
                 await self._time_synchronizer.update_peer(detector_address)
-        else:
-            from miniredis.health.heartbeat import FailureDetector
-
+        elif not getattr(self, "_closed", False):
             self._failure_detector = FailureDetector(
                 peer_node_id=new_primary_id,
                 peer_address=detector_address,

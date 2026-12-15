@@ -49,7 +49,7 @@ import grpc
 from miniredis.logical_clock import LamportClock
 from miniredis.membership.config import ConfigMember, VoterConfig, load_promised_term, save_config
 from miniredis.membership.proto import membership_pb2, membership_pb2_grpc
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import close_peer_channel, open_peer_channel
 
 logger = logging.getLogger(__name__)
 
@@ -152,7 +152,7 @@ class ConfigManager:
             await self._lamport.receive(reply.lamport_timestamp)
             return reply
         finally:
-            await channel.close()
+            await close_peer_channel(channel)
 
     async def fetch_config(self, address: str) -> membership_pb2.ConfigMsg | None:
         try:

@@ -55,7 +55,7 @@ from typing import Any
 import grpc
 
 from miniredis.logical_clock import LamportClock
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import close_peer_channel, open_peer_channel
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 
 logger = logging.getLogger(__name__)
@@ -409,7 +409,7 @@ class SnapshotManager:
         except (TimeoutError, grpc.aio.AioRpcError, ConnectionError, ValueError) as exc:
             return {"node_id": peer_id, "status": NODE_UNREACHABLE, "errors": [_describe(exc)]}
         finally:
-            await channel.close()
+            await close_peer_channel(channel)
 
     async def _release_everywhere(self, snapshot_id: str) -> None:
         self.release(snapshot_id)
@@ -432,7 +432,7 @@ class SnapshotManager:
             except (TimeoutError, grpc.aio.AioRpcError, ConnectionError):
                 pass  # peers also garbage-collect stale snapshot state on their own
             finally:
-                await channel.close()
+                await close_peer_channel(channel)
 
         await asyncio.gather(*(release_remote(p) for p in self._peers))
 
