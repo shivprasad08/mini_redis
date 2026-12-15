@@ -14,7 +14,7 @@ from typing import Any
 import grpc
 
 from miniredis.logical_clock import LamportClock
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import close_peer_channels, open_peer_channel
 from miniredis.txn.proto import txn_pb2, txn_pb2_grpc
 from miniredis.txn.types import Txn, ops_to_proto
 
@@ -146,4 +146,4 @@ class TxnPeers:
 
     async def close(self) -> None:
         channels, self._channels = list(self._channels.values()), {}
-        await asyncio.gather(*(c.close() for c in channels), return_exceptions=True)
+        await close_peer_channels(channels)

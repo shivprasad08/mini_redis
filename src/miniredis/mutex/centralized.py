@@ -16,7 +16,7 @@ from miniredis.logical_clock import LamportClock
 from miniredis.mutex.base import BaseLockManager
 from miniredis.mutex.proto import mutex_pb2, mutex_pb2_grpc
 from miniredis.mutex.protocol import FencingToken, LockState
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import close_peer_channel, dropped_closes, open_peer_channel
 
 logger = logging.getLogger("miniredis.mutex.manager")  # same logger name as before the split
 
@@ -76,7 +76,7 @@ class CentralizedLockManager(BaseLockManager):
         if primary_address:
             self._primary_address = primary_address
             if self._primary_channel:
-                asyncio.create_task(self._primary_channel.close())
+                dropped_closes(self).close(self._primary_channel)
             self._primary_channel = open_peer_channel(primary_address)
             self._primary_stub = mutex_pb2_grpc.MutexServiceStub(self._primary_channel)
 
@@ -91,8 +91,8 @@ class CentralizedLockManager(BaseLockManager):
         }
 
     async def stop(self) -> None:
-        if self._primary_channel:
-            await self._primary_channel.close()
+        await close_peer_channel(self._primary_channel)
+        await dropped_closes(self).wait()
 
     async def acquire(
         self,

@@ -29,7 +29,7 @@ from miniredis.election.proto import election_pb2, election_pb2_grpc
 from miniredis.health.heartbeat import FailureDetector
 from miniredis.health.proto import health_pb2, health_pb2_grpc
 from miniredis.logical_clock import LamportClock, log_lamport_event
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import close_peer_channels, dropped_closes, open_peer_channel
 from miniredis.replication.replicator import Replicator
 
 logger = logging.getLogger(__name__)
@@ -497,8 +497,8 @@ class BullyElection(LeadershipMixin):
         self._channels.clear()
         self._stubs.clear()
         self._health_stubs.clear()
-        if channels:
-            await asyncio.gather(*(channel.close() for channel in channels), return_exceptions=True)
+        await close_peer_channels(channels)
+        await dropped_closes(self).wait()
 
     async def promote_self(self) -> None:
         """Promote this node to primary and enable client writes."""

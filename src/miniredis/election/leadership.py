@@ -60,7 +60,7 @@ import grpc
 
 from miniredis.cluster import majority_count
 from miniredis.logical_clock import LamportClock, log_lamport_event
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import close_peer_channel, dropped_closes, open_peer_channel
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 
 logger = logging.getLogger(__name__)
@@ -162,7 +162,7 @@ async def probe_peer_progress(
         logger.debug("GetProgress to %s (%s) failed: %s", peer_id, grpc_address, detail)
         return None
     finally:
-        await channel.close()
+        await close_peer_channel(channel)
 
 
 async def survey_cluster(
@@ -235,7 +235,7 @@ class LeadershipMixin:
             channel = self._channels.pop(pid)  # type: ignore[attr-defined]
             self._stubs.pop(pid, None)  # type: ignore[attr-defined]
             getattr(self, "_health_stubs", {}).pop(pid, None)
-            asyncio.ensure_future(channel.close())
+            dropped_closes(self).close(channel)
         for pid, peer in peers.items():
             if pid not in self._channels:  # type: ignore[attr-defined]
                 channel = open_peer_channel(peer.grpc_address)

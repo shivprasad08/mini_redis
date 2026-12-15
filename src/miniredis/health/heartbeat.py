@@ -20,7 +20,7 @@ import grpc
 
 from miniredis.health.proto import health_pb2, health_pb2_grpc
 from miniredis.logical_clock import LamportClock, log_lamport_event
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import cancel_in_flight, close_peer_channel, open_peer_channel
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +162,7 @@ class FailureDetector:
         self._stub = health_pb2_grpc.HealthServiceStub(self._channel)
         await self._set_state("alive")
 
-        await old_channel.close()
+        await close_peer_channel(old_channel)
 
     async def start(self) -> None:
         """Start the background heartbeat loop."""
@@ -176,7 +176,7 @@ class FailureDetector:
     async def stop(self) -> None:
         """Stop the background loop and release the gRPC channel."""
         self._stop_event.set()
-
+        await cancel_in_flight([self._channel])  # delivered before the task is cancelled
         if self._task is not None:
             self._task.cancel()
             try:
@@ -186,7 +186,7 @@ class FailureDetector:
             finally:
                 self._task = None
 
-        await self._channel.close()
+        await close_peer_channel(self._channel)
 
     async def _run(self) -> None:
         try:

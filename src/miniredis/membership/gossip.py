@@ -31,7 +31,7 @@ import grpc
 
 from miniredis.logical_clock import LamportClock
 from miniredis.membership.proto import membership_pb2, membership_pb2_grpc
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import cancel_in_flight, close_peer_channels, open_peer_channel
 
 logger = logging.getLogger(__name__)
 
@@ -323,8 +323,9 @@ class Gossip:
 
     async def stop(self) -> None:
         self._stopping = True
+        await cancel_in_flight(self._channels.values())  # delivered before the task is cancelled
         if self._task is not None:
             await cancel_and_wait(self._task)
             self._task = None
         channels, self._channels = list(self._channels.values()), {}
-        await asyncio.gather(*(c.close() for c in channels), return_exceptions=True)
+        await close_peer_channels(channels)

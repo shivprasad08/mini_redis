@@ -20,7 +20,7 @@ import grpc
 
 from miniredis.health.proto import health_pb2, health_pb2_grpc
 from miniredis.logical_clock import LamportClock, log_lamport_event
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import cancel_in_flight, close_peer_channels, open_peer_channel
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +131,7 @@ class ClusterMajorityMonitor:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        await cancel_in_flight(self._channels)  # delivered before the probe task is cancelled
         if self._task is not None:
             self._task.cancel()
             try:
@@ -140,8 +141,7 @@ class ClusterMajorityMonitor:
             finally:
                 self._task = None
 
-        for channel in self._channels:
-            await channel.close()
+        await close_peer_channels(self._channels)
 
     async def probe_majority(self) -> bool:
         """Probe peers once and update the gate based on current reachability."""

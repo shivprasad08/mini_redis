@@ -52,7 +52,7 @@ from miniredis.election.metrics import ElectionMetrics
 from miniredis.election.proto import election_pb2, election_pb2_grpc
 from miniredis.health.heartbeat import FailureDetector
 from miniredis.logical_clock import LamportClock, log_lamport_event
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import close_peer_channels, dropped_closes, open_peer_channel
 from miniredis.replication.replicator import Replicator
 
 logger = logging.getLogger(__name__)
@@ -184,8 +184,8 @@ class RingElection(LeadershipMixin):
         return self._last_metrics
 
     async def aclose(self) -> None:
-        for channel in self._channels.values():
-            await channel.close()
+        await close_peer_channels(self._channels.values())
+        await dropped_closes(self).wait()
 
     def _get_ordered_ring(self) -> list[str]:
         """Return all known cluster nodes in sorted ring order."""

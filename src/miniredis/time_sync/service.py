@@ -8,7 +8,7 @@ import logging
 import grpc
 
 from miniredis.logical_clock import LamportClock, log_lamport_event
-from miniredis.peer_channel import open_peer_channel
+from miniredis.peer_channel import cancel_in_flight, close_peer_channel, open_peer_channel
 from miniredis.time_sync.clock import SynchronizedClock, SyncSample
 from miniredis.time_sync.proto import time_pb2, time_pb2_grpc
 
@@ -88,7 +88,7 @@ class TimeSynchronizer:
         self._peer_address = peer_address
         self._channel = open_peer_channel(peer_address)
         self._stub = time_pb2_grpc.TimeServiceStub(self._channel)
-        await old_channel.close()
+        await close_peer_channel(old_channel)
 
     async def start(self) -> None:
         if self._task is not None:
@@ -99,6 +99,7 @@ class TimeSynchronizer:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        await cancel_in_flight([self._channel])  # delivered before the task is cancelled
         if self._task is not None:
             self._task.cancel()
             try:
@@ -107,7 +108,7 @@ class TimeSynchronizer:
                 pass
             finally:
                 self._task = None
-        await self._channel.close()
+        await close_peer_channel(self._channel)
 
     async def sync_once(self) -> SyncSample:
         send_ms = self._clock.raw_time_ms()

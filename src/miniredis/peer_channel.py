@@ -111,3 +111,30 @@ async def close_peer_channel(
     channel: grpc.aio.Channel | None, wait_seconds: float = CLOSE_TIMEOUT_SECONDS
 ) -> None:
     await close_peer_channels([channel], wait_seconds)
+
+
+class BackgroundCloses:
+    """Channels an owner drops while running (a peer left, a primary moved),
+    closed in the background with :func:`close_peer_channel`; the owner's stop
+    awaits :meth:`wait`, so none is still closing after it returns."""
+
+    def __init__(self) -> None:
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    def close(self, channel: grpc.aio.Channel) -> None:
+        task = asyncio.ensure_future(close_peer_channel(channel))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def wait(self) -> None:
+        if self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+
+def dropped_closes(owner: object) -> BackgroundCloses:
+    """*owner*'s :class:`BackgroundCloses`, created on first use."""
+    closes = getattr(owner, "_dropped_channel_closes", None)
+    if closes is None:
+        closes = BackgroundCloses()
+        owner._dropped_channel_closes = closes  # type: ignore[attr-defined]
+    return closes
