@@ -84,7 +84,7 @@ locally with the same seed and settings in 1 of 3 runs
 served an older value than node-c had 31 ms before). The fault schedule is fixed by the
 seed; the race is not.
 
-## 3. Known items (a)–(p)
+## 3. Known items (a)–(q)
 
 **Top severity: (h) and (p).** (p): an election can roll back writes acknowledged by a
 quorum (V4); fix in P4. (h): after a partition heals, a replica accepts and acknowledges a
@@ -108,6 +108,7 @@ FENCED_SET that is never replicated, so the cluster diverges silently; fix in P4
 | (n) deeply nested arrays (new) | **Confirmed** | `test_protocol_and_mutex.py::test_n_*` | Arrays nest by recursion (`protocol.py:253`, `:363`, two frames per level): about 500 nested `*1` headers (2 KB) raise `RecursionError`, not `ProtocolError`; the server logs it as an unexpected error and drops the connection. The fuzz target tolerates it until fixed (`FUZZ_STRICT=1` to see it). | P12 |
 | (o) lenient length parsing (new) | **Confirmed** | `test_protocol_and_mutex.py::test_o_*` | Lengths go through `int()` (`protocol.py:300`), which accepts `" 1"`, `"+1"` and `"1_0"` (= 10). | P12 |
 | (p) stale Bully winner rolls back acknowledged quorum writes (new) | **Confirmed** (nightly V4; local 1 of 3 at seed 2) | `test_election.py::test_p_*` (deterministic) | Three steps. (1) A lower-priority node whose Election probe to the higher-priority peer times out declares victory (`election.py:316-333`, `_probe_higher_peer` returns False on timeout, `:367-370`), even when it has just accepted that peer's Coordinator: `accept_coordinator` (`:561-579`) resets `_is_electing` but does not stop the round already running. (2) `_catch_up_before_leading` compares positions only among peers that answered `GetProgress` (`leadership.py:365-370`); peers that time out count as not newer, and no majority of answers is required, so a stale node leads. (3) Followers then adopt the new leader's state, older than what they acknowledged, and the writes acknowledged by the previous quorum are gone on every node. The test blocks node-b's Election and GetProgress RPCs (in place of the latency timeouts) after node-b missed `SET k new` (acknowledged by node-c + node-a): node-b leads and every node reads `old`, 10 of 10 runs. | P4 (Raft: votes only for a candidate whose log is at least as up to date as the voter's, terms) |
+| (q) snapshot marker from a member joined since the snapshot began (new) | **Confirmed**. Medium: lab-mode snapshots fail while membership changes; no data is lost | `test_snapshot_markers.py::test_q_*` (deterministic) | A node fixes a snapshot's channels from its peers when it records (`snapshot.py:201`). `update_peers` (`snapshot.py:140`, called from `node.py:412`) can add a member while the snapshot runs. `handle_marker` checks the sender against the current peers (`snapshot.py:168`) but looks it up in the snapshot's channels (`snapshot.py:185`): a marker from the new member raises `KeyError`, the `SnapshotMarker` servicer (`replicator.py:622`) returns gRPC UNKNOWN to the sender, and the snapshot is FAILED. Seen in CI run 49337982349 (macos-latest / py3.13, on bf05298): `test_learner_takes_part_in_locks_and_snapshots`, `node-d: INCOMPLETE (marker to node-b undeliverable: UNKNOWN: Unexpected <class 'KeyError'>: 'node-d')`; node-b had recorded on node-a's marker before it learned of the newly joined learner node-d. Fix: refuse a sender not among the snapshot's channels (`unknown_sender`, as `update_peers` intends), and agree on the participants when the snapshot starts | P7 |
 
 ### Known-item xfails under `--runxfail`
 
@@ -128,6 +129,7 @@ collect a known-item xfail without `strict=True` and `raises=`. Run with
 | `test_protocol_and_mutex.py::test_n_deeply_nested_arrays_are_a_protocol_error[try_parse, try_parse_response]` | `RecursionError` | `protocol.py:250` maximum recursion depth exceeded |
 | `test_protocol_and_mutex.py::test_o_non_digit_lengths_are_refused[$ 1, $+1, $1_0]` | `pytest.fail.Exception` | `:86` `DID NOT RAISE ProtocolError` |
 | `test_protocol_and_mutex.py::test_g_a_cancelled_peer_request_fails_the_acquisition_cleanly` | `TypeError` | `ricart_agrawala.py:287` cannot unpack non-iterable CancelledError object |
+| `test_snapshot_markers.py::test_q_a_marker_from_a_member_joined_since_the_snapshot_began_is_refused` | `KeyError` | `snapshot.py:185` `KeyError: 'node-d'` |
 | `test_writes.py::test_a_failed_quorum_write_is_not_visible_anywhere` | `AssertionError` | `:97` `assert b'v' is None` (replica store) |
 | `test_writes.py::test_i_fenced_set_quorum_failure_names_its_reason` | `AssertionError` | `:111` no reason in `'READONLY quorum write failed: '` |
 | `test_writes.py::test_h_fenced_set_on_a_replica_is_refused` | `AssertionError` | `:133` `reply.startswith(b"-")`: got `+OK` |
