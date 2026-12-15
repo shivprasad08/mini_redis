@@ -64,6 +64,8 @@ async def confirm_replication(cluster: Any, primary: str, replicas: tuple[str, .
 
         return wrapper
 
+    # TODO(P5): relies on private Replicator internals; rewrite when Raft log replication
+    #            replaces the replicator.
     originals = {name: getattr(replicator, name) for name in ("_link_replica_ack", "_replica_ack")}
     for name, original in originals.items():
         setattr(replicator, name, recording(original))
