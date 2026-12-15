@@ -7,7 +7,9 @@
 3. Outbound channel owners close, together: replicator, links, lock manager,
    election.
 4. The gRPC server stops (grace 0) and is awaited until terminated, so its
-   handlers' cancelled calls are settled too.
+   handlers' cancelled calls are settled too. Then the election's watchers
+   are stopped again: a Coordinator served during steps 2-3 may have
+   started a new failure detector or time synchronizer.
 5. The ledger closes, once nothing can apply a write any more.
 
 Every step runs even if an earlier one fails; the first failure is raised at
@@ -61,10 +63,18 @@ async def shutdown(node: MiniRedisNode) -> None:
     )
     # 4. The gRPC server last: its handlers' cancellations are delivered
     #    before stop() returns (wait_for_termination).
-    if node._grpc_server is not None:
+    # A server whose start() never ran is only dropped: stopping it registers
+    # a shutdown completion the gRPC core never delivers.
+    if node._grpc_server is not None and node._grpc_started:
         await run(node._grpc_server.stop(grace=0))
-        if node._grpc_started:
-            await run(node._grpc_server.wait_for_termination())
+        await run(node._grpc_server.wait_for_termination())
+    # A Coordinator served during steps 2-3 may have given the election a new
+    # failure detector or time synchronizer; no RPC can arrive any more.
+    if election is not None:
+        await run(
+            election.failure_detector.stop() if election.failure_detector else None,
+            election.time_synchronizer.stop() if election.time_synchronizer else None,
+        )
     # 5. The ledger, once nothing can apply a write any more.
     if node.ledger is not None:
         await run(node.ledger.close())

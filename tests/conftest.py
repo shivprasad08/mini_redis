@@ -25,10 +25,12 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
-import grpc
 import pytest
 import pytest_asyncio
 from pytest_asyncio import is_async_test
+
+from miniredis.peer_channel import close_peer_channels
+from tests.grpc_objects import live_grpc, track_channel_origins
 
 
 def free_topology(topology: dict[str, Any]) -> dict[str, Any]:
@@ -92,42 +94,33 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     faulthandler.dump_traceback_later(EXIT_DEADLINE_SECONDS, exit=True)
 
 
-def _live_grpc_objects() -> tuple[list[Any], list[Any], int]:
-    """Live aio channels, aio servers and in-flight gRPC batch callbacks."""
-    channels, servers, batches = [], [], 0
-    for obj in gc.get_objects():
-        if isinstance(obj, grpc.aio.Channel):
-            channels.append(obj)
-        elif isinstance(obj, grpc.aio.Server):
-            servers.append(obj)
-        elif type(obj).__name__ == "CallbackWrapper" and type(obj).__module__.startswith("grpc"):
-            batches += 1
-    return channels, servers, batches
-
-
 @pytest_asyncio.fixture(scope="session", loop_scope="session", autouse=True)
-async def _drain_grpc_before_exit() -> AsyncIterator[None]:
-    """Settle gRPC while the session loop still runs (item (l), baseline_report.md).
+async def _no_grpc_left_at_exit() -> AsyncIterator[None]:
+    """Fail the session if any gRPC channel, server or pending call callback is
+    still alive at its end (item (l), baseline_report.md).
 
-    Node.stop() cancels an in-flight peer RPC (links.py:177) and closes the
-    channel without waiting for the cancelled batch's completion. If the loop
-    ends with that completion undelivered, the final gc runs gRPC's shutdown,
-    which joins the poller thread and hangs the exit. The product fix is the
-    first item after P3; until then, close what is left and let the poller
-    deliver pending completions before the loop goes away.
+    Every owner closes its channels after their cancellations are delivered
+    (peer_channel.close_peer_channels) and Node.stop() waits for its server's
+    termination. Callbacks of calls that ended just before the session did may
+    still be on their way: wait up to 2 s for them. Whatever is left is named,
+    then closed, so a failing session still exits instead of hanging in gRPC's
+    shutdown.
     """
+    track_channel_origins()  # so the failure names where each leftover channel was opened
     yield
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 2.0
     while True:
         gc.collect()
-        channels, servers, batches = _live_grpc_objects()
-        for server in servers:
-            await server.stop(grace=0)
-        for channel in channels:
-            await channel.close()
-        if not (channels or servers or batches) or time.monotonic() > deadline:
-            return
+        left = live_grpc()
+        if not left or time.monotonic() > deadline:
+            break
         await asyncio.sleep(0.05)
+    if not left:
+        return
+    for server in left.servers:
+        await server.stop(grace=0)
+    await close_peer_channels(left.channels)
+    pytest.fail(f"gRPC objects left at the end of the session: {left.describe()}", pytrace=False)
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:

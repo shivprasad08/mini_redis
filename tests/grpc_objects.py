@@ -3,17 +3,53 @@
 A pending call callback is a ``CallbackWrapper`` for a batch whose completion the
 gRPC core has not delivered to the event loop yet. Two kinds of wrapper are not
 pending calls: the one every ``AioServer`` keeps for its own shutdown (alive for
-the server object's lifetime), and a running server's request slots (reported as
-the server itself).
+the server object's lifetime, and orphaned with no Python referrer once a server
+that never started is freed, e.g. after its add_insecure_port failed; a started
+and stopped server frees it), and a running server's request slots (reported as
+the server itself). A pending call's callback is still referenced by the
+coroutine that awaits its batch (execute_batch).
 """
 
 from __future__ import annotations
 
 import gc
+import sys
+import weakref
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import grpc
+
+ROOT = Path(__file__).resolve().parents[1]
+_ORIGINS: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
+
+
+def track_channel_origins() -> None:
+    """Record where each grpc.aio channel is opened: the first three frames in
+    this repository outside peer_channel.py (file:line function, innermost first)."""
+    if getattr(grpc.aio.insecure_channel, "_records_origin", False):
+        return
+    original = grpc.aio.insecure_channel
+
+    def insecure_channel(*args: Any, **kwargs: Any) -> Any:
+        channel = original(*args, **kwargs)
+        frame = sys._getframe(1)
+        where: list[str] = []
+        while frame is not None and len(where) < 3:
+            path = Path(frame.f_code.co_filename)
+            if ROOT in path.parents and path.name != "peer_channel.py":
+                where.append(f"{path.relative_to(ROOT).as_posix()}:{frame.f_lineno} {frame.f_code.co_name}")
+            frame = frame.f_back
+        _ORIGINS[channel] = " < ".join(where) or "outside this repository"
+        return channel
+
+    insecure_channel._records_origin = True  # type: ignore[attr-defined]
+    grpc.aio.insecure_channel = insecure_channel
+
+
+def channel_origin(channel: Any) -> str:
+    return _ORIGINS.get(channel, "origin unknown")
 
 
 @dataclass
@@ -28,9 +64,8 @@ class LiveGrpc:
     def describe(self) -> str:
         parts = []
         if self.channels:
-            parts.append(
-                f"{len(self.channels)} open channel(s): {sorted(channel_target(c) for c in self.channels)}"
-            )
+            opened = sorted(f"{channel_target(c)} opened at {channel_origin(c)}" for c in self.channels)
+            parts.append(f"{len(self.channels)} open channel(s): {opened}")
         if self.servers:
             parts.append(f"{len(self.servers)} running server(s)")
         if self.pending_callbacks:
@@ -67,9 +102,7 @@ def live_grpc() -> LiveGrpc:
             wrappers.append(obj)
     for wrapper in wrappers:
         holders = _holders(wrapper)
-        if "AioServer" in holders or any(
-            "request_call" in h or "request_registered_call" in h for h in holders
-        ):
+        if not holders or "AioServer" in holders or any("request_call" in h for h in holders):
             continue
-        found.pending_callbacks.append(",".join(holders) or "the gRPC core")
+        found.pending_callbacks.append(",".join(holders))
     return found

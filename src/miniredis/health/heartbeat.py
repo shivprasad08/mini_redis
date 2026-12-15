@@ -256,3 +256,13 @@ class FailureDetector:
                     old_state,
                     new_state,
                 )
+
+
+async def stop_watchers(owner: object) -> None:
+    """Stop an election's failure detector and time synchronizer and mark it
+    closed, so a Coordinator it serves afterwards starts no new detector."""
+    owner._closed = True  # type: ignore[attr-defined]
+    for name in ("_failure_detector", "_time_synchronizer"):
+        watcher = getattr(owner, name, None)
+        if watcher is not None:
+            await watcher.stop()
