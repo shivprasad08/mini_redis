@@ -31,7 +31,7 @@ dev = [
     # Inline failure annotations on CI; inert outside GitHub Actions.
     "pytest-github-actions-annotate-failures>=0.4",
     "ruff==0.17.7",  # keep in step with .pre-commit-config.yaml
-    "mypy>=1.11",
+    "mypy>=2.5.0",
     "pre-commit>=4.7.0",
 ]
 
