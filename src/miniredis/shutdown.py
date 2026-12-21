@@ -1,11 +1,12 @@
 """Node shutdown, in the order that leaves nothing pending in gRPC (item (l)).
 
-1. The client TCP server closes: no new requests.
+1. The client TCP server stops listening: no new connections.
 2. Background tasks stop, together; each owner first cancels its in-flight
    peer calls and waits (at most 1 s) for gRPC to deliver the cancellations
    (peer_channel.cancel_in_flight).
 3. Outbound channel owners close, together: replicator, links, lock manager,
-   election.
+   election. Then the client connections close: the commands they were waiting
+   for have ended, and wait_closed() waits for them (Python 3.12+).
 4. The gRPC server stops (grace 0) and is awaited until terminated, so its
    handlers' cancelled calls are settled too. Then the election's watchers
    are stopped again: a Coordinator served during steps 2-3 may have
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
 
 
 async def shutdown(node: MiniRedisNode) -> None:
+    from miniredis.server import close_clients  # server.main imports node, which imports this
+
     errors: list[BaseException] = []
 
     async def run(*steps: Awaitable[object] | None) -> None:
@@ -36,10 +39,10 @@ async def shutdown(node: MiniRedisNode) -> None:
             if isinstance(result, BaseException):
                 errors.append(result)
 
-    # 1. No new client requests.
+    # 1. No new client connections. Their end is awaited in step 3: a connected
+    #    client may be waiting for a command that only step 2 or 3 ends.
     if node._tcp_server is not None:
         node._tcp_server.close()
-        await run(node._tcp_server.wait_closed())
     # 2. Background tasks and their peers' calls, together (each owner's
     #    in-flight cancellations are bounded at 1 s: peer_channel).
     election = node.election
@@ -61,6 +64,8 @@ async def shutdown(node: MiniRedisNode) -> None:
         node.lock_manager.stop() if node.lock_manager is not None else None,
         election.aclose() if election is not None else None,
     )
+    if node._tcp_server is not None:
+        await run(close_clients(node._tcp_server, node._clients))
     # 4. The gRPC server last: its handlers' cancellations are delivered
     #    before stop() returns (wait_for_termination).
     # A server whose start() never ran is only dropped: stopping it registers

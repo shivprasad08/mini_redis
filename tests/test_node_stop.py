@@ -99,3 +99,55 @@ async def test_stop_before_start(clusters) -> None:
     node = MiniRedisNode(cluster.config("node-a"))
     await node.stop()
     await node.stop()
+
+
+async def _idle_client(
+    cluster: LocalCluster, node_id: str
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """A connected client whose connection the server has accepted (it answered)."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", cluster.tcp[node_id])
+    writer.write(b"*1\r\n$4\r\nPING\r\n")
+    assert await asyncio.wait_for(reader.readline(), 5) == b"+PONG\r\n"
+    return reader, writer
+
+
+async def test_stop_closes_connected_clients(clusters) -> None:
+    """Since Python 3.12 Server.wait_closed() waits for every client connection: a client
+    that stays connected must not keep stop() from finishing."""
+    cluster: LocalCluster = clusters()
+    await _bootstrap(cluster)
+    reader, writer = await _idle_client(cluster, "node-a")
+    try:
+        await asyncio.wait_for(cluster.nodes["node-a"].stop(), 10)
+        assert await asyncio.wait_for(reader.read(), 5) == b"", "the client sees the connection close"
+    finally:
+        writer.close()
+
+
+async def test_stop_is_not_held_up_by_a_client_that_does_not_read(clusters) -> None:
+    cluster: LocalCluster = clusters()
+    await _bootstrap(cluster)
+    _, writer = await _idle_client(cluster, "node-a")
+    try:
+        assert await cluster.command("node-a", "SET", "big", "x" * 1_000_000) == b"+OK"
+        writer.write(b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n" * 64)  # replies nobody reads
+        await asyncio.sleep(0.5)
+        await asyncio.wait_for(cluster.nodes["node-a"].stop(), 10)
+    finally:
+        writer.transport.abort()
+
+
+async def test_serve_forever_can_be_cancelled_while_a_client_is_connected(clusters) -> None:
+    """Ctrl+C cancels serve_forever(), then main() calls stop()."""
+    cluster: LocalCluster = clusters()
+    await _bootstrap(cluster)
+    node = cluster.nodes["node-a"]
+    serving = asyncio.create_task(node.serve_forever())
+    _, writer = await _idle_client(cluster, "node-a")
+    try:
+        serving.cancel()
+        done, _ = await asyncio.wait({serving}, timeout=5)
+        assert done, "serve_forever() did not end"
+        await asyncio.wait_for(node.stop(), 10)
+    finally:
+        writer.close()
