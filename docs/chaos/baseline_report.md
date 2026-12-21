@@ -52,7 +52,9 @@ explained only by (a) is a warning, any other fails the job. The recheck is temp
 (a), so every quorum violation fails the nightly again.
 
 Nightly red on quorum seeds is expected until P4 if the failure is item (p) (V4); any
-other quorum violation is new.
+other quorum violation is new. A green nightly does not show that (p) is fixed: the 8
+scheduled runs of 2026-12-14 to 2026-12-21 were all green with (p) unfixed. The nightly
+is an ongoing guard; the proof is the stress comparison below.
 
 **V2: async, seeds 1, 2, 7 → item (e), expected.** Every failing window starts within
 about 1 s of a primary kill, restart or isolation (k2 at node-c's kill in seed 1, k2 at
@@ -83,6 +85,31 @@ locally with the same seed and settings in 1 of 3 runs
 (`20261213-234708-n3-quorum-s2`: node-b "WON" 39 ms after following node-c, then
 served an older value than node-c had 31 ms before). The fault schedule is fixed by the
 seed; the race is not.
+
+### Item (p) stress baseline (before P4)
+
+`python -m miniredis.testing.chaos.stress`: 3 nodes, quorum, 130 s per run, 6 clusters at
+a time. The schedule repeats the V4 shape three times per run: 400 ms ± 200 ms latency on
+every link for 18–24 s, then 1–3 s later the current primary is paused or isolated for
+8–11 s. A run counts as a violation only if it is not linearizable even when refused
+quorum writes may have been applied, so item (a) is reported separately.
+
+| Product code | Tool commit | Seeds | Runs | Violation | Item (a) only | Inconclusive | Failed |
+|---|---|---|---|---|---|---|---|
+| `main` at 026a37f (Bully) | 7c8848b | 1–30 | 30 | **7** (1, 4, 14, 15, 22, 24, 30) | 0 | 0 | 0 |
+| P4 branch (Raft election) | | 1–30 | 30 | required: 0 | | required: 0 | |
+
+In all 7 violating runs the node logs show the cause of (p): a node promoted itself while
+another primary was leading and was neither paused nor isolated. That also happened in 6 of
+the 23 linearizable runs, without a client seeing it. If P4 changed nothing, 30 clean runs
+would have a chance of about 0.04% (at 7 in 30).
+
+Earlier sets, not used for the comparison: with 10–14 s of latency, more than 40% of the
+latency faults caused no election and 3 of 30 runs were violations (seeds 6, 20, 27, tool
+commit 04ecfe7); the schedule was then changed and tried on seeds 101–118 (6 of 18). One of
+those 6 (seed 109) has no overlap of primaries: leadership moved from node-c to node-b and
+back within 2 s, and node-c led again from the state it had copied before node-b's last
+acknowledged write.
 
 ## 3. Known items (a)–(q)
 
