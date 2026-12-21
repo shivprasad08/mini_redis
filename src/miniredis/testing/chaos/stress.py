@@ -187,8 +187,10 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--runs", type=int, default=30)
     parser.add_argument("--first-seed", type=int, default=1)
-    parser.add_argument("--parallel", type=int, default=5, help="clusters at once, at most 8 (default 5)")
-    parser.add_argument("--duration", type=float, default=120.0, help="workload seconds per run")
+    parser.add_argument("--parallel", type=int, default=6, help="clusters at once, at most 8 (default 6)")
+    parser.add_argument(
+        "--duration", type=float, default=130.0, help="workload seconds per run (default 130)"
+    )
     parser.add_argument("--budget", type=float, default=60.0, help="checker seconds per key")
     parser.add_argument("--out", type=Path, default=Path("artifacts") / "stress")
     parser.add_argument("--no-build", action="store_true", help=f"reuse the {IMAGE} image")

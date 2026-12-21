@@ -67,24 +67,26 @@ def schedule(seed: int, nodes: list[str], duration_s: float, nemeses: list[str])
 
 def stress_schedule(seed: int, duration_s: float) -> list[Fault]:
     """The fault shape that triggered item (p) (nightly run 49141811033, seed 2), repeated:
-    400 ms +/- 200 ms latency on every link for 10-14 s, a gap of 3-6 s, then the current
-    primary paused or isolated for 8-14 s, then 5-8 s to settle. The latency makes elections
+    400 ms +/- 200 ms latency on every link for 18-24 s, a gap of 1-3 s, then the current
+    primary paused or isolated for 8-11 s, then 3-5 s to settle. The latency makes elections
     race (probes time out while the primary is alive); removing the primary makes the
-    cluster adopt whatever the race's winner had."""
+    cluster adopt whatever the race's winner had. The latency lasts longer than in the
+    original run (12 s) because an election takes 5-15 s to start: with 10-14 s, half of the
+    latency faults saw no election at all."""
     rng = random.Random(f"stress-{seed}")
     faults: list[Fault] = []
     t = WARMUP_S
     while True:
-        slow_end = t + rng.uniform(10.0, 14.0)
-        cut = slow_end + rng.uniform(3.0, 6.0)
-        cut_end = cut + rng.uniform(8.0, 14.0)
+        slow_end = t + rng.uniform(18.0, 24.0)
+        cut = slow_end + rng.uniform(1.0, 3.0)
+        cut_end = cut + rng.uniform(8.0, 11.0)
         kind = rng.choice(STRESS_KINDS)
         if cut_end > duration_s - COOLDOWN_S:
             return faults
         latency = {"latency_ms": 400, "jitter_ms": 200}
         faults.append(Fault(round(t, 3), round(slow_end, 3), "latency", params=latency))
         faults.append(Fault(round(cut, 3), round(cut_end, 3), kind))
-        t = cut_end + rng.uniform(5.0, 8.0)
+        t = cut_end + rng.uniform(3.0, 5.0)
 
 
 async def docker(*args: str, check: bool = True) -> str:

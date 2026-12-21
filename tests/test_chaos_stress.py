@@ -86,18 +86,18 @@ def test_every_conflict_is_a_violation_for_the_checker() -> None:
 def test_stress_schedule_repeats_latency_then_a_primary_fault() -> None:
     kinds = set()
     for seed in range(1, 31):
-        faults = stress_schedule(seed, 120)
-        assert faults == stress_schedule(seed, 120)
-        assert len(faults) >= 4 and len(faults) % 2 == 0
-        assert faults[-1].end_s <= 120 - COOLDOWN_S
+        faults = stress_schedule(seed, 130)
+        assert faults == stress_schedule(seed, 130)
+        assert len(faults) == 6
+        assert faults[-1].end_s <= 130 - COOLDOWN_S
         for before, after in zip(faults, faults[1:], strict=False):
             assert before.end_s < after.start_s, "faults never overlap"
         for slow, cut in zip(faults[::2], faults[1::2], strict=True):
             assert (slow.kind, slow.params) == ("latency", {"latency_ms": 400, "jitter_ms": 200})
-            assert cut.kind in STRESS_KINDS and 3 <= cut.start_s - slow.end_s <= 6.001
+            assert cut.kind in STRESS_KINDS and 1 <= round(cut.start_s - slow.end_s, 2) <= 3
             kinds.add(cut.kind)
     assert kinds == set(STRESS_KINDS)
-    assert stress_schedule(1, 120) != stress_schedule(2, 120)
+    assert stress_schedule(1, 130) != stress_schedule(2, 130)
 
 
 def test_stress_options() -> None:
@@ -105,7 +105,7 @@ def test_stress_options() -> None:
     assert (config.stress, config.project, config.subnet_base) == (True, "p1", "10.240")
     assert not parse([]).stress
     args = parse_stress([])
-    assert (args.runs, args.first_seed, args.duration) == (30, 1, 120.0)
+    assert (args.runs, args.first_seed, args.duration) == (30, 1, 130.0)
     with pytest.raises(SystemExit):
         parse_stress(["--parallel", "9"])
 
