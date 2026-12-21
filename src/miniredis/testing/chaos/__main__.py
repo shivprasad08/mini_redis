@@ -45,6 +45,12 @@ def parse(argv: list[str] | None = None) -> RunConfig:
     parser.add_argument("--no-build", action="store_true", help="reuse the miniredis:chaos image")
     parser.add_argument("--keep", action="store_true", help="leave the containers running")
     parser.add_argument("--skip-preflight", action="store_true")
+    parser.add_argument(
+        "--stress",
+        action="store_true",
+        help="repeat the item (p) fault shape (see chaos.stress); no --nemesis",
+    )
+    parser.add_argument("--project", default="miniredis-chaos", help="container name prefix")
     parser.add_argument("--subnet-base", default="10.231", help="first two octets of the node networks")
     args = parser.parse_args(argv)
     if args.nemesis == "all":
@@ -72,6 +78,8 @@ def parse(argv: list[str] | None = None) -> RunConfig:
         keep=args.keep,
         preflight=not args.skip_preflight,
         subnet_base=args.subnet_base,
+        stress=args.stress,
+        project=args.project,
         repo=Path(__file__).resolve().parents[4],
     )
 

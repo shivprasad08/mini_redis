@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from miniredis.testing.chaos.compose import IMAGE, TOXIPROXY_IMAGE, Topology, node_names, render
-from miniredis.testing.chaos.nemesis import COOLDOWN_S, Nemesis, docker, schedule
+from miniredis.testing.chaos.nemesis import COOLDOWN_S, Nemesis, docker, schedule, stress_schedule
 from miniredis.testing.chaos.toxiproxy import Toxiproxy
 from miniredis.testing.chaos.workload import Endpoint, PrimaryTracker, Workload, counts, request_json
 from miniredis.testing.history import HistoryRecorder, RecordingClient
@@ -45,6 +45,8 @@ class RunConfig:
     keep: bool = False
     preflight: bool = True
     subnet_base: str = "10.231"
+    stress: bool = False  # the item (p) fault shape instead of a random schedule
+    project: str = "miniredis-chaos"  # container name prefix, one per concurrent run
     repo: Path = Path(".")
 
 
@@ -72,6 +74,7 @@ class Run:
             api_port,
             config.subnet_base,
             config.write_mode,
+            config.project,
         )
         self.compose_file = self.dir / "docker-compose.chaos.yml"
         self.endpoints = [Endpoint(n, "127.0.0.1", self.topology.host_ports[n]) for n in names]
@@ -87,7 +90,10 @@ class Run:
 
     async def execute(self) -> int:
         cfg = self.config
-        faults = schedule(cfg.seed, self.topology.nodes, cfg.duration_s, cfg.nemeses)
+        if cfg.stress:
+            faults = stress_schedule(cfg.seed, cfg.duration_s)
+        else:
+            faults = schedule(cfg.seed, self.topology.nodes, cfg.duration_s, cfg.nemeses)
         (self.dir / "run.json").write_text(
             json.dumps({**asdict(cfg), "out_dir": str(cfg.out_dir), "repo": str(cfg.repo),
                         "schedule": [asdict(f) for f in faults]}, indent=2),
@@ -248,7 +254,7 @@ class Run:
         return {
             "run": {
                 "seed": cfg.seed, "nodes": cfg.nodes, "duration_s": cfg.duration_s,
-                "write_mode": cfg.write_mode, "nemeses": cfg.nemeses, "clients": cfg.clients,
+                "write_mode": cfg.write_mode, "nemeses": cfg.nemeses, "stress": cfg.stress, "clients": cfg.clients,
                 "keys": cfg.keys, "reads": cfg.reads, "directory": str(self.dir),
                 "seed_reproduces": "the fault schedule and the operation mix, not the outcome",
             },
