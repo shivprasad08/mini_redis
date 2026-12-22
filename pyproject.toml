@@ -21,7 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.4.3",
+    "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     # Manual stub regeneration (scripts/gen_proto.py); same pin as [build-system].
     "grpcio-tools==1.86.1",
