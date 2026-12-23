@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-23, on `feat/raft-election` (from `main` at 994ac95).
+Last updated: 2026-12-23, on `fix/ledger-fsync-off-loop` (from `main` at 9daf24a).
 
 ## Phases
 
@@ -12,7 +12,7 @@ Last updated: 2026-12-23, on `feat/raft-election` (from `main` at 994ac95).
 | P1 | Repo hygiene, tooling and CI | Done (PR #1) |
 | P2 | Refactor for change, no behavior change (command registry, `WritePath`, one config system) | Done (PR #1) |
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
-| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **Done, ready to push** (2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
+| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Planned |
 | P6 | Reads and docs: linearizable reads from replicas, redirects, README startup commands (d) | Planned |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
@@ -67,12 +67,89 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 
 ## Next steps
 
-1. The user pushes `feat/raft-election` (PR #24) and merges once all checks pass.
-2. Next branch, right after the merge (pulled forward from P12): ledger fsync off the event
-   loop (`ledger.py` `_append`), keeping the order and the rule that a write is
-   acknowledged only after its fsync; measure event-loop stalls and Raft step-downs
-   before and after on Windows. Plan first.
-3. P5: Raft log replication (items (a), (j); quorum as the safe default).
+1. `fix/ledger-fsync-off-loop` (item (k)'s fsync part, pulled forward from P12) is ready to
+   push: 6cc2778 (probe, before numbers), 904dd66 (fix), docs. The user pushes and opens
+   the PR, and merges once every check passes.
+2. P5: Raft log replication (items (a), (j); quorum as the safe default).
+
+## Ledger fsync off the event loop: behaviour
+
+- Order: each record is written and flushed on the event loop, in commit order; the fsync
+  runs on the ledger's own thread and covers every record written before it started.
+- Acks: client replies, replica acks, PREPARE votes, 2PC decisions, checkpoints and repairs
+  wait for the fsync covering their record (`always`, `batch`). Under quorum, `+OK` means
+  the leader and a majority's replicas fsynced the write (`test_durability.py`).
+- Read-before-durable window (approved): a write is applied before its fsync returns. A read
+  can see a write that is not durable yet. On a single node and in async mode an OS crash or
+  power loss in that window loses it (its writer never got `+OK`); pinned by
+  `test_single_node_a_read_can_see_a_write_an_os_crash_would_lose`. Under quorum what a read
+  sees is already durable on a majority's replicas.
+- Fail-stop: a failed write or fsync fails waiting writes ("applied but not durable") and
+  halts the node until restart: every command except ROLE is refused with
+  `-ERR node halted: ledger failed (...); restart required`, a leader steps down, a halted
+  Raft node never campaigns. Restart replays the durable ledger; the node rejoins as a
+  replica (`test_a_failed_fsync_halts_the_leader_until_a_restart`).
+
+## Ledger fsync off the event loop: measurements
+
+Windows 11, Python 3.11.9, local SSD. `scripts/loop_stall.py`: three in-process nodes on one
+event loop (as in the tests), data dirs, `--fsync always`, quorum writes, 8 clients, 30 s;
+a 5 ms monitor measures loop lag (Windows timers tick every ~15.6 ms, so only the 50, 150 and
+500 ms stall counts are meaningful); every `os.fsync` is timed by caller and thread.
+`--slow-fsync-ms N` adds N ms to each ledger fsync (a slower disk, as on CI runners).
+Suite: six parallel parts, with a per-test WARNING log (step-downs, `leader_write` re-steers).
+
+Before (`main` at 9daf24a):
+
+| Run | Loop time in ledger fsync | Max fsync | Stalls >50/150/500 ms | Step-downs | Writes/s |
+|---|---|---|---|---|---|
+| Idle, 3 runs | 3.9–4.4 s of 30 s (13–15%) | 42–76 ms | 0–1 / 0 / 0 | 0 | 48–55 |
+| Under full-suite load, 3 runs | 6.6–6.9 s of 30 s (22–23%) | 18–61 ms | 0–1 / 0 / 0 | 0 | 84–92 |
+| `--slow-fsync-ms 100` | 22.3 s of 30 s | 192 ms | 178 / 17 / 0 | 5 (lease expired), term +4 | 2.1 |
+| `--slow-fsync-ms 300` | 22.9 s of 30 s | 359 ms | 61 / 60 / 7 | 12 (lease expired), term +12 | 0.7 |
+
+Writes/s rises under load because other processes raise the Windows timer resolution;
+throughput is not comparable across those two rows.
+
+- Full suite, 3 runs: 109, 108, 113 s (median 109 s); 1,798 passed each. Step-downs 9 and
+  re-steers 8 in every run, all in tests that cause them on purpose (partitions, the
+  stalled-leader and lease-expiry tests, the `leader_write` helper tests): 0 incidental.
+- Merkle repair test (`test_repair_command_fixes_corrupted_and_dropped_keys`) 20 times:
+  20/20, 0 re-steers, 0 step-downs.
+After (904dd66): every ledger fsync runs on the ledger's thread; 0 ms of loop time.
+
+| Run | Loop time in ledger fsync | Fsync on the thread: p50 / p99 / max | Stalls >50/150/500 ms | Step-downs | Writes/s |
+|---|---|---|---|---|---|
+| Idle, 3 runs | 0 | 1.8–2.0 / 14–16 / 71–133 ms | 0 / 0 / 0 (max lag 5–11 ms) | 0 | 47–54 |
+| Under full-suite load, 3 runs | 0 | 1.3–1.5 / 8–10 / 28–151 ms | 0 / 0 / 0 (max lag 5–8 ms) | 0 | 73–91 |
+| `--slow-fsync-ms 100` | 0 | 105 / 337 / 393 ms | 6 / 0 / 0 (max lag 72 ms) | **0** (before: 5), term +0 | 7.1 (before: 2.1) |
+| `--slow-fsync-ms 300` | 0 | 305 / 374 / 395 ms | 0 / 0 / 0 (max lag 45 ms) | **0** (before: 12), term +0 | 3.1 (before: 0.7) |
+
+Each fsync is slower on the thread (p50 1.3–2.0 ms against 0.7 ms) because the three nodes'
+fsyncs now overlap on one disk instead of running one at a time on the loop. Steady
+throughput is unchanged: writes still serialize on the commit lock across the quorum round
+trip (item (f), P9), so concurrent writes rarely share an fsync (about 3 fsyncs per write
+before and after).
+
+- Full suite, 3 runs: 112, 107, 104 s (median 107 s; before 109 s); 1,812 passed each
+  (1,798 + 14 new). Step-downs 10 (the same 9 plus the new fail-stop test), re-steers 8:
+  0 incidental, as before.
+- Merkle repair test 20 times: 20/20, 0 re-steers, 0 step-downs (as before).
+- Mutation check: with the fsync run inline on the loop again, 10 of the new tests fail
+  (loop, order, ack, close, slow-fsync cluster test, quorum, single-node window, item (k));
+  without the fail-stop, the fail-stop test fails; with acks not waiting, 15 fail; with the
+  replica acking before its own fsync, the quorum test fails.
+- Goldens 63/63, files unchanged (the harness's fake ledger gained `failed = None`).
+- Containers on 2d984bc: 3.12 and 3.13 each 1812 passed, 4 skipped, 13 xfailed, 2 xpassed;
+  3.11 the same except 14 xfailed, 1 xpassed (one non-strict Ring rejoin case, item (r)).
+- Stress (seeds 1–30, frozen tool 7c8848b) on 2d984bc: 29 linearizable, 0 violations,
+  0 inconclusive; seed 9 did not start (Docker: toxiproxy's host port 127.0.0.1:49213
+  "already allocated") and was linearizable when re-run alone. Leadership moved in all 30
+  (2 or 3 primaries). `artifacts/stress/20261223-174716`, seed 9: `20261223-180127`.
+
+- Raft state (term/vote) file, out of scope (stays on the loop): a save costs p50 2.0–2.3 ms,
+  p99 3.9–24 ms, max 6–58 ms (200 saves, 8 runs); it happens only on term or vote changes
+  (0 in the steady runs; 19 and 53 in the slow-disk runs, max 40 and 55 ms on the loop).
 
 ## P4 results
 

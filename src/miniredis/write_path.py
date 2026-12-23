@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar
 
 from miniredis.cluster import WriteAdmissionGate
+from miniredis.fail_stop import HALTED
 from miniredis.ledger import LedgerRecord, LedgerWriteError
 from miniredis.protocol import encode_error
 
@@ -143,6 +144,8 @@ class WritePath:
 
     def refusal(self) -> bytes | None:
         """The error for a node that must not accept writes now, else None."""
+        if self._ledger is not None and self._ledger.failed is not None:
+            return encode_error(HALTED.format(reason=self._ledger.failed))  # before replicating
         gate = self._write_gate
         if not gate.can_serve_writes:
             if gate.leased:

@@ -125,6 +125,7 @@ class RaftCore:
         self.leader_id: str | None = None
         self.lease_deadline = -math.inf
         self.reason = ""  # why the last step-down happened
+        self.halted = ""  # fail-stop (the ledger failed): never campaign again
         self._rng = rng or random.Random()
         self._log_position = log_position
         self._persist = persist
@@ -191,6 +192,8 @@ class RaftCore:
         return self._start_round(now, pre_vote=True)
 
     def _start_round(self, now: float, pre_vote: bool) -> list[tuple[str, object]]:
+        if self.halted:
+            return []
         if pre_vote:
             term = self.term + 1
         else:
@@ -327,6 +330,12 @@ class RaftCore:
         self.reason = reason
         self.lease_deadline = -math.inf
         self._reset_timer(now)
+
+    def halt(self, now: float, reason: str) -> None:
+        """Fail-stop: step down if leading and never campaign again (until restart).
+        The node still votes and follows, so the others can elect a leader."""
+        self.halted = reason
+        self.step_down(now, reason)
 
     def set_voters(self, voters: Iterable[str]) -> None:
         self.voters = set(voters)

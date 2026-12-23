@@ -113,6 +113,7 @@ class Dispatcher:
         self._debug_commands = False
         self._sessions: dict[object, TxnSession] = {}
         self._disabled: frozenset[str] = frozenset()  # see miniredis.lab_mode
+        self.halted: str | None = None  # fail-stop: the error for every command (miniredis.fail_stop)
 
     def set_replicator(self, replicator: Replicator | None) -> None:
         """Swap the replication backend at runtime."""
@@ -121,6 +122,10 @@ class Dispatcher:
     @property
     def replicator(self) -> Replicator | None:
         return self._write_path.replicator
+
+    def halt(self, error: str) -> None:
+        """Refuse every later command with *error* (ROLE excepted) until restart."""
+        self.halted = error
 
     def set_writes_enabled(self, enabled: bool) -> None:
         """Toggle whether client write commands are accepted."""
@@ -281,6 +286,8 @@ class Dispatcher:
         """Execute *command* and return the RESP-encoded response bytes.
         Takes the connection's *writer* to register subscriptions.
         """
+        if self.halted is not None and command.name.upper() != "ROLE":
+            return encode_error(self.halted)
         session = self._sessions.get(writer)
         if session is not None and session.queue is not None and command.name not in TXN_CONTROL_COMMANDS:
             return queue_command(session, session.queue, command)

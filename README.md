@@ -496,7 +496,7 @@ Expected results:
 - `test_deployment.py` — 5 tests validating Docker and Terraform deployment configurations.
 - `test_leader_recovery.py` — 32 tests covering safe bootstrap, failover, old-primary rejoin (Raft, Bully and Ring, async and quorum), epoch fencing, symmetric and asymmetric partitions, replica repair (gap, stalled lag, divergent digest), write bursts and concurrent startup.
 - `test_docker_failover.py` — 3 opt-in Docker tests, Raft, Bully and Ring (skipped unless `MINIREDIS_DOCKER_TESTS=1`).
-- Full suite — **1800 passed, 4 skipped, 13 xfailed** (known items, see [docs/chaos/baseline_report.md](docs/chaos/baseline_report.md); all async tests share one session event loop, see `tests/conftest.py`).
+- Full suite — **1814 passed, 4 skipped, 13 xfailed** (known items, see [docs/chaos/baseline_report.md](docs/chaos/baseline_report.md); all async tests share one session event loop, see `tests/conftest.py`).
 
 ### Three-Node Demonstration
 
@@ -901,11 +901,17 @@ Implementation: [`src/miniredis/ledger.py`](src/miniredis/ledger.py) (format, ch
 
 **Write path.** Primary: under the commit lock, the write is replicated (async or quorum), appended (write-ahead), applied, recorded in progress; the client ack waits for the durability rule. Replica: appended and applied in one synchronous step after the epoch/sequence checks (duplicates and gaps are rejected before logging, so a retried RPC is never logged twice); the replication ack waits for durability. Replay never appends.
 
+**fsync off the event loop.** An append writes and flushes its record on the event loop, in commit order, so the file order is the commit order; the fsync runs on the ledger's own thread ([`ledger_fsync.py`](src/miniredis/ledger_fsync.py)), so a slow disk no longer stalls heartbeats, the leader lease or other in-process nodes. Each fsync covers every record written before it started; records written meanwhile share the next one (group commit). Every acknowledgement (client reply, replica ack, PREPARE vote, 2PC decision, checkpoint, repair) waits for the fsync covering its record.
+
 | `--fsync` | Written | fsync | Ack returned | Lost on process crash | Lost on OS crash / power loss |
 |---|---|---|---|---|---|
-| `always` (default) | in the append | in the append | after fsync | nothing acknowledged | nothing acknowledged |
-| `batch` | in the append | group fsync every `--fsync-interval-ms` (2) | after the fsync covering it | nothing acknowledged | nothing acknowledged |
-| `interval` | in the append (flushed to OS) | background, every `--fsync-interval-ms` (1000) | immediately | nothing acknowledged | up to one interval of acknowledged writes |
+| `always` (default) | in the append (flushed to OS) | ledger thread, starts at once | after the fsync covering it | nothing acknowledged | nothing acknowledged |
+| `batch` | in the append (flushed to OS) | ledger thread, after a `--fsync-interval-ms` (2) window | after the fsync covering it | nothing acknowledged | nothing acknowledged |
+| `interval` | in the append (flushed to OS) | ledger thread, every `--fsync-interval-ms` (1000) | immediately | nothing acknowledged | up to one interval of acknowledged writes |
+
+**Read-before-durable window.** A write is applied once its record is written, before its fsync returns; only the acknowledgement waits. A read can therefore return a write that is not durable yet, and an OS crash or power loss before the fsync loses it (its writer never got `+OK`). Under quorum writes the leader appends only after a majority's replicas acknowledged, each after its own fsync, so what a read sees on the leader survives a leader crash. On a single node, and in async mode (which does not wait for replicas), a crash in that window loses a write a reader saw (`test_durability.py::test_single_node_a_read_can_see_a_write_an_os_crash_would_lose`).
+
+**Fail-stop on a failed fsync.** If a write or fsync fails, durability of what is on disk is unknown, so the node halts until restarted ([`fail_stop.py`](src/miniredis/fail_stop.py)): waiting writes get `-ERR write applied but not durable: ...`; every later command except `ROLE` gets `-ERR node halted: ledger failed (...); restart required` (reads too); the write path refuses before replicating; a leader steps down and, under Raft, the node never campaigns again, so another node takes over. A restart replays what is on disk and the node catches up from the leader as a replica.
 
 **Startup.** The ledger is locked (one process per directory), validated record by record (hash, `prev` link, version, epoch/sequence order) and replayed; absolute deadlines mean an expired key stays expired. An incomplete last line (interrupted append) is moved to `ledger.jsonl.torn-<ms>` and truncated. Any invalid *complete* record makes the node exit with code 2 and leave the file untouched (fail closed). After replay the node still joins through leader discovery; with all nodes restarted, an election picks a leader from the persisted state.
 
@@ -928,7 +934,7 @@ mini-redis> VERIFY        # -ERR VERIFY FAILED: record 2: hash does not match re
 # restarting now exits with code 2: "Refusing to start: ledger error ..."
 ```
 
-**Limitations.** Under `always`/`batch`, a write whose fsync failed is reported as failed but may still be on disk and replayed (indeterminate outcome, as with any WAL); the ledger then refuses all further writes. Ledgers grow without compaction. `VERIFY` reads the whole file. A node that recovered by snapshot keeps the checkpoint, not the individual earlier records. FIFO links send one RPC at a time per peer, which lowers replication throughput under high write rates.
+**Limitations.** Under `always`/`batch`, a write whose fsync failed is reported as failed but may still be on disk and replayed (indeterminate outcome, as with any WAL); the node then halts until restart (above). The Raft term/vote file (`raft_state.json`) is still fsynced on the event loop, on term and vote changes only (p50 about 2 ms locally). Ledgers grow without compaction. `VERIFY` reads the whole file. A node that recovered by snapshot keeps the checkpoint, not the individual earlier records. FIFO links send one RPC at a time per peer, which lowers replication throughput under high write rates.
 
 ---
 
