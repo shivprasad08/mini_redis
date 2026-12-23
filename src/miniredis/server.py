@@ -169,6 +169,7 @@ async def run_server(
     port: int = 6380,
     handler: CommandHandler | None = None,
     on_disconnect: DisconnectHandler | None = None,
+    clients: set[asyncio.StreamWriter] | None = None,
 ) -> asyncio.Server:
     """Create, start, and return the ``asyncio.Server``.
 
@@ -179,6 +180,9 @@ async def run_server(
     handler:
         Command execution callback.  Falls back to
         :func:`placeholder_handle_command` when ``None``.
+    clients:
+        Kept up to date with the open client connections, for
+        :func:`close_clients`.
 
     Returns
     -------
@@ -198,7 +202,13 @@ async def run_server(
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        await handle_connection(reader, writer, cmd_handler, disconnect_handler)
+        if clients is not None:
+            clients.add(writer)
+        try:
+            await handle_connection(reader, writer, cmd_handler, disconnect_handler)
+        finally:
+            if clients is not None:
+                clients.discard(writer)
 
     server = await asyncio.start_server(
         _client_connected,
@@ -210,6 +220,25 @@ async def run_server(
     logger.info("mini-redis server listening on %s", addrs)
 
     return server
+
+
+async def close_clients(
+    server: asyncio.AbstractServer, clients: set[asyncio.StreamWriter], wait_seconds: float = 1.0
+) -> None:
+    """Close every client connection of a server that no longer listens, and wait for it.
+
+    Since Python 3.12 ``Server.wait_closed()`` waits until every connection has ended, so
+    calling it alone hangs for as long as one client stays connected. A connection whose
+    client does not read its replies within *wait_seconds* is aborted.
+    """
+    for writer in clients:
+        writer.close()  # flushes what is already written
+    try:
+        await asyncio.wait_for(server.wait_closed(), wait_seconds)
+    except TimeoutError:
+        for writer in clients:
+            writer.transport.abort()
+        await server.wait_closed()
 
 
 # ──────────────────────────────────────────────────────────────────────

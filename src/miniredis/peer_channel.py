@@ -100,11 +100,21 @@ async def close_peer_channels(
     channels: Iterable[grpc.aio.Channel | None], wait_seconds: float = CLOSE_TIMEOUT_SECONDS
 ) -> None:
     """Close peer channels after :func:`cancel_in_flight`. Idempotent; ``None``
-    entries are skipped."""
-    open_channels = [channel for channel in dict.fromkeys(channels) if channel is not None]
-    await cancel_in_flight(open_channels, wait_seconds)
-    for channel in open_channels:
-        await channel.close()  # returns at once if already closed
+    entries are skipped. If the caller is cancelled meanwhile (it often closes in a
+    ``finally`` while its owner stops), closing still finishes first."""
+
+    async def close() -> None:
+        open_channels = [channel for channel in dict.fromkeys(channels) if channel is not None]
+        await cancel_in_flight(open_channels, wait_seconds)
+        for channel in open_channels:
+            await channel.close()  # returns at once if already closed
+
+    closing = asyncio.ensure_future(close())
+    try:
+        await asyncio.shield(closing)
+    except asyncio.CancelledError:
+        await asyncio.wait({closing})  # bounded by wait_seconds
+        raise
 
 
 async def close_peer_channel(

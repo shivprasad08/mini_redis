@@ -13,6 +13,11 @@ updates:
           - "grpcio"
           - "grpcio-tools"
           - "protobuf"
+      # Everything else used only for development (tests, lint, types, build) in one
+      # weekly PR. A dependency joins the first group it matches, so grpcio-tools
+      # stays in grpc-protobuf. ruff must also move in .pre-commit-config.yaml.
+      dev:
+        dependency-type: "development"
 
   - package-ecosystem: github-actions
     directory: "/"

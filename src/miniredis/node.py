@@ -123,6 +123,7 @@ class MiniRedisNode:
         self._grpc_started = False
         self._stop_task: asyncio.Future[None] | None = None
         self._tcp_server: asyncio.AbstractServer | None = None
+        self._clients: set[asyncio.StreamWriter] = set()
         self._majority_monitor: ClusterMajorityMonitor | None = None
         self._reconciler: LeadershipReconciler | None = None
         self._lifecycle_task: asyncio.Task[None] | None = None
@@ -686,6 +687,7 @@ class MiniRedisNode:
             port=config.port,
             handler=self.dispatcher.handle_command,
             on_disconnect=self.dispatcher.handle_disconnect,
+            clients=self._clients,
         )
 
         await self.gossip.start()
@@ -741,11 +743,11 @@ class MiniRedisNode:
 
     async def serve_forever(self) -> None:
         assert self._tcp_server is not None and self._grpc_server is not None
-        async with self._tcp_server:
-            await asyncio.gather(
-                self._tcp_server.serve_forever(),
-                self._grpc_server.wait_for_termination(),
-            )
+        # Both servers already serve. Not asyncio's serve_forever(): cancelled (Ctrl+C), it
+        # waits for every client to disconnect (Python 3.12+); stop() closes them.
+        # Shielded: cancelling wait_for_termination() would cancel a future the server shares
+        # with stop().
+        await asyncio.shield(self._grpc_server.wait_for_termination())
 
     async def stop(self) -> None:
         """Stop every background task and server (simulates a process exit).

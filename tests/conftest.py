@@ -22,7 +22,8 @@ import re
 import signal
 import socket
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Generator, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -63,6 +64,10 @@ def free_topology(topology: dict[str, Any]) -> dict[str, Any]:
     return {key: remap(value) for key, value in topology.items()}
 
 
+#: A copy of the real stderr: while a test runs, fd 2 is pytest's capture file.
+STDERR = pytest.StashKey[int]()
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
     """Pick pytest-timeout's method explicitly (before the plugin reads it).
@@ -70,10 +75,56 @@ def pytest_configure(config: pytest.Config) -> None:
     POSIX: ``signal`` fails only the test that timed out. Windows has no
     SIGALRM, so ``thread`` is the only option there; it dumps every stack
     and ends the whole pytest process on the first timeout. An explicit
-    ``--timeout-method`` or ``timeout_method`` ini value still wins.
+    ``--timeout-method`` or ``timeout_method`` ini value still wins. The
+    signal can get lost in an asyncio test: see _phase_deadline.
     """
     if getattr(config.option, "timeout_method", None) is None and not config.getini("timeout_method"):
         config.option.timeout_method = "signal" if hasattr(signal, "SIGALRM") else "thread"
+    config.stash[STDERR] = os.dup(2)
+
+
+#: Seconds one phase (setup, call, teardown) of a test may take. More than pytest-timeout's
+#: 60 s, so that normally ends the test first (overridable for tests/known_items/test_harness.py).
+PHASE_DEADLINE_SECONDS = float(os.environ.get("MINIREDIS_TEST_PHASE_DEADLINE", "120"))
+
+
+@contextmanager
+def _phase_deadline(item: pytest.Item) -> Iterator[None]:
+    """End the process, with every thread's stack, if a phase outlives pytest-timeout.
+
+    pytest-timeout's signal method raises from a SIGALRM handler, once per test. In an
+    asyncio test that is not enough, and CI then ran into its 20-minute job limit:
+
+    * If the signal arrives while the loop runs a callback or another task, the exception
+      goes there and is swallowed (asyncio only logs it): the test keeps waiting.
+    * After it fired, nothing bounds the teardown, whose fixtures may wait for the same thing.
+
+    pytest's ``faulthandler_exit_on_timeout`` does not cover the second case: a failing
+    test cancels it.
+    """
+    faulthandler.dump_traceback_later(PHASE_DEADLINE_SECONDS, exit=True, file=item.config.stash[STDERR])
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> Generator[None, object, object]:
+    with _phase_deadline(item):
+        return (yield)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_call(item: pytest.Item) -> Generator[None, object, object]:
+    with _phase_deadline(item):
+        return (yield)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, object, object]:
+    with _phase_deadline(item):
+        return (yield)
 
 
 #: Seconds the process may take to exit after the session ends (overridable for

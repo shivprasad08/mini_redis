@@ -124,3 +124,23 @@ async def test_unused_link_closes_at_once() -> None:
     await link.close()
     await link.close()
     assert link._channel._channel.closed()
+
+
+async def test_close_finishes_when_its_caller_is_cancelled(slow_replica) -> None:
+    """A task closing its channel in a ``finally`` can be cancelled there (its owner
+    stops): the channel must not stay open (main CI run 50843085559)."""
+    address, servicer = slow_replica
+    baseline = len(live_grpc().pending_callbacks)
+    channel = open_peer_channel(address)
+    call = replication_pb2_grpc.ReplicationServiceStub(channel).ReplicateWrite(
+        replication_pb2.WriteOp(key="k")
+    )
+    await asyncio.wait_for(servicer.arrived.wait(), 5)
+    closing = asyncio.create_task(close_peer_channel(channel))
+    await asyncio.sleep(0)  # it now waits for the call's cancellation
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert call.done()
+    assert channel not in live_grpc().channels
+    assert await _settled(baseline) <= baseline
