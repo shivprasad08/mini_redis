@@ -698,6 +698,7 @@ class MiniRedisNode:
             gate=self.write_gate,
             rpc_filter=config.rpc_filter,
             lamport_clock=self.lamport_clock,
+            is_primary=lambda: self.dispatcher.writes_enabled,
         )
         self._majority_monitor.update_peers(
             {pid: peer.grpc_address for pid, peer in self._peers.items() if pid in voters},

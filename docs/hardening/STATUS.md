@@ -12,7 +12,7 @@ Last updated: 2026-12-23, on `feat/raft-election` (from `main` at 994ac95).
 | P1 | Repo hygiene, tooling and CI | Done (PR #1) |
 | P2 | Refactor for change, no behavior change (command registry, `WritePath`, one config system) | Done (PR #1) |
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
-| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **In progress**: plan approved 2026-12-23; done: (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load |
+| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **In progress**: plan approved 2026-12-23; done: (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Planned |
 | P6 | Reads and docs: linearizable reads from replicas, redirects, README startup commands (d) | Planned |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
@@ -66,14 +66,12 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 
 ## Next steps
 
-1. P4 (d): item (h), FENCED_SET refused with `-READONLY` on a non-leader; the majority
-   monitor must not reopen a non-primary's gate.
-2. P4 (e): Raft as the default (config, docker-compose), Bully/Ring lab-only with the
+1. P4 (e): Raft as the default (config, docker-compose), Bully/Ring lab-only with the
    wall-clock epoch moved out of `leadership.py`; tests wait for an elected leader;
    xfail removals; the 1,000-run simulator (term rule, restarts, leader stalls).
-3. P4 (f): failover after-run (baseline: Bully, 3-node, median of 10 = 3.75 s), the 30-seed
+2. P4 (f): failover after-run (baseline: Bully, 3-node, median of 10 = 3.75 s), the 30-seed
    stress after-run, docs.
-4. Before the push: full suite on 3.11/3.12/3.13 in containers, wall time against `main`.
+3. Before the push: full suite on 3.11/3.12/3.13 in containers, wall time against `main`.
 
 ## P4 lease numbers
 
@@ -91,7 +89,8 @@ rules are checked when the config loads. Tests: [test_raft_lease.py](../../tests
 
 ## P4 decisions
 
-- FENCED_SET on a non-leader: `-READONLY <reason>`; no recorded golden reply changes.
+- FENCED_SET on a non-leader: `-READONLY <reason>`. One recorded golden changed:
+  `fenced_set_on_replica` (`+OK` was the item (h) defect) is now `-READONLY node is not primary`.
 - A replica moves back to older state only from the leader it accepted for its current
   term, and only when that term is newer than its last applied write
   ([adoption.py](../../src/miniredis/replication/adoption.py)).

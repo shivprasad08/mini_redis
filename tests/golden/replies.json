@@ -486,7 +486,7 @@
     "v",
     "1:5:2:n1"
    ],
-   "reply": "+OK\r\n"
+   "reply": "-READONLY node is not primary\r\n"
   }
  ],
  "fenced_set_stale_watermark": [

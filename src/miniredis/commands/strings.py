@@ -178,6 +178,8 @@ async def fenced_set(d: Dispatcher, command: Command, writer: asyncio.StreamWrit
     def plan() -> bytes | WriteIntent:
         if not d.write_gate.can_serve_writes:
             return encode_error(f"READONLY {d.write_gate.reason}")
+        if not d.writes_enabled:  # item (h): an open gate alone does not make a primary
+            return encode_error("READONLY node is not primary")
         locked = d.locked(key)
         if locked is not None:
             return locked

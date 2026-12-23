@@ -116,27 +116,21 @@ async def test_i_characterize_empty_reason(one_of_five) -> None:
     assert reply == b"-READONLY quorum write failed: \r\n"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="item (h): FENCED_SET's plan checks only the write gate (open on any node in the "
-    "majority), never WritePath.refusal(), so a replica applies it locally and replies +OK "
-    "(strings.py:179; P12)",
-)
 async def test_h_fenced_set_on_a_replica_is_refused() -> None:
+    """Item (h), fixed in P4: FENCED_SET checks writes_enabled as well as the gate."""
     store = Store()
     gate = WriteAdmissionGate(can_serve_writes=True)  # a replica on the majority side
     replica = Dispatcher(store, PubSub(pubsub_message_framer), writes_enabled=False, write_gate=gate)
     refused = await replica.handle_command(Command("SET", [b"k", b"v"]), object())
     require(refused == b"-ERR node is not primary\r\n", f"SET on the replica got {refused!r}")
     reply = await replica.handle_command(Command("FENCED_SET", [b"k", b"v", TOKEN]), object())
-    assert reply.startswith(b"-"), reply
+    assert reply == b"-READONLY node is not primary\r\n"
     assert store.get(b"k") is None
 
 
-async def test_h_characterize_replica_diverges_after_a_partition_heals(cluster_factory) -> None:
-    """A replica's gate starts closed ("node is not primary"), but the majority monitor
-    reopens it on any node when a partition heals (cluster.py:223)."""
+async def test_h_a_replica_stays_read_only_after_a_partition_heals(cluster_factory) -> None:
+    """Item (h), fixed in P4: when a partition heals, the majority monitor reopens the
+    gate only on the primary (Bully; Raft does not run the monitor)."""
     cluster: LocalCluster = cluster_factory(write_mode="quorum")
     await _bootstrap(cluster)
     b = cluster.nodes["node-b"]
@@ -149,11 +143,14 @@ async def test_h_characterize_replica_diverges_after_a_partition_heals(cluster_f
         lambda: not b.write_gate.can_serve_writes and "minority" in b.write_gate.reason, 10, "minority"
     )
     cluster.faults.heal()
-    await _wait_until(lambda: b.write_gate.can_serve_writes, 10, "node-b's gate reopens")
-    assert b.election.role == "replica" and not b.dispatcher.writes_enabled
-    assert await cluster.command("node-b", "FENCED_SET", "k", "replica-only", TOKEN.decode()) == b"+OK"
-    assert await cluster.command("node-b", "GET", "k") == b"replica-only"
-    assert await cluster.command("node-a", "GET", "k") == b"$-1", "the primary never saw it"
+    await _wait_until(lambda: b.write_gate.reason == "node is not primary", 10, "node-b back to replica")
+    assert b.election.role == "replica" and not b.write_gate.can_serve_writes
+    assert (
+        await cluster.command("node-b", "FENCED_SET", "k", "replica-only", TOKEN.decode())
+        == b"-READONLY node is not primary"
+    )
+    assert await cluster.command("node-b", "GET", "k") == b"$-1"
+    assert await cluster.command("node-a", "FENCED_SET", "k", "v", TOKEN.decode()) == b"+OK"
 
 
 async def test_e_async_mode_loses_an_acknowledged_write_on_failover(cluster_factory, tmp_path: Path) -> None:

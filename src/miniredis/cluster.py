@@ -93,8 +93,10 @@ class ClusterMajorityMonitor:
         heartbeat_timeout_seconds: float = 0.5,
         rpc_filter: Callable[[str, str], bool] | None = None,
         lamport_clock: LamportClock | None = None,
+        is_primary: Callable[[], bool] | None = None,
     ) -> None:
         self._node_id = node_id
+        self._is_primary = is_primary
         self._peer_health_addresses = dict(peer_health_addresses)
         self._total_cluster_size = total_cluster_size
         self._gate = gate
@@ -243,7 +245,12 @@ class ClusterMajorityMonitor:
 
         self._state = new_state
         if new_state == "majority":
-            self._gate.allow_writes()
+            # Item (h): a healed partition reopens the gate only on the primary; on any
+            # other node it goes back to the reason it had before the partition.
+            if self._is_primary is None or self._is_primary():
+                self._gate.allow_writes()
+            else:
+                self._gate.block_writes("node is not primary")
         else:
             self._gate.block_writes("minority partition, refusing writes")
 
