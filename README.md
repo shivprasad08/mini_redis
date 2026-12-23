@@ -496,7 +496,7 @@ Expected results:
 - `test_deployment.py` — 5 tests validating Docker and Terraform deployment configurations.
 - `test_leader_recovery.py` — 32 tests covering safe bootstrap, failover, old-primary rejoin (Raft, Bully and Ring, async and quorum), epoch fencing, symmetric and asymmetric partitions, replica repair (gap, stalled lag, divergent digest), write bursts and concurrent startup.
 - `test_docker_failover.py` — 3 opt-in Docker tests, Raft, Bully and Ring (skipped unless `MINIREDIS_DOCKER_TESTS=1`).
-- Full suite — **1799 passed, 4 skipped, 13 xfailed** (known items, see [docs/chaos/baseline_report.md](docs/chaos/baseline_report.md); all async tests share one session event loop, see `tests/conftest.py`).
+- Full suite — **1800 passed, 4 skipped, 13 xfailed** (known items, see [docs/chaos/baseline_report.md](docs/chaos/baseline_report.md); all async tests share one session event loop, see `tests/conftest.py`).
 
 ### Three-Node Demonstration
 
@@ -678,7 +678,7 @@ Leaders are elected with Raft ([raft_core.py](src/miniredis/election/raft_core.p
 - **Terms and votes.** Each node keeps `(term, voted_for)` in `raft_state.json` in its data dir, written and fsynced before any reply that depends on it. A node votes once per term. Terms only count up (from the highest stored epoch at startup); the wall clock is never read.
 - **Pre-vote.** A node first asks whether a majority *would* vote for it; only then does it start a real election in the next term. An isolated node never inflates the term.
 - **Voting rule.** A voter refuses a candidate whose last applied write (term, sequence) is older than its own, so a node that missed a quorum-acknowledged write cannot win (this fixes item (p)).
-- **Leader lease.** The write gate checks the lease synchronously: a leader accepts writes only within `L` of the send time of its latest heartbeat round a majority acknowledged. A node that acknowledged it votes for no one for `T_min` (*stickiness*), so a cut-off leader stops writing before anyone else can be elected.
+- **Leader lease.** The write gate checks the lease synchronously: a leader accepts writes only within `L` of the send time of its latest heartbeat round a majority acknowledged. A write that finds the lease ended steps the leader down at that point, before anything is applied, and is refused with `-ERR node is not primary` like on any non-leader (`minority partition` is a Bully/Ring reply). A node that acknowledged it votes for no one for `T_min` (*stickiness*), so a cut-off leader stops writing before anyone else can be elected.
 - **Term rule.** Every replica-side request (writes, heartbeats, snapshot sync, Merkle repair) carries the sender's term: a lower term is refused, a higher one is adopted, persisted, and makes a leader step down.
 - **History check.** A new leader's first write names the log position it continues; a replica elsewhere refuses it and re-syncs. A replica only moves back past its last write to the leader it accepted for a newer term.
 - **Primary bias.** The configured `--role primary` node times out first (0.3–0.6 s), so it usually leads a fresh cluster; nothing depends on it.

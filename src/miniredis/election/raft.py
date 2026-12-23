@@ -352,7 +352,7 @@ class RaftElection(LeadershipMixin):
             await self._apply()
 
     def read_guard(self) -> None:
-        """Before serving a command: a primary whose lease ended stops being primary now."""
+        """Before a command, and when the write gate checks the lease: no lease, no leader."""
         if self._role == "primary" and not self._core.lease_valid(self._loop_time()):
             self._core.tick(self._loop_time())
             self._fence(self._core.reason or "leader lease expired")
@@ -367,6 +367,7 @@ class RaftElection(LeadershipMixin):
     def _lease_problem(self) -> str | None:
         if self._core.lease_valid(self._loop_time()):
             return None
+        self.read_guard()  # the write gate steps an expired leader down here, synchronously
         return self._core.reason or "leader lease expired"
 
     def _fence(self, reason: str) -> None:

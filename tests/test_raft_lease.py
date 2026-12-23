@@ -28,7 +28,15 @@ from miniredis.election.raft_core import (
     VoteRequest,
 )
 from tests.test_config import load as load_config
-from tests.test_leader_recovery import NODE_IDS, _wait_until, cluster_factory, leader_write, steer_election  # noqa: F401
+from tests.test_leader_recovery import (  # noqa: F401
+    NODE_IDS,
+    NOT_PRIMARY,
+    _bootstrap,
+    _wait_until,
+    cluster_factory,
+    leader_write,
+    steer_election,
+)
 from tests.test_raft import core, elect, raft_cluster, wait_for_leader  # noqa: F401, F811
 
 # ── the lease ───────────────────────────────────────────────────────────────
@@ -196,7 +204,8 @@ async def test_a_stalled_leader_refuses_the_first_command_after_its_lease_ran_ou
     raft_cluster,  # noqa: F811
 ) -> None:
     """An event-loop stall (a long fsync, a GC pause): no write after the lease, even
-    one handled before the ticker or any heartbeat reply gets to run."""
+    one handled before the ticker or any heartbeat reply gets to run. The gate's lease
+    check steps the leader down synchronously, so it answers as any non-leader."""
     cluster = raft_cluster()
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
@@ -204,10 +213,11 @@ async def test_a_stalled_leader_refuses_the_first_command_after_its_lease_ran_ou
     assert node.write_gate.can_serve_writes
     time.sleep(1.2)  # noqa: ASYNC251  # blocks the event loop past L = 1 s, on purpose
     assert not node.write_gate.can_serve_writes, "checked against the clock, not a timer"
-    assert node.write_gate.reason == "leader lease expired"
-    node.election.read_guard()  # what the dispatcher runs before any command
-    assert node.election.role == "replica" and not node.dispatcher.writes_enabled
-    assert await cluster.command(leader, "SET", "k", "v") != b"+OK"
+    assert node.election.role == "replica" and not node.dispatcher.writes_enabled, "stepped down by the check"
+    assert node.election.core.reason == "leader lease expired"
+    assert node.write_gate.reason == "node is not primary"
+    node.election.read_guard()  # what the dispatcher runs before any command: a no-op now
+    assert await cluster.command(leader, "SET", "k", "v") == b"-ERR node is not primary"
 
 
 async def test_an_asymmetric_cut_does_not_depose_a_leader_the_majority_still_hears(
@@ -227,4 +237,42 @@ async def test_an_asymmetric_cut_does_not_depose_a_leader_the_majority_still_hea
     assert await leader_write(cluster, "node-a", "SET", "k", "v", followers=["node-b"]) == b"+OK", (
         "quorum via node-b"
     )
+    assert cluster.max_concurrent_primaries == 1
+
+
+async def test_a_write_that_finds_the_lease_expired_steps_the_leader_down_at_once(cluster_factory) -> None:  # noqa: F811
+    """A write already past the per-command guard waits for the commit lock while the
+    leader's lease ends, before its next tick. The write gate's lease check steps it down
+    synchronously: the write is refused as "node is not primary" (never "minority
+    partition") with nothing applied, and leader_write recovers by re-steering."""
+    cluster = cluster_factory()
+    await _bootstrap(cluster)
+    node_a = cluster.nodes["node-a"]
+    election, write_path = node_a.election, node_a.dispatcher.write_path
+    applied_before = node_a.progress.snapshot().last_applied_sequence
+
+    election._ticker.cancel()  # no tick until the write has been answered
+    await asyncio.gather(election._ticker, return_exceptions=True)
+    for peer in ("node-b", "node-c"):
+        cluster.faults.block("node-a", peer, {"LeaderHeartbeat"})  # no ack renews the lease
+    await write_path.lock.acquire()
+    try:
+        pending = asyncio.create_task(cluster.command("node-a", "SET", "k", "v"))
+        await _wait_until(
+            lambda: bool(getattr(write_path.lock, "_waiters", None)), 5, "SET waits for the lock"
+        )
+        election.core.lease_deadline = -math.inf  # the lease ends now; no tick has run
+        assert election.role == "primary" and node_a.dispatcher.writes_enabled
+    finally:
+        write_path.lock.release()
+    assert await pending == NOT_PRIMARY
+    assert election.role == "replica" and not node_a.dispatcher.writes_enabled, "stepped down at once"
+    assert election.core.reason == "leader lease expired"
+    assert node_a.progress.snapshot().last_applied_sequence == applied_before, "nothing applied"
+    assert await cluster.command("node-a", "GET", "k") == b"$-1"
+
+    election._ticker = asyncio.create_task(election._tick_loop())
+    cluster.faults.heal()
+    assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
+    assert [entry[0] for entry in cluster._resteers["log"]] == ["node-a"]
     assert cluster.max_concurrent_primaries == 1
