@@ -67,8 +67,12 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 
 ## Next steps
 
-1. The user pushes `feat/raft-election` and opens the PR (checks must pass before merging).
-2. P5: Raft log replication (items (a), (j); quorum as the safe default).
+1. The user pushes `feat/raft-election` (PR #24) and merges once all checks pass.
+2. Next branch, right after the merge (pulled forward from P12): ledger fsync off the event
+   loop (`ledger.py` `_append`), keeping the order and the rule that a write is
+   acknowledged only after its fsync; measure event-loop stalls and Raft step-downs
+   before and after on Windows. Plan first.
+3. P5: Raft log replication (items (a), (j); quorum as the safe default).
 
 ## P4 results
 
@@ -87,6 +91,18 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
   the (p) tests use it only for the initial leader.
 - Docs: README "P4 — Raft Leader Election", baseline_report (stress row, (b)/(h)/(p) fixed),
   flaky_tests (ring rows fixed, three P4 test races).
+
+PR #24 CI follow-up 2 (31d1270), CI run 51281636655: the 1,000-seed simulator test hit
+the 60 s timeout (ubuntu and windows py3.11; on Windows the timeout ended the process, so no
+FAILED line). It is now ten batches of 100 seeds: 15.5–16.0 s each at `--cpus=0.5` with
+coverage. test_merkle's repair test (windows py3.13): node-a's lease ran out during a stall
+and it stepped down (correct Raft behaviour; likely the ledger's synchronous fsync on the
+shared event loop, item (k)). Writes after setup in the steered tests go through
+`leader_write` / `leader_transaction`: retry only on `-ERR node is not primary` (refused
+before anything is applied), steer the same node back in, log each re-steer, fail after 3.
+Merkle repair test 20/20 on Windows (0 re-steers). Containers on 31d1270: 3.11 and 3.13
+1797 passed, 4 skipped, 13 xfailed, 2 xpassed; 3.12 the same except 14 xfailed, 1 xpassed
+(one ring rejoin case, item (r), failed as allowed).
 
 PR #24 CI follow-up (3f51288): `test_fast_restart_before_failure_detection` timed out on
 macos py3.12 and windows py3.13. Not a Raft bug: node-a restarts with its data dir and may
