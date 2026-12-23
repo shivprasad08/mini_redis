@@ -12,7 +12,7 @@ Last updated: 2026-12-23, on `feat/raft-election` (from `main` at 994ac95).
 | P1 | Repo hygiene, tooling and CI | Done (PR #1) |
 | P2 | Refactor for change, no behavior change (command registry, `WritePath`, one config system) | Done (PR #1) |
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11â€“#14, #20, #21) |
-| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **In progress**: plan approved 2026-12-23; done: (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator |
+| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **In progress**: plan approved 2026-12-23; done: (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Planned |
 | P6 | Reads and docs: linearizable reads from replicas, redirects, README startup commands (d) | Planned |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
@@ -66,9 +66,14 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 
 ## Next steps
 
-1. P4 (f): failover after-run (baseline: Bully, 3-node, median of 10 = 3.75 s), the 30-seed
-   stress after-run, docs.
-2. Before the push: full suite on 3.11/3.12/3.13 in containers, wall time against `main`.
+1. Before the push: full suite on 3.11/3.12/3.13 in containers, wall time against `main`.
+
+## P4 results
+
+- Stress (seeds 1–30, frozen tool 7c8848b): **0 violations, 0 inconclusive** (baseline 7/30).
+- Failover, 3-node in-process, median of 10: Raft **1.86 s**, Bully 3.75 s before P4.
+- Docs: README "P4 — Raft Leader Election", baseline_report (stress row, (b)/(h)/(p) fixed),
+  flaky_tests (ring rows fixed, three P4 test races).
 
 ## P4 lease numbers
 
