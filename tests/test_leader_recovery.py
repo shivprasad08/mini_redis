@@ -18,6 +18,7 @@ import asyncio
 import errno
 import json
 import re
+import shutil
 import socket
 from collections.abc import Callable, Collection
 from pathlib import Path
@@ -728,8 +729,11 @@ async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
     assert cluster.max_concurrent_primaries == 1
 
 
-async def test_fast_restart_before_failure_detection(cluster_factory, tmp_path: Path) -> None:
-    """Peers still name node-a leader when it returns empty: it must not lead with lost state."""
+@pytest.mark.parametrize("data", ["kept", "lost"])
+async def test_fast_restart_before_failure_detection(cluster_factory, tmp_path: Path, data: str) -> None:
+    """The leader restarts before its followers time out. It restarts as a follower and
+    leads again only by winning a new term. With its data kept it may win (it holds the
+    write); with its write log lost (term and vote kept) it is behind and cannot."""
     cluster = cluster_factory(data_dir=tmp_path)  # restarts (B)
     await _bootstrap(cluster)
     assert await cluster.command("node-a", "SET", "durable", "1") == b"+OK"
@@ -738,21 +742,32 @@ async def test_fast_restart_before_failure_detection(cluster_factory, tmp_path: 
         5,
         "write replicated",
     )
+    term_before = cluster.nodes["node-b"].election.election_epoch
 
     await cluster.stop("node-a")
-    await cluster.start("node-a")  # well inside the 3 s failure-detection window
+    if data == "lost":
+        for item in (tmp_path / "node-a").iterdir():
+            if item.name != "raft_state.json":
+                shutil.rmtree(item) if item.is_dir() else item.unlink()
+    await cluster.start("node-a")  # well inside the followers' election timeout
 
-    await _wait_until(
-        lambda: (
-            len(cluster.primaries()) == 1
-            and cluster.primaries()[0] != "node-a"
-            and all(
-                cluster.in_sync(n, cluster.primaries()[0]) for n in NODE_IDS if n != cluster.primaries()[0]
-            )
-        ),
-        timeout=20,
-        message="a node with the data is elected and node-a catches up from it",
-    )
+    # Three election rounds (each at most T_min of stickiness plus a timeout of up to
+    # T_max = 2 * T_min) plus 1.5 s for stalls and sync: 3 * (T_min + T_max) + 1.5 s.
+    t_min = cluster.config("node-b").raft_election_timeout_ms / 1000
+    deadline = 3 * (t_min + 2 * t_min) + 1.5
+
+    def settled() -> bool:
+        leaders = cluster.primaries()
+        if len(leaders) != 1:
+            return False
+        leader = leaders[0]
+        return cluster.nodes[leader].election.election_epoch > term_before and all(
+            cluster.in_sync(n, leader) for n in NODE_IDS if n != leader
+        )
+
+    await _wait_until(settled, deadline, "one leader in a new term, every node in sync with it")
+    if data == "lost":
+        assert cluster.primaries() != ["node-a"], "a node that lost acknowledged writes was elected"
     for node_id in NODE_IDS:
         assert await cluster.command(node_id, "GET", "durable") == b"1"
     assert cluster.max_concurrent_primaries == 1

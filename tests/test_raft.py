@@ -115,6 +115,43 @@ def test_the_configured_primary_times_out_first() -> None:
     assert 1.5 <= biased.election_deadline - first <= 3.0, "only the first timeout is biased"
 
 
+def test_a_fast_restarted_leader_must_win_a_new_term() -> None:
+    """The leader of term 1 restarts before its followers time out (CI, PR #24): it starts
+    as a follower, sends no heartbeat, its early pre-vote is refused by the still-sticky
+    followers without changing any term, and it leads again only by winning term 2."""
+    timings = RaftTimings(first_timeout_s=(0.3, 0.6))
+    a = core("a", timings=timings)
+    elect(a, now=1.0)
+    b, c = core("b", now=0.0), core("c", now=0.0)
+    for follower in (b, c):
+        follower.on_vote_request(VoteRequest(1, "a", 0, 0), now=1.0)  # the term-1 votes
+        assert follower.on_heartbeat(a.heartbeat(), now=2.0).success  # last heartbeat at 2.0
+
+    # a restarts at 2.1 from its persisted term and vote.
+    a = core("a", now=2.1, timings=timings, term=1, voted_for="a")
+    assert (a.role, a.leader_id, a.term) == (FOLLOWER, None, 1)
+    assert not a.lease_valid(2.1)
+    early = a.election_deadline
+    assert early <= 2.1 + 0.6 < 2.0 + timings.election_timeout_s, "it times out while b, c are sticky"
+    out = a.tick(early)
+    assert out and all(m.pre_vote and m.term == 2 for _, m in out)
+    for follower in (b, c):
+        assert follower.on_vote_request(out[0][1], now=early) == VoteReply(1, False, True)
+    for peer in ("b", "c"):
+        a.on_vote_reply(peer, VoteReply(1, False, True), early)
+    assert (a.role, a.term, b.term, c.term) == (FOLLOWER, 1, 1, 1), "no term changed"
+
+    # After the stickiness (T_min from 2.0) a new pre-vote and vote for term 2 succeed.
+    later = a.election_deadline
+    assert later >= 2.0 + timings.election_timeout_s
+    request = a.tick(later)[0][1]
+    assert b.on_vote_request(request, now=later).granted
+    vote = a.on_vote_reply("b", VoteReply(1, True, True), later)[0][1]
+    assert (vote.pre_vote, vote.term) == (False, 2)
+    a.on_vote_reply("b", b.on_vote_request(vote, now=later), later)
+    assert (a.role, a.term) == (LEADER, 2)
+
+
 def test_timings_reject_a_lease_too_close_to_the_election_timeout() -> None:
     with pytest.raises(ValueError):
         RaftTimings(heartbeat_s=0.3, election_timeout_s=1.5, drift_margin_s=0.5).check()

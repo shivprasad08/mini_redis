@@ -23,6 +23,11 @@ Checked at every step (``Violation`` names the first one broken):
 * terms never decrease, across restarts too;
 * the term rule: heartbeats, writes and syncs from a lower term are refused.
 
+Liveness, at the end of every run: faults stop (links heal, crashed nodes restart,
+stalls end) and within ``liveness_bound_s`` one node leads with a valid lease and
+every node follows it in its term. ``run_fast_restart`` is a scripted scenario: the
+leader restarts before its followers time out, with or without its write log.
+
 ``python -m miniredis.testing.raft_sim --runs 1000`` runs the seeds 1..runs.
 """
 
@@ -31,6 +36,7 @@ from __future__ import annotations
 import argparse
 import heapq
 import itertools
+import math
 import random
 from dataclasses import dataclass, field
 from typing import Any
@@ -61,6 +67,14 @@ class SimConfig:
     fault_every_s: tuple[float, float] = (0.5, 2.5)
     write_every_s: float = 0.05
     timings: RaftTimings = field(default_factory=RaftTimings)
+    faults: bool = True
+
+    @property
+    def liveness_bound_s(self) -> float:
+        """Three election rounds, each at most T_min of stickiness plus a timeout of up to
+        T_max = 2 * T_min, plus 1.5 s for stalls and delays: 3 * (T_min + T_max) + 1.5 s."""
+        t_min = self.timings.election_timeout_s
+        return 3 * (t_min + 2 * t_min) + 1.5
 
 
 @dataclass
@@ -127,7 +141,8 @@ class Simulation:
         self.elected_at: dict[int, float] = {}  # term -> true time of election
         self.acknowledged: dict[int, int] = {}  # term -> highest sequence a majority acknowledged
         self.terms_seen: dict[str, int] = dict.fromkeys(self.ids, 0)
-        self.stats = {"elections": 0, "writes": 0, "acknowledged": 0, "refused_writes": 0}
+        self.stats = {"elections": 0, "writes": 0, "acknowledged": 0, "refused_writes": 0, "settle_ms": 0}
+        self.settling = False
 
     # ── scheduling ───────────────────────────────────────────────────
 
@@ -137,16 +152,56 @@ class Simulation:
     def run(self) -> dict[str, int]:
         for node_id in self.ids:
             self.at(self.rng.uniform(0, self.config.tick_s), "tick", node_id)
-        self.at(self.rng.uniform(*self.config.fault_every_s), "fault")
+        if self.config.faults:
+            self.at(self.rng.uniform(*self.config.fault_every_s), "fault")
         self.at(self.config.write_every_s, "write")
-        while self.events:
+        self.run_until(self.config.duration_s)
+        self.settle()
+        return self.stats
+
+    def run_until(self, end: float, done: Any = None) -> bool:
+        """Process events up to *end*; stop early (True) once *done()* holds."""
+        while self.events and self.events[0][0] <= end:
             when, _, kind, args = heapq.heappop(self.events)
-            if when > self.config.duration_s:
-                break
             self.t = when
             getattr(self, f"_on_{kind}")(*args)
             self.check()
-        return self.stats
+            if done is not None and done():
+                return True
+        self.t = max(self.t, end)
+        return False
+
+    def stable_leader(self) -> str | None:
+        """The node that leads with a valid lease and that every node follows, if any."""
+        leaders = [n for n in self.nodes.values() if n.up and n.core.role == LEADER]
+        if len(leaders) != 1 or not leaders[0].core.lease_valid(leaders[0].now(self.t)):
+            return None
+        leader = leaders[0]
+        for node in self.nodes.values():
+            if node is not leader and (
+                not node.up or node.core.leader_id != leader.id or node.core.term != leader.core.term
+            ):
+                return None
+        return leader.id
+
+    def settle(self) -> str:
+        """Liveness: stop all faults; a stable leader must follow within the bound."""
+        self.settling = True
+        self._on_heal_all()
+        for node in self.nodes.values():
+            if not node.up:
+                self._on_restart(node.id)
+            elif node.stalled_until > self.t:
+                node.stalled_until = self.t
+                self._on_resume(node.id)
+        return self.await_leader(self.t)
+
+    def await_leader(self, since: float) -> str:
+        bound = self.config.liveness_bound_s
+        if not self.run_until(since + bound, lambda: self.stable_leader() is not None):
+            raise Violation(f"no leader {bound:.1f} s after faults stopped at t={since:.3f}")
+        self.stats["settle_ms"] = max(self.stats["settle_ms"], round((self.t - since) * 1000))
+        return self.stable_leader() or ""
 
     # ── the network ──────────────────────────────────────────────────
 
@@ -267,6 +322,8 @@ class Simulation:
     # ── faults ───────────────────────────────────────────────────────
 
     def _on_fault(self) -> None:
+        if self.settling:
+            return
         self.at(self.t + self.rng.uniform(*self.config.fault_every_s), "fault")
         kind = self.rng.choice(("partition", "cut", "heal", "crash", "stall", "stall_leader", "quiet"))
         victim = self.rng.choice(self.ids)
@@ -297,6 +354,8 @@ class Simulation:
 
     def _on_restart(self, node_id: str) -> None:
         node = self.nodes[node_id]
+        if node.up:
+            return  # already restarted when the faults stopped
         node.up, node.stalled_until = True, 0.0
         node.boot(self.t)
 
@@ -336,6 +395,35 @@ class Simulation:
             self.terms_seen[node.id] = node.core.term
 
 
+def run_fast_restart(seed: int, lose_data: bool, nodes: int = 3) -> dict[str, int]:
+    """The leader crashes once every log matches and restarts 0.05-0.5 s later (before
+    its followers time out) with its term and vote, and with or without its write log:
+    a leader of a newer term within the bound, and never the node that lost its writes."""
+    sim = Simulation(seed, SimConfig(nodes=nodes, faults=False, loss=0.0))
+    for node_id in sim.ids:
+        sim.at(sim.rng.uniform(0, sim.config.tick_s), "tick", node_id)
+    sim.at(sim.config.write_every_s, "write")
+    first = sim.await_leader(0.0)
+    sim.run_until(sim.t + 0.5)  # some writes in its term
+    sim.quiet_until = math.inf
+    if not sim.run_until(sim.t + 2, lambda: len({n.disk.log for n in sim.nodes.values()}) == 1):
+        raise Violation(f"logs never matched before the restart: {[n.disk.log for n in sim.nodes.values()]}")
+    victim, old_term = sim.nodes[first], sim.nodes[first].core.term
+    victim.up = False
+    sim.run_until(sim.t + sim.rng.uniform(0.05, 0.5))
+    if lose_data:
+        victim.disk.log = (0, 0)
+    sim._on_restart(victim.id)
+    if victim.core.role == LEADER or victim.core.term != old_term:
+        raise Violation(f"{victim.id} restarted as {victim.core.role} in term {victim.core.term}")
+    leader = sim.await_leader(sim.t)
+    if sim.nodes[leader].core.term <= old_term:
+        raise Violation(f"{leader} leads term {sim.nodes[leader].core.term}, not newer than {old_term}")
+    if lose_data and leader == victim.id:
+        raise Violation(f"{leader} lost its writes and was elected")
+    return {**sim.stats, "restarted_won": int(leader == victim.id)}
+
+
 def run_seeds(seeds: range, config: SimConfig | None = None) -> dict[str, int]:
     totals: dict[str, int] = {}
     for seed in seeds:
@@ -346,7 +434,8 @@ def run_seeds(seeds: range, config: SimConfig | None = None) -> dict[str, int]:
         except Violation as exc:
             raise Violation(f"seed {seed}: {exc}") from None
         for key, value in stats.items():
-            totals[key] = totals.get(key, 0) + value
+            merge = max if key == "settle_ms" else int.__add__
+            totals[key] = merge(totals.get(key, 0), value)
     return totals
 
 
