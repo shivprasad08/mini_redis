@@ -52,4 +52,12 @@ class RaftReconciler(LeadershipReconciler):
         )
         if response is None or response.role != "primary" or election.current_primary_id != leader:
             return
+        if self._progress.snapshot().history_mismatch:
+            logger.warning(
+                "Node %s re-synchronizing from %s: its term does not continue our history",
+                self._node_id,
+                leader,
+            )
+            await self._state_syncer(peer.grpc_address)
+            return
         await self._repair_replica_state(leader, response)

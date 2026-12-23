@@ -1,6 +1,7 @@
 """Catching a replica up with the leader: a full snapshot (``sync_state_from_primary``)
 or a Merkle anti-entropy repair of only the keys that differ
-(``merkle_repair_from_primary``). Moved out of ``replicator.py`` unchanged (P4)."""
+(``merkle_repair_from_primary``). Moved out of ``replicator.py`` (P4); both refuse
+state that ``adoption.adoption_refusal`` rules out."""
 
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from miniredis.ledger import LedgerWriteError
 from miniredis.logical_clock import LamportClock, log_lamport_event
 from miniredis.merkle import children as merkle_children
 from miniredis.peer_channel import close_peer_channels, open_peer_channel
+from miniredis.replication.adoption import Leadership, adoption_refusal
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 from miniredis.replication.replicator import ReplicaServicer, _describe_error
@@ -38,6 +40,7 @@ async def sync_state_from_primary(
     ledger: Any | None = None,
     apply_guard: Callable[[], bool] | None = None,
     txn_merge: Callable[[list[tuple[str, str, bool]]], Any] | None = None,
+    leadership: Leadership | None = None,
 ) -> bool:
     """Pull a point-in-time snapshot from *primary_grpc_address* and adopt it.
 
@@ -69,6 +72,7 @@ async def sync_state_from_primary(
         req = replication_pb2.SyncSnapshotRequest(
             requester_node_id=node_id,
             lamport_timestamp=req_ts,
+            term=leadership.term() if leadership is not None else 0,
         )
         resp = await asyncio.wait_for(stub.SyncSnapshot(req), timeout=timeout_seconds)
         await lamport_clock.receive(resp.lamport_timestamp)
@@ -96,6 +100,13 @@ async def sync_state_from_primary(
                 local.epoch,
             )
             return False
+
+    refusal = adoption_refusal(
+        leadership, progress, resp.node_id, resp.term, (resp.log_epoch, resp.log_sequence)
+    )
+    if refusal is not None:
+        logger.warning("Refusing snapshot from %s: %s", primary_grpc_address, refusal)
+        return False
 
     if apply_guard is not None and not apply_guard():
         # e.g. a Chandy-Lamport snapshot is recording: installing a whole new
@@ -135,6 +146,7 @@ async def sync_state_from_primary(
     replica_servicer.reset_state(resp.epoch, resp.sequence)
     if progress is not None:
         progress.restore_from_snapshot(
+            log_position=(resp.log_epoch, resp.log_sequence),
             epoch=resp.epoch,
             sequence=resp.sequence,
             history_digest=resp.history_digest,
@@ -206,6 +218,7 @@ async def merkle_repair_from_primary(
     undecided_holder: Callable[[bytes], str | None] | None = None,
     max_attempts: int = 3,
     txn_merge: Callable[[list[tuple[str, str, bool]]], Any] | None = None,
+    leadership: Leadership | None = None,
 ) -> RepairResult:
     """Repair this replica from the primary by comparing Merkle trees.
 
@@ -237,6 +250,7 @@ async def merkle_repair_from_primary(
             undecided_holder,
             max_attempts,
             txn_merge,
+            leadership,
         )
     finally:
         result.duration_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -257,6 +271,7 @@ async def _merkle_repair(
     undecided_holder: Callable[[bytes], str | None] | None,
     max_attempts: int,
     txn_merge: Callable[[list[tuple[str, str, bool]]], Any] | None,
+    leadership: Leadership | None = None,
 ) -> RepairResult:
     if rpc_filter is not None and not rpc_filter("MerkleBegin", primary_grpc_address):
         result.reason = "primary unreachable (partitioned)"
@@ -280,6 +295,7 @@ async def _merkle_repair(
             begin = await call(
                 "MerkleBegin",
                 replication_pb2.MerkleBeginRequest(
+                    term=leadership.term() if leadership is not None else 0,
                     requester_node_id=node_id,
                     lamport_timestamp=await lamport_clock.tick(),
                 ),
@@ -294,6 +310,12 @@ async def _merkle_repair(
                 return result
             if progress is not None and begin.epoch < progress.snapshot().epoch:
                 result.reason = f"source epoch {begin.epoch} is older than this node's"
+                return result
+            refusal = adoption_refusal(
+                leadership, progress, begin.node_id, begin.term, (begin.log_epoch, begin.log_sequence)
+            )
+            if refusal is not None:
+                result.reason = refusal
                 return result
 
             store.purge_expired()
@@ -381,6 +403,7 @@ async def _merkle_repair(
             replica_servicer.reset_state(begin.epoch, begin.sequence)
             if progress is not None:
                 progress.restore_from_snapshot(
+                    log_position=(begin.log_epoch, begin.log_sequence),
                     epoch=begin.epoch,
                     sequence=begin.sequence,
                     history_digest=begin.history_digest,

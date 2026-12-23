@@ -56,6 +56,7 @@ from miniredis.membership.proto import membership_pb2_grpc
 from miniredis.mutex import CentralizedLockManager, MutexServicer, RicartAgrawalaManager
 from miniredis.mutex.proto import mutex_pb2_grpc
 from miniredis.pubsub import PubSub
+from miniredis.replication.adoption import Leadership
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2_grpc
 from miniredis.replication.replicator import ReplicaServicer
@@ -198,6 +199,12 @@ class MiniRedisNode:
             on_newer_epoch=election.observe_higher_epoch,
             ledger=self.ledger,
             link_guard=LinkGuard(),
+            term_provider=lambda: election.election_epoch,
+        )
+        self.leadership = Leadership(
+            term=lambda: election.election_epoch,
+            leader=lambda: election.current_primary_id,
+            observe_term=election.observe_higher_epoch,
         )
         election.attach_state_syncer(self._sync_from)
         election.attach_links(self.links)
@@ -327,6 +334,7 @@ class MiniRedisNode:
                 apply_guard=lambda: not self._snapshot_recording(),
                 undecided_holder=self.txn.undecided_holder,
                 txn_merge=self.txn.merge_snapshot_states,
+                leadership=self.leadership,
             )
             entry = result.as_dict()
             entry["trigger"] = "REPAIR command"
@@ -357,6 +365,7 @@ class MiniRedisNode:
                     apply_guard=lambda: not self._snapshot_recording(),
                     undecided_holder=self.txn.undecided_holder,
                     txn_merge=self.txn.merge_snapshot_states,
+                    leadership=self.leadership,
                 )
                 self._record_repair(result.as_dict())
                 if result.ok:
@@ -379,6 +388,7 @@ class MiniRedisNode:
                 ledger=self.ledger,
                 apply_guard=lambda: not self._snapshot_recording(),
                 txn_merge=self.txn.merge_snapshot_states,
+                leadership=self.leadership,
             )
             if require_primary:
                 self._record_repair(

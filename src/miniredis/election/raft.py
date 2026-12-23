@@ -109,6 +109,7 @@ class RaftElection(LeadershipMixin):
             voted_for=voted_for,
             rng=rng,
             persist=self._store.save,
+            log_position=progress.log_position if progress is not None else (lambda: (0, 0)),
         )
         self._leader_addresses: dict[str, str] = {}
         self._followed: str | None = None
@@ -390,6 +391,8 @@ class RaftElection(LeadershipMixin):
         logger.info("Node %s elected leader for term %s", self._node_id, term)
         self._followed = self._node_id
         self._role = "primary"
+        # The log position this term continues: replicas check it on write 1.
+        prev = self._progress.log_position() if self._progress is not None else (0, 0)
         if self._progress is not None:
             self._progress.update_role_and_epoch("primary", term)
         if self._lock_manager is not None and hasattr(self._lock_manager, "set_role"):
@@ -413,6 +416,7 @@ class RaftElection(LeadershipMixin):
                 on_higher_epoch=self.observe_higher_epoch,
                 links=self._links,
                 voter_targets=voters,
+                prev_position=prev,
             )
             if targets
             else None
@@ -425,8 +429,6 @@ class RaftElection(LeadershipMixin):
         if leader_id is None or leader_id == self._node_id:
             return
         logger.info("Node %s now follows leader %s (term %s)", self._node_id, leader_id, self._core.term)
-        if self._progress is not None:
-            self._progress.update_role_and_epoch("replica", self._core.term)
         peer = self._peers.get(leader_id)
         if self._lock_manager is not None and hasattr(self._lock_manager, "set_role") and peer is not None:
             self._lock_manager.set_role("replica", primary_address=peer.grpc_address)

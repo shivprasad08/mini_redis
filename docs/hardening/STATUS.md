@@ -12,7 +12,7 @@ Last updated: 2026-12-23, on `feat/raft-election` (from `main` at 994ac95).
 | P1 | Repo hygiene, tooling and CI | Done (PR #1) |
 | P2 | Refactor for change, no behavior change (command registry, `WritePath`, one config system) | Done (PR #1) |
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
-| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **In progress**: plan approved 2026-12-23; commit (a) terms, persistence, pre-vote done |
+| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **In progress**: plan approved 2026-12-23; done: (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Planned |
 | P6 | Reads and docs: linearizable reads from replicas, redirects, README startup commands (d) | Planned |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
@@ -66,7 +66,25 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 
 ## Next steps
 
-1. Get the P4 plan approved (term/vote storage, RPC changes, write gating, lease numbers,
-   test migration, commits).
-2. Implement P4 in commits (a)–(f), each suite-gated.
-3. Run the stress "after" set and record it in the baseline report.
+1. P4 (c): lease and stickiness tests (a partitioned leader stops writing before another
+   node can win), lease-checked reads, the three lease numbers documented here.
+2. P4 (d): item (h), FENCED_SET refused with `-READONLY` on a non-leader; the majority
+   monitor must not reopen a non-primary's gate.
+3. P4 (e): Raft as the default (config, docker-compose), Bully/Ring lab-only with the
+   wall-clock epoch moved out of `leadership.py`; tests wait for an elected leader;
+   xfail removals; the 1,000-run simulator (term rule, restarts, leader stalls).
+4. P4 (f): failover after-run (baseline: Bully, 3-node, median of 10 = 3.75 s), the 30-seed
+   stress after-run, docs.
+5. Before the push: full suite on 3.11/3.12/3.13 in containers, wall time against `main`.
+
+## P4 decisions
+
+- FENCED_SET on a non-leader: `-READONLY <reason>`; no recorded golden reply changes.
+- A replica moves back to older state only from the leader it accepted for its current
+  term, and only when that term is newer than its last applied write
+  ([adoption.py](../../src/miniredis/replication/adoption.py)).
+- Term rule: every replica-side request (write, heartbeat, sync, Merkle) carries the
+  sender's term; lower is refused, higher is adopted and persisted, a leader steps down.
+- Internal .proto changes so far: `RequestVote`, `LeaderHeartbeat` (election);
+  `WriteOp.history_check/prev_epoch/prev_sequence`, `term` and `log_epoch/log_sequence` on
+  progress, snapshot and Merkle messages (replication). Client protocol and ledger unchanged.

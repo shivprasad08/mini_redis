@@ -88,8 +88,10 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
         on_newer_epoch: Callable[[int], object] | None = None,
         ledger: Any | None = None,
         link_guard: Any | None = None,
+        term_provider: Callable[[], int] | None = None,
     ) -> None:
         self._store = store
+        self._term_provider = term_provider  # the node's current term (P4 term rule)
         self._ledger = ledger  # WriteLedger | None (M20)
         self._link_guard = link_guard  # LinkGuard | None (M17 FIFO links)
         self._snapshot_manager: Any | None = None  # SnapshotManager | None (M17)
@@ -122,7 +124,24 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
         new leader's first write arrives, so both sources are consulted.
         """
         progress_epoch = self._progress.epoch if self._progress is not None else 0
-        return max(self._current_epoch, progress_epoch)
+        term = self._term_provider() if self._term_provider is not None else 0
+        return max(self._current_epoch, progress_epoch, term)
+
+    def _observe_term(self, term: int) -> None:
+        """The term rule (P4): every request carries its sender's term; a higher one
+        is adopted (and persisted) and a leader seeing it steps down."""
+        if term > self._fence_epoch():
+            self._notify_newer_epoch(term)
+
+    def _history_continues(self, request: replication_pb2.WriteOp) -> bool:
+        """A Raft leader's first write of its term names the log position its term
+        continues (``prev_*``). A replica whose last applied write is elsewhere must
+        not apply it on top: its history differs, so it re-syncs from the leader.
+        (term, 0) is a snapshot of that leader taken before its first write."""
+        if not request.history_check or request.sequence != 1 or self._progress is None:
+            return True
+        local = self._progress.log_position()
+        return local in ((request.prev_epoch, request.prev_sequence), (request.epoch, 0))
 
     def _notify_newer_epoch(self, epoch: int) -> None:
         if self._on_newer_epoch is None:
@@ -198,6 +217,24 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             # is newer, so the sender is not stale. Ask the leadership layer
             # to confirm and formally follow that leader.
             self._notify_newer_epoch(request.epoch)
+
+        if request.epoch > self._current_epoch and not self._history_continues(request):
+            logger.warning(
+                "Replica %s refusing the first write of term %s: it continues (%s, %s), this node is at %s",
+                self._node_id,
+                request.epoch,
+                request.prev_epoch,
+                request.prev_sequence,
+                self._progress.log_position() if self._progress is not None else None,
+            )
+            if self._progress is not None:
+                self._progress.record_history_mismatch()
+            return replication_pb2.Ack(
+                success=False,
+                applied_sequence=self._applied_sequence,
+                epoch=self._fence_epoch(),
+                lamport_timestamp=await self._lamport_clock.tick(),
+            )
 
         if request.epoch > self._current_epoch:
             # A coordinator announcement establishes the new epoch before
@@ -424,6 +461,9 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
                 gap_observed_sequence=snap.gap_observed_sequence,
                 lamport_timestamp=resp_ts,
                 primary_node_id=primary_id,
+                log_epoch=snap.log_epoch,
+                log_sequence=snap.log_sequence,
+                term=self._fence_epoch(),
             )
         else:
             return replication_pb2.ProgressResponse(
@@ -454,6 +494,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             message_id=request.requester_node_id or "unknown",
             description="received SyncSnapshot request",
         )
+        self._observe_term(request.term)
         # Store contents and progress are read without an intervening await,
         # so the snapshot is a consistent (state, epoch, sequence) triple.
         snap = self._progress.snapshot() if self._progress is not None else None
@@ -464,6 +505,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             role = self._role_provider()
         else:
             role = snap.role if snap is not None else "replica"
+        term = self._fence_epoch()
 
         items = [
             replication_pb2.SnapshotItem(
@@ -498,6 +540,9 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             fencing_watermarks=watermarks,
             ledger_head=self._ledger.head_hash if self._ledger is not None else "",
             txn_states=txn_states,
+            log_epoch=snap.log_epoch if snap is not None else 0,
+            log_sequence=snap.log_sequence if snap is not None else 0,
+            term=term,
         )
 
     # ── Merkle anti-entropy (primary side) ───────────────────────────
@@ -522,6 +567,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
         """Freeze this node's tree and keyspace at its current replication sequence."""
         del context
         await self._lamport_clock.receive(request.lamport_timestamp)
+        self._observe_term(request.term)
         # No await from here to the end of the capture: tree hashes, keyspace copy,
         # epoch/sequence/digest and ledger head all describe the same sequence S.
         self._store.purge_expired()
@@ -529,6 +575,7 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
         role = (
             self._role_provider() if self._role_provider is not None else (snap.role if snap else "replica")
         )
+        term = self._fence_epoch()
         hashes = self._store.merkle.hashes()
         data = {key: (value, merkle_expiry_ms(exp)) for key, value, exp in self._store.snapshot_items()}
         txn_states = self._txn_snapshot_states()
@@ -557,6 +604,9 @@ class ReplicaServicer(replication_pb2_grpc.ReplicationServiceServicer):
             txn_states=txn_states,
             keyspace_bytes=sum(len(k) + len(v) for k, (v, _) in data.items()),
             key_count=len(data),
+            log_epoch=snap.log_epoch if snap else 0,
+            log_sequence=snap.log_sequence if snap else 0,
+            term=term,
         )
 
     async def MerkleNodes(self, request, context: _AbortingContext) -> replication_pb2.MerkleNodesResponse:
@@ -702,6 +752,7 @@ class Replicator:
         on_higher_epoch: Callable[[int], object] | None = None,
         links: Any | None = None,
         voter_targets: set[str] | None = None,
+        prev_position: tuple[int, int] | None = None,
     ) -> None:
         """
         targets: list of "host:port" strings for replica gRPC servers.
@@ -718,6 +769,9 @@ class Replicator:
 
         self._sequence = 0
         self._epoch = epoch
+        # Raft (P4): the leader's log position when its term began; sent with
+        # sequence 1 so replicas check that this term continues their history.
+        self._prev_position = prev_position
         self._targets = targets
         self._total_cluster_size = total_cluster_size
         self._write_mode = write_mode
@@ -1044,6 +1098,9 @@ class Replicator:
             lamport_timestamp=ts,
             expiry_deadline_ms=expiry_deadline_ms,
             fencing_token=fencing_token,
+            history_check=self._prev_position is not None,
+            prev_epoch=self._prev_position[0] if self._prev_position else 0,
+            prev_sequence=self._prev_position[1] if self._prev_position else 0,
         )
 
     async def _send_to_replica(
