@@ -23,7 +23,14 @@ from miniredis.membership.gossip import Gossip
 from miniredis.membership.proto import membership_pb2
 from miniredis.node import NodeConfig
 from miniredis.peer_channel import open_peer_channel
-from tests.test_leader_recovery import FaultInjector, LocalCluster, _free_ports, _wait_until, steer_election
+from tests.test_leader_recovery import (
+    FaultInjector,
+    LocalCluster,
+    _free_ports,
+    _wait_until,
+    leader_write,
+    steer_election,
+)
 
 CORE = ("node-a", "node-b", "node-c")
 ALL = (*CORE, "node-d")
@@ -165,7 +172,7 @@ async def test_killed_node_is_suspected_then_dead_and_false_suspicion_is_refuted
 async def test_join_learner_catches_up_then_becomes_voter(mcluster) -> None:
     cluster = await mcluster()
     for i in range(5):
-        assert await cluster.command("node-a", "SET", f"pre{i}", str(i)) == b"+OK"
+        assert await leader_write(cluster, "node-a", "SET", f"pre{i}", str(i)) == b"+OK"
     await _join_d(cluster)
 
     for n in cluster.nodes:
@@ -179,7 +186,7 @@ async def test_join_learner_catches_up_then_becomes_voter(mcluster) -> None:
         assert await cluster.command("node-d", "GET", f"pre{i}") == str(i).encode(), (
             "caught up from the snapshot"
         )
-    assert await cluster.command("node-a", "SET", "post", "join") == b"+OK"
+    assert await leader_write(cluster, "node-a", "SET", "post", "join") == b"+OK"
     await _wait_until(lambda: cluster.in_sync("node-d", "node-a"), 10, "node-d receives new writes")
     assert await cluster.command("node-d", "GET", "post") == b"join"
     assert cluster.max_concurrent_primaries == 1
@@ -275,7 +282,7 @@ async def test_election_with_four_voters(mcluster, election_algo: str) -> None:
         await _wait_until(
             lambda: cluster.primaries() == ["node-d"], 20, "highest voter node-d elected by 3 of 4"
         )
-    assert await cluster.command("node-d", "SET", "k", "v") == b"+OK"
+    assert await leader_write(cluster, "node-d", "SET", "k", "v") == b"+OK"
     await _wait_until(
         lambda: cluster.in_sync("node-b", "node-d") and cluster.in_sync("node-c", "node-d"),
         10,
@@ -288,7 +295,7 @@ async def test_quorum_writes_use_the_new_majority(mcluster) -> None:
     cluster = await mcluster(write_mode="quorum")
     await _join_d(cluster)
     await cluster.stop("node-b")
-    assert await cluster.command("node-a", "SET", "k1", "v") == b"+OK", "3 of 4 voters is a majority"
+    assert await leader_write(cluster, "node-a", "SET", "k1", "v") == b"+OK", "3 of 4 voters is a majority"
     await cluster.stop("node-c")
     # node-a + node-d would be a majority of the old 3-voter set, but not of 4.
     await _wait_until(

@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from miniredis.node import NodeConfig
-from tests.test_leader_recovery import _wait_until, steer_election
+from tests.test_leader_recovery import NOT_PRIMARY, RESTEER_LIMIT, _wait_until, resteer, steer_election
 from tests.test_membership import ALL, CORE, MemberCluster, _join_d
 
 
@@ -104,6 +104,18 @@ class TxnCluster(MemberCluster):
     def session(self, node_id: str) -> Session:
         return Session(self.tcp[node_id])
 
+    async def leader_transaction(self, node_id: str, ops: list[tuple[str, ...]]) -> Any:
+        """MULTI/EXEC on *node_id*, the leader the test steered in. Retried only after EXEC
+        is refused as not primary (refused before the transaction starts, see
+        leader_write), with *node_id* steered back in first."""
+        for _ in range(RESTEER_LIMIT + 1):
+            async with self.session(node_id) as s:
+                reply = await s.transaction(ops)
+            if not (isinstance(reply, RespError) and reply == NOT_PRIMARY.decode()[1:]):
+                return reply
+            await resteer(self, node_id, "EXEC refused: not primary")
+        raise AssertionError(f"{node_id} still refuses EXEC as not primary after re-steering")
+
     async def get(self, node_id: str, key: str) -> Any:
         async with self.session(node_id) as s:
             return await s.cmd("GET", key)
@@ -185,8 +197,7 @@ async def test_all_yes_commits_everywhere_as_one_replication_entry(tcluster) -> 
     cluster = await tcluster(persistent=True)
     a = cluster.nodes["node-a"]
     seq_before = a.progress.snapshot().last_applied_sequence
-    async with cluster.session("node-a") as s:
-        assert await s.transaction(TRANSFER + [("DEL", "missing")]) == ["OK", "OK", 0]
+    assert await cluster.leader_transaction("node-a", TRANSFER + [("DEL", "missing")]) == ["OK", "OK", 0]
     assert a.progress.snapshot().last_applied_sequence == seq_before + 1, "one replication entry"
     txid = cluster.last_txid()
     await _wait_until(
@@ -231,8 +242,9 @@ async def test_unreachable_participant_aborts(tcluster) -> None:
     assert isinstance(reply, RespError) and "node-c unreachable" in reply
     assert await cluster.get("node-a", "acct:a") is None
     cluster.faults.heal()
-    async with cluster.session("node-a") as s:
-        assert await s.transaction(TRANSFER) == ["OK", "OK"], "commits again once node-c answers"
+    assert await cluster.leader_transaction("node-a", TRANSFER) == ["OK", "OK"], (
+        "commits again once node-c answers"
+    )
 
 
 async def test_watch_conflict_aborts(tcluster) -> None:
@@ -382,8 +394,7 @@ async def test_participant_restart_while_prepared_stays_locked(tcluster) -> None
 async def test_four_voters_after_join_and_stale_epoch_refused(tcluster) -> None:
     cluster = await tcluster()
     await _join_d(cluster)
-    async with cluster.session("node-a") as s:
-        assert await s.transaction(TRANSFER) == ["OK", "OK"]
+    assert await cluster.leader_transaction("node-a", TRANSFER) == ["OK", "OK"]
     txid = cluster.last_txid()
     assert set(cluster.nodes["node-a"].txn.get(txid).votes) == set(ALL), "node-d is a participant"
     await _wait_until(lambda: cluster.in_sync("node-d", "node-a"), 10, "node-d replicated")
@@ -530,8 +541,7 @@ async def test_snapshot_fallback_past_a_missed_commit_releases_its_keys(tcluster
     b = cluster.nodes["node-b"]
     cluster.faults.block("node-a", "node-b", {"ReplicateWrite", "Decide"})
     cluster.faults.block("node-b", "node-a", {"MerkleBegin"})
-    async with cluster.session("node-a") as s:
-        assert await s.transaction(TRANSFER) == ["OK", "OK"]
+    assert await cluster.leader_transaction("node-a", TRANSFER) == ["OK", "OK"]
     txid = cluster.last_txid()
     assert cluster.state("node-b", txid) == "PREPARED" and _locked(await cluster.get("node-b", "acct:a"))
 

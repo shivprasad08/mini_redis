@@ -496,7 +496,7 @@ Expected results:
 - `test_deployment.py` — 5 tests validating Docker and Terraform deployment configurations.
 - `test_leader_recovery.py` — 32 tests covering safe bootstrap, failover, old-primary rejoin (Raft, Bully and Ring, async and quorum), epoch fencing, symmetric and asymmetric partitions, replica repair (gap, stalled lag, divergent digest), write bursts and concurrent startup.
 - `test_docker_failover.py` — 3 opt-in Docker tests, Raft, Bully and Ring (skipped unless `MINIREDIS_DOCKER_TESTS=1`).
-- Full suite — **1784 passed, 4 skipped, 13 xfailed** (known items, see [docs/chaos/baseline_report.md](docs/chaos/baseline_report.md); all async tests share one session event loop, see `tests/conftest.py`).
+- Full suite — **1799 passed, 4 skipped, 13 xfailed** (known items, see [docs/chaos/baseline_report.md](docs/chaos/baseline_report.md); all async tests share one session event loop, see `tests/conftest.py`).
 
 ### Three-Node Demonstration
 

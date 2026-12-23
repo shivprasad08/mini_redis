@@ -20,7 +20,7 @@ from miniredis.merkle import LEAVES, bucket_of
 from miniredis.peer_channel import open_peer_channel
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 from miniredis.storage import Store
-from tests.test_leader_recovery import _wait_until, steer_election
+from tests.test_leader_recovery import _wait_until, leader_write, steer_election
 from tests.test_membership import CORE, MemberCluster
 
 # ── the tree ──────────────────────────────────────────────────────────
@@ -123,7 +123,7 @@ async def mcluster(tmp_path: Path):
 
 async def _fill(cluster: MemberCluster, n: int) -> None:
     for i in range(n):
-        assert await cluster.command("node-a", "SET", f"key{i}", f"v{i}") == b"+OK"
+        assert await leader_write(cluster, "node-a", "SET", f"key{i}", f"v{i}") == b"+OK"
     await _wait_until(
         lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 15, "filled"
     )
@@ -147,11 +147,11 @@ async def test_gap_is_repaired_by_transferring_only_differing_keys(mcluster) -> 
     cluster.faults.block("node-a", "node-b", {"ReplicateWrite"})  # node-b misses these writes
     missed = {"key1": "new1", "key2": "new2", "fresh1": "f1", "fresh2": "f2"}
     for key, value in missed.items():
-        assert await cluster.command("node-a", "SET", key, value) == b"+OK"
+        assert await leader_write(cluster, "node-a", "SET", key, value) == b"+OK"
     for key in ("key3", "key4"):
-        assert await cluster.command("node-a", "DEL", key) == b":1"
+        assert await leader_write(cluster, "node-a", "DEL", key) == b":1"
     cluster.faults.heal()
-    assert await cluster.command("node-a", "SET", "trigger", "t") == b"+OK"  # arrives as a sequence gap
+    assert await leader_write(cluster, "node-a", "SET", "trigger", "t") == b"+OK"  # arrives as a sequence gap
 
     # The repair is recorded after its ledger record is durable, which can be just after in_sync.
     await _wait_until(
@@ -220,8 +220,8 @@ async def test_primary_view_is_frozen_at_one_sequence(mcluster) -> None:
         begin = await stub.MerkleBegin(replication_pb2.MerkleBeginRequest(requester_node_id="test"))
         assert begin.sequence == seq_before and begin.root == a.store.merkle.root
         for i in range(20):  # the primary moves on after S
-            assert await cluster.command("node-a", "SET", f"late{i}", "x") == b"+OK"
-        assert await cluster.command("node-a", "DEL", "key0") == b":1"
+            assert await leader_write(cluster, "node-a", "SET", f"late{i}", "x") == b"+OK"
+        assert await leader_write(cluster, "node-a", "DEL", "key0") == b":1"
         buckets = sorted({bucket_of(f"late{i}".encode()) for i in range(20)} | {bucket_of(b"key0")})
         reply = await stub.MerkleBucket(
             replication_pb2.MerkleBucketRequest(session_id=begin.session_id, buckets=buckets)
@@ -250,7 +250,7 @@ async def test_repair_during_concurrent_writes_converges(mcluster) -> None:
     async def writer() -> None:
         i = 0
         while not stop.is_set():
-            assert await cluster.command("node-a", "SET", f"w{i % 30}", str(i)) == b"+OK"
+            assert await leader_write(cluster, "node-a", "SET", f"w{i % 30}", str(i)) == b"+OK"
             i += 1
 
     task = asyncio.create_task(writer())

@@ -20,7 +20,14 @@ from miniredis.node import MiniRedisNode
 from miniredis.pubsub import PubSub
 from miniredis.storage import Store
 from tests.known_items._setup import KnownItemSetupError, confirm_replication, known_item_setup, require
-from tests.test_leader_recovery import NODE_IDS, _bootstrap, _free_ports, _wait_until, steer_election
+from tests.test_leader_recovery import (
+    NODE_IDS,
+    _bootstrap,
+    _free_ports,
+    _wait_until,
+    leader_write,
+    steer_election,
+)
 
 README = Path(__file__).resolve().parents[2] / "README.md"
 
@@ -216,10 +223,10 @@ async def _stale_node_b_campaigns_under_raft(cluster, stop_leader: bool) -> None
     with known_item_setup("item (p) setup (Raft)"):
         await cluster.start(*NODE_IDS)
         await steer_election(cluster, "node-c")
-        require(await cluster.command("node-c", "SET", "k", "old") == b"+OK", "SET k old refused")
+        require(await leader_write(cluster, "node-c", "SET", "k", "old") == b"+OK", "SET k old refused")
         await confirm_replication(cluster, "node-c", ("node-a", "node-b"), timeout=10)
         cluster.faults.block("node-c", "node-b", {"ReplicateWrite"})
-        reply = await cluster.command("node-c", "SET", "k", "new")
+        reply = await leader_write(cluster, "node-c", "SET", "k", "new")
         require(reply == b"+OK", f"SET k new (quorum: node-c + node-a) got {reply!r}")
     if stop_leader:
         await cluster.stop("node-c")

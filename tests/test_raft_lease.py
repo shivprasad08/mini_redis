@@ -28,7 +28,7 @@ from miniredis.election.raft_core import (
     VoteRequest,
 )
 from tests.test_config import load as load_config
-from tests.test_leader_recovery import NODE_IDS, _wait_until, cluster_factory, steer_election  # noqa: F401
+from tests.test_leader_recovery import NODE_IDS, _wait_until, cluster_factory, leader_write, steer_election  # noqa: F401
 from tests.test_raft import core, elect, raft_cluster, wait_for_leader  # noqa: F401, F811
 
 # ── the lease ───────────────────────────────────────────────────────────────
@@ -224,5 +224,7 @@ async def test_an_asymmetric_cut_does_not_depose_a_leader_the_majority_still_hea
     await asyncio.sleep(3.5)  # a negative check: past 2 T_min, node-c has campaigned
     assert cluster.primaries() == ["node-a"]
     assert {cluster.nodes[n].election.election_epoch for n in NODE_IDS} == {term}, "no term moved"
-    assert await cluster.command("node-a", "SET", "k", "v") == b"+OK", "quorum via node-b"
+    assert await leader_write(cluster, "node-a", "SET", "k", "v", followers=["node-b"]) == b"+OK", (
+        "quorum via node-b"
+    )
     assert cluster.max_concurrent_primaries == 1

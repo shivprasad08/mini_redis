@@ -20,7 +20,7 @@ from miniredis.election.election import PeerEndpoint
 from miniredis.links import LinkGuard
 from miniredis.replication.proto import replication_pb2
 from miniredis.snapshot import SnapshotManager, valid_snapshot_id
-from tests.test_leader_recovery import NODE_IDS, LocalCluster, _wait_until, steer_election
+from tests.test_leader_recovery import NODE_IDS, LocalCluster, _wait_until, leader_write, steer_election
 
 # ──────────────────────────────────────────────────────────────────────
 # Unit tests with a hand-driven transport
@@ -245,7 +245,7 @@ def assert_consistent_cut(result: dict) -> None:
 async def test_snapshot_of_healthy_cluster(snap_cluster) -> None:
     cluster = await snap_cluster()
     for i in range(5):
-        assert await cluster.command("node-a", "SET", f"k{i}", str(i)) == b"+OK"
+        assert await leader_write(cluster, "node-a", "SET", f"k{i}", str(i)) == b"+OK"
     await _wait_until(
         lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 5, "sync"
     )
@@ -279,7 +279,7 @@ async def test_in_flight_writes_are_recorded_as_channel_state(snap_cluster) -> N
     cluster = await snap_cluster(latency_ms={"node-a": 150})
     for i in range(3):
         assert (
-            await cluster.command("node-a", "SET", f"k{i}", str(i)) == b"+OK"
+            await leader_write(cluster, "node-a", "SET", f"k{i}", str(i)) == b"+OK"
         )  # async: acked before delivery
 
     result = await _snapshot(cluster, "node-c")
@@ -298,9 +298,9 @@ async def test_snapshots_during_concurrent_writes_are_consistent_cuts(snap_clust
     async def writer() -> int:
         i = 0
         while not stop.is_set():
-            assert await cluster.command("node-a", "SET", f"w{i % 7}", str(i)) == b"+OK"
+            assert await leader_write(cluster, "node-a", "SET", f"w{i % 7}", str(i)) == b"+OK"
             if i % 5 == 4:
-                await cluster.command("node-a", "DEL", f"w{(i + 3) % 7}")
+                await leader_write(cluster, "node-a", "DEL", f"w{(i + 3) % 7}")
             i += 1
         return i
 
@@ -322,7 +322,9 @@ async def test_fifo_links_keep_concurrent_writes_in_sequence(snap_cluster) -> No
     """Before FIFO links, concurrent fire-and-forget RPCs could arrive out of order and
     open replication gaps. Each link now delivers in sequence order."""
     cluster = await snap_cluster(latency_ms={"node-a": 10})
-    replies = await asyncio.gather(*(cluster.command("node-a", "SET", f"c{i}", str(i)) for i in range(40)))
+    replies = await asyncio.gather(
+        *(leader_write(cluster, "node-a", "SET", f"c{i}", str(i)) for i in range(40))
+    )
     assert all(r == b"+OK" for r in replies)
     await _wait_until(
         lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "sync"
@@ -378,7 +380,7 @@ async def test_snapshot_command_errors(snap_cluster) -> None:
 
 async def test_concurrent_snapshots_are_independent(snap_cluster) -> None:
     cluster = await snap_cluster()
-    assert await cluster.command("node-a", "SET", "k", "v") == b"+OK"
+    assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
     first, second = await asyncio.gather(_snapshot(cluster, "node-a"), _snapshot(cluster, "node-b"))
     assert first["snapshot_id"] != second["snapshot_id"]
     assert_consistent_cut(first)
