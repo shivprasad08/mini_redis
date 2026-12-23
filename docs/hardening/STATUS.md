@@ -92,6 +92,13 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 - Docs: README "P4 — Raft Leader Election", baseline_report (stress row, (b)/(h)/(p) fixed),
   flaky_tests (ring rows fixed, three P4 test races).
 
+Lease gap closed (da8a3f6): a write that waited for the commit lock while the leader's
+lease ended (before the next tick) was refused with "minority partition". The write gate's
+lease check now steps the leader down synchronously, so the write is refused with
+`-ERR node is not primary` before anything is applied; under Raft a closed gate always says
+"not primary", "minority partition" stays for Bully/Ring. Goldens unchanged (63/63).
+Containers on da8a3f6: 3.11, 3.12, 3.13 each 1798 passed, 4 skipped, 13 xfailed, 2 xpassed.
+
 PR #24 CI follow-up 2 (31d1270), CI run 51281636655: the 1,000-seed simulator test hit
 the 60 s timeout (ubuntu and windows py3.11; on Windows the timeout ended the process, so no
 FAILED line). It is now ten batches of 100 seeds: 15.5–16.0 s each at `--cpus=0.5` with
