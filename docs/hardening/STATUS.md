@@ -72,6 +72,8 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 
 - Stress (seeds 1–30, frozen tool 7c8848b): **0 violations, 0 inconclusive** (baseline 7/30).
 - Failover, 3-node in-process, median of 10: Raft **1.86 s**, Bully 3.75 s before P4.
+- Ring rejoin xfails: item (b) is fixed, but a second Ring race remains (2 of 60 with a data
+  dir), so both stay `xfail(strict=False)` with the reason updated. Ring is a lab mode.
 - Docs: README "P4 — Raft Leader Election", baseline_report (stress row, (b)/(h)/(p) fixed),
   flaky_tests (ring rows fixed, three P4 test races).
 
