@@ -25,7 +25,7 @@ class Allowed:
 RAFT = "Raft replaces this in P4/P5; splitting it first is churn"
 
 ALLOWLIST: dict[str, Allowed] = {
-    "replication/replicator.py": Allowed(1590, RAFT, "P4/P5 (Raft log replication)"),
+    "replication/replicator.py": Allowed(1190, RAFT, "P4/P5 (Raft log replication)"),
     "election/election.py": Allowed(698, RAFT, "P4/P5 (Raft leader election)"),
     "election/ring.py": Allowed(801, RAFT + " (lab-only ring election)", "P4/P5 (Raft leader election)"),
     "election/leadership.py": Allowed(698, RAFT, "P4/P5 (Raft leader election)"),

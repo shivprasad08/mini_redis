@@ -41,7 +41,7 @@ from miniredis.election.election import PeerEndpoint  # noqa: E402
 from miniredis.node import MiniRedisNode, NodeConfig  # noqa: E402
 from miniredis.peer_channel import open_peer_channel  # noqa: E402
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc  # noqa: E402
-from miniredis.replication.replicator import merkle_repair_from_primary, sync_state_from_primary  # noqa: E402
+from miniredis.replication.sync import merkle_repair_from_primary, sync_state_from_primary  # noqa: E402
 
 NODES = ("node-a", "node-b", "node-c")
 

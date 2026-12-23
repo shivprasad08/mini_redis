@@ -58,11 +58,8 @@ from miniredis.mutex.proto import mutex_pb2_grpc
 from miniredis.pubsub import PubSub
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2_grpc
-from miniredis.replication.replicator import (
-    ReplicaServicer,
-    merkle_repair_from_primary,
-    sync_state_from_primary,
-)
+from miniredis.replication.replicator import ReplicaServicer
+from miniredis.replication.sync import merkle_repair_from_primary, sync_state_from_primary
 from miniredis.shutdown import shutdown
 from miniredis.snapshot import SnapshotManager
 from miniredis.storage import Store

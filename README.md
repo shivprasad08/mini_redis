@@ -1044,7 +1044,7 @@ docker compose start node-b                     # transfers commit again
 
 ## Merkle-Tree Anti-Entropy Repair
 
-Implementation: [`src/miniredis/merkle.py`](src/miniredis/merkle.py) (the tree), `merkle_repair_from_primary` and the `Merkle*` RPCs in [`replication/replicator.py`](src/miniredis/replication/replicator.py) / [`replication.proto`](src/miniredis/replication/proto/replication.proto). Tests: [`tests/test_merkle.py`](tests/test_merkle.py).
+Implementation: [`src/miniredis/merkle.py`](src/miniredis/merkle.py) (the tree), `merkle_repair_from_primary` in [`replication/sync.py`](src/miniredis/replication/sync.py), the `Merkle*` RPCs in [`replication/replicator.py`](src/miniredis/replication/replicator.py) / [`replication.proto`](src/miniredis/replication/proto/replication.proto). Tests: [`tests/test_merkle.py`](tests/test_merkle.py).
 
 Instead of copying the whole keyspace, a lagging or divergent replica compares hash trees with the primary and transfers only the keys that differ (as in Cassandra/DynamoDB).
 

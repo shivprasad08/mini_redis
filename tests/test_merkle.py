@@ -289,7 +289,7 @@ async def test_keys_locked_by_an_undecided_transaction_are_not_changed(mcluster)
     assert b.txn.undecided_holder(b"key5") == "t-1", "...and the lock is untouched"
 
     b.store.set(b"key5", b"diverged")  # a locked key that differs is never changed by repair
-    from miniredis.replication.replicator import merkle_repair_from_primary
+    from miniredis.replication.sync import merkle_repair_from_primary
 
     result = await merkle_repair_from_primary(
         _primary_address(cluster),
