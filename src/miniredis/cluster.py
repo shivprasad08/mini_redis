@@ -55,6 +55,11 @@ class WriteAdmissionGate:
         return self._lease_check() if self._open and self._lease_check is not None else None
 
     @property
+    def leased(self) -> bool:
+        """True under Raft: the only algorithm that sets a lease check."""
+        return self._lease_check is not None
+
+    @property
     def can_serve_writes(self) -> bool:
         return self._open and self._lease_problem() is None
 

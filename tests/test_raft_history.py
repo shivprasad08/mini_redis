@@ -177,7 +177,7 @@ async def test_a_leader_that_sees_a_higher_term_steps_down_and_persists_it(
     node.election.observe_higher_epoch(term + 5)
     assert node.election.role == "replica" and not node.write_gate.can_serve_writes, "fenced at once"
     assert json.loads((tmp_path / leader / STATE_FILE).read_text())["term"] == term + 5
-    assert await cluster.command(leader, "SET", "k", "v") == b"-ERR minority partition, refusing writes"
+    assert await cluster.command(leader, "SET", "k", "v") == b"-ERR node is not primary"
     await wait_for_leader(cluster)
 
 
@@ -212,3 +212,13 @@ async def test_a_quorum_acknowledged_write_survives_the_leaders_failure(raft_clu
     assert new_leader == ahead
     await _wait_until(lambda: cluster.nodes[behind].store.get(b"k") == b"new", 10, "behind catches up")
     assert [await cluster.command(n, "GET", "k") for n in (behind, ahead)] == [b"new", b"new"]
+
+
+async def test_a_replica_of_a_healthy_cluster_refuses_writes_as_not_primary(raft_cluster) -> None:  # noqa: F811
+    """Not "minority partition": a replica's gate is closed only because it is a replica."""
+    cluster = raft_cluster()
+    await cluster.start(*NODE_IDS)
+    leader = await wait_for_leader(cluster)
+    for node in NODE_IDS:
+        if node != leader:
+            assert await cluster.command(node, "SET", "k", "v") == b"-ERR node is not primary"
