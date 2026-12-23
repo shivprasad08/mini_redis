@@ -67,11 +67,28 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 
 ## Next steps
 
-1. In progress, `fix/ledger-fsync-off-loop` (item (k)'s fsync part, pulled forward from P12):
-   ledger fsyncs on a dedicated thread, acknowledgements only after the fsync covering the
-   record; fail-stop on a failed fsync; the read-before-durable window documented and pinned
-   by a test. Before numbers below; after numbers when the fix lands.
+1. `fix/ledger-fsync-off-loop` (item (k)'s fsync part, pulled forward from P12) is ready to
+   push: 6cc2778 (probe, before numbers), 904dd66 (fix), docs. The user pushes and opens
+   the PR, and merges once every check passes.
 2. P5: Raft log replication (items (a), (j); quorum as the safe default).
+
+## Ledger fsync off the event loop: behaviour
+
+- Order: each record is written and flushed on the event loop, in commit order; the fsync
+  runs on the ledger's own thread and covers every record written before it started.
+- Acks: client replies, replica acks, PREPARE votes, 2PC decisions, checkpoints and repairs
+  wait for the fsync covering their record (`always`, `batch`). Under quorum, `+OK` means
+  the leader and a majority's replicas fsynced the write (`test_durability.py`).
+- Read-before-durable window (approved): a write is applied before its fsync returns. A read
+  can see a write that is not durable yet. On a single node and in async mode an OS crash or
+  power loss in that window loses it (its writer never got `+OK`); pinned by
+  `test_single_node_a_read_can_see_a_write_an_os_crash_would_lose`. Under quorum what a read
+  sees is already durable on a majority's replicas.
+- Fail-stop: a failed write or fsync fails waiting writes ("applied but not durable") and
+  halts the node until restart: every command except ROLE is refused with
+  `-ERR node halted: ledger failed (...); restart required`, a leader steps down, a halted
+  Raft node never campaigns. Restart replays the durable ledger; the node rejoins as a
+  replica (`test_a_failed_fsync_halts_the_leader_until_a_restart`).
 
 ## Ledger fsync off the event loop: measurements
 
@@ -99,6 +116,31 @@ throughput is not comparable across those two rows.
   stalled-leader and lease-expiry tests, the `leader_write` helper tests): 0 incidental.
 - Merkle repair test (`test_repair_command_fixes_corrupted_and_dropped_keys`) 20 times:
   20/20, 0 re-steers, 0 step-downs.
+After (904dd66): every ledger fsync runs on the ledger's thread; 0 ms of loop time.
+
+| Run | Loop time in ledger fsync | Fsync on the thread: p50 / p99 / max | Stalls >50/150/500 ms | Step-downs | Writes/s |
+|---|---|---|---|---|---|
+| Idle, 3 runs | 0 | 1.8–2.0 / 14–16 / 71–133 ms | 0 / 0 / 0 (max lag 5–11 ms) | 0 | 47–54 |
+| Under full-suite load, 3 runs | 0 | 1.3–1.5 / 8–10 / 28–151 ms | 0 / 0 / 0 (max lag 5–8 ms) | 0 | 73–91 |
+| `--slow-fsync-ms 100` | 0 | 105 / 337 / 393 ms | 6 / 0 / 0 (max lag 72 ms) | **0** (before: 5), term +0 | 7.1 (before: 2.1) |
+| `--slow-fsync-ms 300` | 0 | 305 / 374 / 395 ms | 0 / 0 / 0 (max lag 45 ms) | **0** (before: 12), term +0 | 3.1 (before: 0.7) |
+
+Each fsync is slower on the thread (p50 1.3–2.0 ms against 0.7 ms) because the three nodes'
+fsyncs now overlap on one disk instead of running one at a time on the loop. Steady
+throughput is unchanged: writes still serialize on the commit lock across the quorum round
+trip (item (f), P9), so concurrent writes rarely share an fsync (about 3 fsyncs per write
+before and after).
+
+- Full suite, 3 runs: 112, 107, 104 s (median 107 s; before 109 s); 1,812 passed each
+  (1,798 + 14 new). Step-downs 10 (the same 9 plus the new fail-stop test), re-steers 8:
+  0 incidental, as before.
+- Merkle repair test 20 times: 20/20, 0 re-steers, 0 step-downs (as before).
+- Mutation check: with the fsync run inline on the loop again, 10 of the new tests fail
+  (loop, order, ack, close, slow-fsync cluster test, quorum, single-node window, item (k));
+  without the fail-stop, the fail-stop test fails; with acks not waiting, 15 fail; with the
+  replica acking before its own fsync, the quorum test fails.
+- Goldens 63/63, files unchanged (the harness's fake ledger gained `failed = None`).
+
 - Raft state (term/vote) file, out of scope (stays on the loop): a save costs p50 2.0–2.3 ms,
   p99 3.9–24 ms, max 6–58 ms (200 saves, 8 runs); it happens only on term or vote changes
   (0 in the steady runs; 19 and 53 in the slow-disk runs, max 40 and 55 ms on the loop).
