@@ -65,18 +65,28 @@ may not move to an older epoch.
 
 Durability policies (``--fsync``)
 ──────────────────────────────────
-``always``   write + flush + fsync inside the append, before the mutation is
-             applied; the client/replication ack follows. Survives process and
-             OS crashes for every acknowledged write.
-``batch``    write + flush (to the OS) inside the append; a group-commit task
-             fsyncs at most every ``fsync_interval_ms`` (default 2 ms) and
-             acknowledgements wait for the fsync covering their record. Same
-             guarantee as ``always`` for acknowledged writes; reads may observe
-             a write before its fsync.
-``interval`` write + flush inside the append; fsync every ``fsync_interval_ms``
+Every append writes and flushes its record on the event loop, in commit order, so
+the file order is the commit order; the fsync runs on the ledger's own thread
+(``ledger_fsync.GroupCommit``), never on the event loop, and covers every record
+written before it started.
+
+``always``   the next fsync starts as soon as a record is written; client and
+             replication acknowledgements wait for the fsync covering their
+             record. Survives process and OS crashes for every acknowledged write.
+``batch``    the same, but the fsync waits ``fsync_interval_ms`` (default 2 ms)
+             first, so more records share it.
+``interval`` acknowledgements do not wait; fsync every ``fsync_interval_ms``
              (default 1000 ms) in the background; acks do not wait. Survives a
              process crash (data is in the OS page cache); an OS crash or power
              loss can lose up to one interval of acknowledged writes.
+
+Read-before-durable window: a write is applied as soon as its record is written,
+before the fsync returns; only its acknowledgement waits. A read can therefore see a
+write that is not durable yet, and an OS crash or power loss before the fsync loses
+it (its writer never got an acknowledgement). Under quorum writes the leader appends
+only after a majority of replicas acknowledged, each after its own fsync, so what a
+read sees there survives a leader crash. On a single node, and in async mode (which
+does not wait for replicas), a crash in the window loses a write a reader saw.
 
 Failure handling
 ────────────────
@@ -86,15 +96,16 @@ Failure handling
 * Any *complete* record that fails parsing, hash, link or ordering checks
   raises ``LedgerCorruptionError``: the node refuses to start (fail closed) and
   the file is left untouched for investigation.
-* A failed write or fsync marks the ledger failed; every later append raises,
-  so the node stops acknowledging writes instead of losing them silently.
+* A failed write or fsync marks the ledger failed (fail-stop): waiting writes get
+  "applied but not durable", every later append raises, and the node halts until
+  restart (``miniredis.fail_stop``): it refuses reads and writes, a leader steps
+  down. A restart replays what is on disk and the node catches up as a replica.
 * An OS-level lock on ``<data-dir>/LOCK`` prevents two processes from sharing
   one ledger.
 """
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import hashlib
 import json
@@ -102,10 +113,12 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from miniredis.ledger_fsync import GroupCommit
 from miniredis.mutex.protocol import FencingWatermarkError
 
 logger = logging.getLogger(__name__)
@@ -395,17 +408,11 @@ class WriteLedger:
         self.path = self.directory / LEDGER_FILE
         self.fsync_policy = fsync_policy
         interval = DEFAULT_INTERVAL_MS[fsync_policy] if fsync_interval_ms is None else fsync_interval_ms
-        self._interval_seconds = max(0, interval) / 1000.0
+        window = 0.0 if fsync_policy == "always" else max(0, interval) / 1000.0
+        self._commit = GroupCommit(str(self.path), window, fsync_policy != "interval", LedgerWriteError)
         self._state = ChainState()
         self._file: Any | None = None
         self._lock: _DirLock | None = None
-        self._written_offset = 0
-        self._durable_offset = 0
-        self._failure: str | None = None
-        self._dirty = asyncio.Event()
-        self._waiters: list[tuple[int, asyncio.Future[None]]] = []
-        self._flusher: asyncio.Task[None] | None = None
-        self._closing = False
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -432,7 +439,7 @@ class WriteLedger:
                 )
             self._state = state
             self._file = open(self.path, "ab")  # noqa: SIM115  # handle intentionally outlives this scope (closed in release()/close())
-            self._written_offset = self._durable_offset = self._file.tell()
+            self._commit.attach(self._file.fileno(), self._file.tell())
         except BaseException:
             self._lock.release()
             self._lock = None
@@ -449,29 +456,19 @@ class WriteLedger:
         return records
 
     async def start(self) -> None:
-        if self.fsync_policy != "always" and self._flusher is None:
-            self._flusher = asyncio.create_task(self._flush_loop())
+        self._commit.start()
+
+    def set_failure_listener(self, listener: Callable[[str], None]) -> None:
+        """*listener* runs once, on the event loop, when a write or fsync fails."""
+        self._commit.on_failure = listener
 
     async def close(self) -> None:
-        self._closing = True
-        if self._flusher is not None:
-            self._dirty.set()
-            self._flusher.cancel()
-            await asyncio.gather(self._flusher, return_exceptions=True)
-            self._flusher = None
-        if self._file is not None:
-            try:
-                if self._failure is None:
-                    self._file.flush()
-                    os.fsync(self._file.fileno())
-                    self._mark_durable(self._written_offset)
-            finally:
+        try:
+            await self._commit.close()  # waits for a running fsync: never close the file under it
+        finally:
+            if self._file is not None:
                 self._file.close()
                 self._file = None
-        for _, future in self._waiters:
-            if not future.done():
-                future.set_exception(LedgerWriteError("ledger closed"))
-        self._waiters.clear()
         if self._lock is not None:
             self._lock.release()
             self._lock = None
@@ -496,7 +493,12 @@ class WriteLedger:
 
     @property
     def failed(self) -> str | None:
-        return self._failure
+        return self._commit.failure
+
+    @property
+    def durable_offset(self) -> int:
+        """Every byte of the file before this offset has been fsynced."""
+        return self._commit.durable
 
     def head(self) -> dict[str, Any]:
         return {
@@ -616,10 +618,10 @@ class WriteLedger:
         return self._append(payload)
 
     def _append(self, payload: dict[str, Any]) -> LedgerRecord:
-        """Validate, write and (policy permitting) fsync one record. Synchronous on purpose:
-        callers append and apply the mutation with no await in between."""
-        if self._failure is not None:
-            raise LedgerWriteError(f"ledger unavailable after earlier failure: {self._failure}")
+        """Validate, write and flush one record; its fsync follows on the ledger's thread.
+        Synchronous on purpose: callers append and apply with no await in between."""
+        if self._commit.failure is not None:
+            raise LedgerWriteError(f"ledger unavailable after earlier failure: {self._commit.failure}")
         if self._file is None:
             raise LedgerWriteError("ledger is not open")
         digest = record_hash(payload)
@@ -633,65 +635,17 @@ class WriteLedger:
         try:
             self._file.write(line)
             self._file.flush()
-            if self.fsync_policy == "always":
-                os.fsync(self._file.fileno())
         except OSError as exc:
-            self._failure = f"{type(exc).__name__}: {exc}"
-            logger.error("Ledger %s write failed; refusing further writes: %s", self.path, exc)
-            raise LedgerWriteError(self._failure) from exc
+            self._commit.fail(f"write failed: {type(exc).__name__}: {exc}")
+            raise LedgerWriteError(self._commit.failure) from exc
         self._state = trial
-        self._written_offset += len(line)
-        if self.fsync_policy == "always":
-            self._durable_offset = self._written_offset
-        else:
-            self._dirty.set()
-        return LedgerRecord(payload, digest, self._written_offset)
+        end = self._commit.written + len(line)
+        self._commit.wrote(end)
+        return LedgerRecord(payload, digest, end)
 
     async def wait_durable(self, record: LedgerRecord) -> None:
-        """Return once *record* satisfies the policy's acknowledgement rule."""
-        if self.fsync_policy != "batch" or record.end_offset <= self._durable_offset:
-            if self._failure is not None and record.end_offset > self._durable_offset:
-                raise LedgerWriteError(self._failure)
-            return
-        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._waiters.append((record.end_offset, future))
-        self._dirty.set()
-        await future
-
-    def _mark_durable(self, offset: int) -> None:
-        self._durable_offset = max(self._durable_offset, offset)
-        remaining = []
-        for end, future in self._waiters:
-            if end <= self._durable_offset:
-                if not future.done():
-                    future.set_result(None)
-            else:
-                remaining.append((end, future))
-        self._waiters = remaining
-
-    async def _flush_loop(self) -> None:
-        loop = asyncio.get_running_loop()
-        while not self._closing:
-            await self._dirty.wait()
-            self._dirty.clear()
-            if self._interval_seconds:
-                await asyncio.sleep(self._interval_seconds)  # group-commit window
-            if self._file is None or self._failure is not None:
-                continue
-            target = self._written_offset
-            if target <= self._durable_offset:
-                continue
-            try:
-                await loop.run_in_executor(None, os.fsync, self._file.fileno())
-            except OSError as exc:
-                self._failure = f"fsync failed: {exc}"
-                logger.error("Ledger %s fsync failed; refusing further writes: %s", self.path, exc)
-                for _, future in self._waiters:
-                    if not future.done():
-                        future.set_exception(LedgerWriteError(self._failure))
-                self._waiters.clear()
-                continue
-            self._mark_durable(target)
+        """Return once *record* meets the policy's acknowledgement rule (raises if it cannot)."""
+        await self._commit.wait(record.end_offset)
 
     # ── verification ─────────────────────────────────────────────────
 

@@ -1,10 +1,9 @@
 """
 Node assembly and lifecycle for one mini-redis process.
 
-``MiniRedisNode`` wires the store, dispatcher, gRPC services, election,
-majority monitor and leadership reconciler together. ``server.main`` builds
-one from CLI flags; tests build several in-process on dynamic ports to
-exercise the real startup, failover and rejoin paths.
+``MiniRedisNode`` wires the store, dispatcher, gRPC services, election, majority monitor and
+leadership reconciler together. ``server.main`` builds one from CLI flags; tests build several
+in-process on dynamic ports to exercise the real startup, failover and rejoin paths.
 
 Startup lifecycle
 ─────────────────
@@ -17,10 +16,10 @@ Startup lifecycle
    reachable + no established epoch anywhere), or waits.
 4. The reconciler then keeps re-confirming leadership in the background.
 
-With ``data_dir`` set (M20), the node first opens and verifies its ledger and
-replays it into the store and progress tracker — before any server starts —
-so the state it advertises to peers is the recovered one. A corrupted ledger
-raises ``LedgerCorruptionError`` and the node does not start.
+With ``data_dir`` set (M20), the node first opens and verifies its ledger and replays it into
+the store and progress tracker, before any server starts, so the state it advertises to peers
+is the recovered one. A corrupted ledger raises ``LedgerCorruptionError`` and the node does not
+start; a ledger that fails while running halts the node until restart (``miniredis.fail_stop``).
 """
 
 from __future__ import annotations
@@ -33,7 +32,7 @@ from typing import Any
 
 import grpc
 
-from miniredis import lab_mode
+from miniredis import fail_stop, lab_mode
 from miniredis.cluster import ClusterMajorityMonitor, WriteAdmissionGate
 from miniredis.config import NodeConfig
 from miniredis.dispatcher import Dispatcher, pubsub_message_framer
@@ -209,6 +208,7 @@ class MiniRedisNode:
         election.attach_state_syncer(self._sync_from)
         election.attach_links(self.links)
         self.dispatcher.set_ledger(self.ledger)
+        fail_stop.install(self)
 
         self.dispatcher.set_disabled_commands(lab_mode.disabled_commands(config))
         self.snapshots: SnapshotManager | None = None

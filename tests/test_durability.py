@@ -1,0 +1,164 @@
+"""Ledger fsyncs off the event loop, in a running cluster (item (k)).
+
+* A slow fsync no longer stalls the shared event loop, so the leader keeps its lease.
+* Quorum: a client's ``+OK`` means a majority (the leader and enough replicas) has
+  fsynced the write; the leader's and each replica's fsync are both waited for.
+* Single node (and async mode): a read can see a write whose fsync has not finished;
+  an OS crash in that window loses it (pinned here, documented in the ledger).
+* Fail-stop: a failed fsync halts the node until restart; another node takes over and
+  the restarted node replays only what was durable, then catches up as a replica.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+
+from miniredis import ledger as ledger_module
+from miniredis.ledger import verify_file
+from tests.test_leader_recovery import _free_ports, _wait_until, leader_write
+from tests.test_ledger_fsync import GatedFsync
+from tests.test_persistence import _cmd, _single_node, pcluster  # noqa: F401
+
+HALTED = b"-ERR node halted: ledger failed"
+
+
+def _gate(node) -> GatedFsync:
+    fsync = GatedFsync()
+    fsync.ledger = node.ledger
+    node.ledger._commit.fsync = fsync
+    return fsync
+
+
+async def test_slow_fsyncs_do_not_stall_the_loop_or_cost_the_leader_its_lease(pcluster) -> None:  # noqa: F811
+    cluster = await pcluster(write_mode="quorum")
+    term = cluster.nodes["node-a"].election.election_epoch
+
+    def slow(fd: int) -> None:
+        time.sleep(0.4)  # three of these in a row would outlast the 1 s lease
+        ledger_module.os.fsync(fd)
+
+    for node in cluster.nodes.values():
+        node.ledger._commit.fsync = slow
+    lags: list[float] = []
+    stop = asyncio.Event()
+
+    async def monitor() -> None:
+        while not stop.is_set():
+            started = time.perf_counter()
+            await asyncio.sleep(0.01)
+            lags.append(time.perf_counter() - started - 0.01)
+
+    watcher = asyncio.create_task(monitor())
+    try:
+        for i in range(3):
+            assert await cluster.command("node-a", "SET", f"k{i}", "v", timeout=10) == b"+OK"
+    finally:
+        stop.set()
+        await watcher
+    assert max(lags) < 0.2, f"the event loop stalled for {max(lags):.3f} s"
+    assert cluster.primaries() == ["node-a"], "the leader kept its lease"
+    assert cluster.nodes["node-a"].election.election_epoch == term, "no new election"
+
+
+async def test_quorum_ok_means_the_leader_and_a_replica_fsynced_the_write(pcluster) -> None:  # noqa: F811
+    cluster = await pcluster(write_mode="quorum")
+    replicas = {n: _gate(cluster.nodes[n]) for n in ("node-b", "node-c")}
+    write = asyncio.ensure_future(cluster.command("node-a", "SET", "k", "1", timeout=10))
+    await _wait_until(lambda: all(f.entered.is_set() for f in replicas.values()), 5, "replica fsyncs start")
+    await asyncio.sleep(0.2)
+    assert not write.done(), "no +OK while no replica has fsynced the write"
+    replicas["node-b"].gate.set()
+    assert await asyncio.wait_for(write, 5) == b"+OK"
+    b, c = cluster.nodes["node-b"].ledger._commit, cluster.nodes["node-c"].ledger._commit
+    assert b.durable == b.written, "node-b fsynced it before its ack"
+    assert c.durable < c.written, "node-c has not: one replica plus the leader is the majority"
+    replicas["node-c"].gate.set()
+
+    # The leader's own fsync is waited for too, even with every replica durable.
+    for name in replicas:
+        cluster.nodes[name].ledger._commit.fsync = ledger_module.os.fsync
+    leader = _gate(cluster.nodes["node-a"])
+    write = asyncio.ensure_future(cluster.command("node-a", "SET", "k", "2", timeout=10))
+    await _wait_until(leader.entered.is_set, 5, "the leader's fsync starts")
+    await asyncio.sleep(0.2)
+    assert not write.done(), "no +OK before the leader's own fsync returns"
+    leader.gate.set()
+    assert await asyncio.wait_for(write, 5) == b"+OK"
+
+
+async def test_single_node_a_read_can_see_a_write_an_os_crash_would_lose(tmp_path: Path) -> None:
+    """Characterization (documented): applied before durable. On a single node (and in
+    async mode) a read may return a write whose fsync has not finished; an OS crash
+    before the fsync loses it. Its writer never got +OK for it."""
+    port, grpc_port = _free_ports(2)
+    node = await _single_node(tmp_path, port, grpc_port)
+    try:
+        assert await _cmd(port, "SET", "k", "old") == b"+OK"
+        durable = node.ledger.durable_offset
+        fsync = _gate(node)
+        write = asyncio.ensure_future(_cmd(port, "SET", "k", "new"))
+        await _wait_until(fsync.entered.is_set, 5, "the fsync for SET k new starts")
+        assert await _cmd(port, "GET", "k") == b"new", "the read sees the write before its fsync"
+        assert not write.done(), "the writer has no +OK yet"
+        # What an OS crash right now leaves on disk: only the fsynced bytes.
+        crashed = tmp_path / "crashed"
+        (crashed / "solo").mkdir(parents=True)
+        on_disk = (tmp_path / "solo" / "ledger.jsonl").read_bytes()
+        (crashed / "solo" / "ledger.jsonl").write_bytes(on_disk[:durable])
+        fsync.gate.set()
+        assert await write == b"+OK"
+    finally:
+        await node.stop()
+    port, grpc_port = _free_ports(2)
+    after_crash = await _single_node(crashed, port, grpc_port)
+    try:
+        assert await _cmd(port, "GET", "k") == b"old", "the write the read saw is gone"
+    finally:
+        await after_crash.stop()
+
+
+async def test_a_failed_fsync_halts_the_leader_until_a_restart(pcluster) -> None:  # noqa: F811
+    cluster = await pcluster(write_mode="quorum")
+    assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
+    leader = cluster.nodes["node-a"]
+    records, durable = leader.ledger.record_count, leader.ledger.durable_offset
+    fsync = _gate(leader)
+    fsync.error = OSError(5, "I/O error")
+    fsync.gate.set()
+
+    reply = await cluster.command("node-a", "SET", "lost", "x")
+    assert reply.startswith(b"-ERR write applied but not durable"), reply
+    assert (await cluster.command("node-a", "GET", "before")).startswith(HALTED), "reads are refused"
+    assert (await cluster.command("node-a", "SET", "after", "y")).startswith(HALTED), "writes are refused"
+    assert leader.election.role == "replica", "the leader stepped down"
+
+    def other_leader() -> str | None:
+        leaders = cluster.primaries()
+        return leaders[0] if len(leaders) == 1 and leaders[0] != "node-a" else None
+
+    await _wait_until(lambda: other_leader() is not None, 20, "another node takes over")
+    deadline = time.monotonic() + 20
+    while (reply := await cluster.command(other_leader() or "node-b", "SET", "after", "y")) != b"+OK":
+        assert time.monotonic() < deadline, reply
+        await asyncio.sleep(0.1)
+    assert (await cluster.command("node-a", "GET", "after")).startswith(HALTED), "still halted"
+    assert leader.election.role == "replica" and leader.election.core.halted, "it never campaigns again"
+
+    # Restart. The OS may have dropped the unsynced pages: keep only the durable bytes.
+    path = cluster.ledger_path("node-a")
+    await cluster.stop("node-a")
+    path.write_bytes(path.read_bytes()[:durable])
+    assert verify_file(path).records == records, "the restart replays only the durable records"
+    await cluster.start("node-a")
+    restarted = cluster.nodes["node-a"]
+    await _wait_until(
+        lambda: (lead := other_leader()) is not None and cluster.in_sync("node-a", lead),
+        20,
+        "node-a rejoins as a replica of the new leader",
+    )
+    assert restarted.election.role == "replica"
+    assert [restarted.store.get(k) for k in (b"before", b"lost", b"after")] == [b"1", b"x", b"y"], (
+        "caught up from the leader, including the write its own failed fsync left uncertain"
+    )

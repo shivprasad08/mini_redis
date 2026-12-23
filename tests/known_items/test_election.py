@@ -155,10 +155,10 @@ def _only_when(flag: list[bool]) -> Callable[[str, str], bool]:
     return lambda _rpc, _target: flag[0]
 
 
-async def test_k_characterize_a_slow_fsync_stalls_every_node_on_the_loop(tmp_path, monkeypatch) -> None:
-    """The ledger fsyncs synchronously on the event loop (fsync_policy "always", the
-    default; ledger.py:637). One fsync slower than the probe timeout delays every
-    coroutine on the loop, including the other in-process nodes' heartbeat probes."""
+async def test_k_a_slow_fsync_no_longer_stalls_the_loop(tmp_path, monkeypatch) -> None:
+    """Item (k), fsync part, fixed: the ledger fsyncs on its own thread (``ledger_fsync``),
+    so a slow fsync delays only the acknowledgement of the records it covers, not the
+    other in-process nodes' heartbeats. (It used to run inline in the append.)"""
     from miniredis import ledger as ledger_module
 
     real_fsync = ledger_module.os.fsync
@@ -169,6 +169,7 @@ async def test_k_characterize_a_slow_fsync_stalls_every_node_on_the_loop(tmp_pat
 
     ledger = ledger_module.WriteLedger(tmp_path, fsync_policy="always")
     ledger.open()
+    await ledger.start()
     monkeypatch.setattr(ledger_module.os, "fsync", slow_fsync)
     loop = asyncio.get_running_loop()
 
@@ -179,8 +180,11 @@ async def test_k_characterize_a_slow_fsync_stalls_every_node_on_the_loop(tmp_pat
 
     task = asyncio.create_task(probe())
     await asyncio.sleep(0)  # the probe is waiting on its timer
-    ledger.append_op(epoch=1, seq=1, op="SET", key=b"k", value=b"v")
-    assert await task >= 0.5, "the probe's 10 ms wait lasted as long as the fsync"
+    started = loop.time()
+    record = ledger.append_op(epoch=1, seq=1, op="SET", key=b"k", value=b"v")
+    assert await task < 0.3, "the probe's 10 ms wait does not last as long as the fsync"
+    await ledger.wait_durable(record)
+    assert loop.time() - started >= 0.5, "the acknowledgement still waits for the fsync"
     monkeypatch.setattr(ledger_module.os, "fsync", real_fsync)
     await ledger.close()
 

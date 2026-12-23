@@ -249,12 +249,14 @@ def fsync_calls(monkeypatch):
     return calls
 
 
-async def test_always_policy_fsyncs_before_append_returns(tmp_path: Path, fsync_calls) -> None:
+async def test_always_policy_acks_after_the_fsync_on_the_ledger_thread(tmp_path: Path, fsync_calls) -> None:
     ledger = await _open(tmp_path, "always")
     before = len(fsync_calls)
     record = ledger.append_op(epoch=1, seq=1, op="SET", key=b"k", value=b"v")
-    assert len(fsync_calls) == before + 1, "the record is fsynced inside the append"
-    await asyncio.wait_for(ledger.wait_durable(record), 0.01)  # nothing left to wait for
+    assert len(fsync_calls) == before, "the append does not fsync on the event loop"
+    assert (tmp_path / "ledger.jsonl").read_bytes().endswith(b"\n"), "but the record is already written"
+    await asyncio.wait_for(ledger.wait_durable(record), 2)
+    assert len(fsync_calls) == before + 1 and ledger.durable_offset == record.end_offset
     await ledger.close()
 
 
@@ -293,8 +295,9 @@ async def test_fsync_failure_fails_closed(tmp_path: Path, monkeypatch) -> None:
         raise OSError(5, "I/O error")
 
     monkeypatch.setattr(ledger_module.os, "fsync", broken)
-    with pytest.raises(LedgerWriteError):
-        ledger.append_op(epoch=1, seq=1, op="SET", key=b"k", value=b"v")
+    record = ledger.append_op(epoch=1, seq=1, op="SET", key=b"k", value=b"v")  # written, not durable
+    with pytest.raises(LedgerWriteError, match="fsync failed"):
+        await asyncio.wait_for(ledger.wait_durable(record), 2)
     monkeypatch.undo()
     with pytest.raises(LedgerWriteError, match="earlier failure"):
         ledger.append_op(epoch=1, seq=1, op="SET", key=b"k", value=b"v")

@@ -89,6 +89,7 @@ class FakeRecord:
 class FakeLedger:
     def __init__(self, mode: str) -> None:
         self.mode = mode
+        self.failed: str | None = None  # the write path refuses up front once a real ledger failed
 
     def next_local_sequence(self, epoch: int) -> int:
         return 1

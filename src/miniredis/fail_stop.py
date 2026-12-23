@@ -1,0 +1,50 @@
+"""Fail-stop on a ledger failure: the node halts until it is restarted.
+
+Once the ledger cannot make a write durable (a failed fsync or write), what is on
+disk is uncertain: the OS may have dropped the unsynced pages. So the node stops
+serving at once instead of guessing:
+
+* every later client command is refused with ``-ERR node halted: ...``, reads too
+  (the node's state may include writes that will not survive), ROLE excepted;
+* writes are disabled and the write path refuses before replicating anything;
+* a leader steps down, and under Raft the node never campaigns again, so another
+  node takes over; it still votes and answers heartbeats. (Bully and Ring, the lab
+  modes, step down but may elect the node again.)
+
+Recovery is only by restart: the node replays its ledger (what is on disk) and
+rejoins as a replica, catching up from the leader.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+HALTED = "ERR node halted: ledger failed ({reason}); restart required"
+
+
+def install(node: Any) -> None:
+    """Halt *node* when its ledger fails (nothing to do without a data directory)."""
+    if node.ledger is not None:
+        node.ledger.set_failure_listener(lambda reason: halt(node, reason))
+
+
+def halt(node: Any, reason: str) -> None:
+    """Synchronous: no command is served and nothing is replicated after this returns."""
+    if node.dispatcher.halted is not None:
+        return
+    logger.error("Node %s halting until restart: ledger failed: %s", node.node_id, reason)
+    node.dispatcher.halt(HALTED.format(reason=reason))
+    node.dispatcher.set_writes_enabled(False)
+    election = node.election
+    core = getattr(election, "core", None)
+    if core is not None and hasattr(core, "halt"):
+        core.halt(time.monotonic(), f"ledger failed: {reason}")  # Raft: never campaign again
+    # The rest of stepping down (closing the replicator, following the new leader) awaits.
+    node.fail_stop_task = asyncio.get_running_loop().create_task(
+        election.step_down(f"ledger failed: {reason}")
+    )

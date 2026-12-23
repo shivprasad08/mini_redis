@@ -30,7 +30,7 @@ ALLOWLIST: dict[str, Allowed] = {
     "election/ring.py": Allowed(801, RAFT + " (lab-only ring election)", "P4/P5 (Raft leader election)"),
     "election/leadership.py": Allowed(698, RAFT, "P4/P5 (Raft leader election)"),
     "ledger.py": Allowed(
-        784, "owns the on-disk ledger format; moving code is risk with no gain", "none planned"
+        738, "owns the on-disk ledger format; moving code is risk with no gain", "none planned"
     ),
     "node.py": Allowed(781, "the composition root that wires every subsystem", "none planned"),
     "snapshot.py": Allowed(
