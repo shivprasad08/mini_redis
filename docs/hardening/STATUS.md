@@ -88,6 +88,18 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 - Docs: README "P4 — Raft Leader Election", baseline_report (stress row, (b)/(h)/(p) fixed),
   flaky_tests (ring rows fixed, three P4 test races).
 
+PR #24 CI follow-up (3f51288): `test_fast_restart_before_failure_detection` timed out on
+macos py3.12 and windows py3.13. Not a Raft bug: node-a restarts with its data dir and may
+win term 2 (node-a won 6 of 50 under load), but the test waited for a leader other than
+node-a. Now parametrized (data kept: any leader of a newer term; write log lost: never
+node-a) with the deadline 3 * (T_min + T_max) + 1.5 s from the config; 50/50 under suite
+load, 30/30 with `--cpus=0.5`. Added a RaftCore restart test, the simulator's end-of-run
+liveness check and fast-restart scenario (with two mutation tests). Stress re-run on
+3f51288 (seeds 1–30, tool unchanged): 30 linearizable, 0 violations, 0 inconclusive,
+0 errors; leadership moved in 29 of 30 (seed 30 kept one primary);
+`artifacts/stress/20261223-131433`. Local suite: 1782 passed, 4 skipped, 13 xfailed,
+2 xpassed.
+
 Pre-push checks (on e8c7189, after the replica refusal fix):
 
 - Full suite in containers: 3.11, 3.12, 3.13 each 1774 passed, 4 skipped, 13 xfailed,
