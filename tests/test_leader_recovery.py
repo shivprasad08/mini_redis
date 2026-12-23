@@ -648,7 +648,7 @@ async def test_isolated_configured_primary_never_self_promotes(cluster_factory) 
             "async",
             marks=pytest.mark.xfail(
                 strict=False,
-                reason="flaky ~3% (2 of 60 with a data dir, P4): the restarted node sometimes runs "
+                reason="item (r), flaky ~3% (2 of 60 with a data dir, P4): the restarted node sometimes runs "
                 "its own ring election and ends one epoch above the failover epoch; not item (b), "
                 "which is fixed. Ring is a lab mode",
             ),
@@ -659,7 +659,7 @@ async def test_isolated_configured_primary_never_self_promotes(cluster_factory) 
             "quorum",
             marks=pytest.mark.xfail(
                 strict=False,
-                reason="flaky ~3% (2 of 60 with a data dir, P4): the restarted node sometimes runs "
+                reason="item (r), flaky ~3% (2 of 60 with a data dir, P4): the restarted node sometimes runs "
                 "its own ring election and ends one epoch above the failover epoch; not item (b), "
                 "which is fixed. Ring is a lab mode",
             ),
