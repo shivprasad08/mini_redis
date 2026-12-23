@@ -1,18 +1,20 @@
 """
 Verify safe failover and old-primary rejoin on a Docker Compose cluster.
 
-For each election algorithm (bully and ring by default) the script:
+For each election algorithm (raft, bully and ring by default) the script:
   1. builds and starts a throwaway Compose project (own container names,
      host ports, network and images) from docker-compose.yml
-  2. checks node-a is the single primary and node-b/node-c follow it
-  3. writes data through node-a and confirms it on both replicas
-  4. stops node-a and waits (bounded polling) for a majority failover to node-c
-  5. writes through node-c and confirms it on node-b
-  6. starts node-a again (same container, i.e. the newly built image)
-  7. waits until node-a catches up: STALENESS on node-c reports every node
-     IN_SYNC with the same epoch, sequence and history digest
-  8. confirms node-a is still a replica and refuses writes, node-c keeps
-     leadership in the same epoch, and replication to node-a resumes
+  2. waits for a single primary (node-a under Bully/Ring; usually under Raft)
+     and checks the other two follow it
+  3. writes data through it and confirms it on both replicas
+  4. stops it and waits (bounded polling) for a majority failover (node-c
+     under Bully/Ring, node-b or node-c under Raft)
+  5. writes through the new leader and confirms it on the third node
+  6. starts the old primary again (same container, i.e. the newly built image)
+  7. waits until it catches up: STALENESS on the new leader reports every
+     node IN_SYNC with the same epoch, sequence and history digest
+  8. confirms the old primary is still a replica and refuses writes, the new
+     leader keeps leadership in the same epoch, and replication resumes
   9. samples all three nodes continuously during failover and rejoin and
      fails if two nodes ever answer as primary at the same time
  10. takes a SNAPSHOT, VERIFYs every ledger, then stops and starts all three
@@ -292,7 +294,9 @@ def scenario(cluster: Cluster, up: bool) -> None:
     print(f"     images: {images}")
 
     wait_for("all containers healthy", lambda: all(cluster.health().get(n) == "healthy" for n in NODES), 120)
-    wait_for("node-a is the single primary", lambda: cluster.primaries() == ["node-a"], 60)
+    # Bully and Ring elect node-a (configured primary); Raft usually does (it times out first).
+    first = wait_for("one primary", lambda: (p := cluster.primaries()) and len(p) == 1 and p, 60)[0]
+    replicas = tuple(n for n in NODES if n != first)
     gateway_port = cluster.env.get("GATEWAY_PORT")
     if gateway_port:  # M25 gateway (throwaway projects publish it on a free port)
         import urllib.request
@@ -304,80 +308,78 @@ def scenario(cluster: Cluster, up: bool) -> None:
                 return json.loads(resp.read())
 
         wait_for(
-            "gateway /status reports node-a as primary", lambda: gateway_status()["primary"] == "node-a", 60
+            f"gateway /status reports {first} as primary", lambda: gateway_status()["primary"] == first, 60
         )
         put = urllib.request.Request(base + "/kv/verify:http", data=b'{"value": "ok"}', method="PUT")
         with urllib.request.urlopen(put, timeout=10) as resp:
             expect(resp.status == 200, "gateway PUT /kv/verify:http -> 200")
         with urllib.request.urlopen(base + "/kv/verify:http", timeout=10) as resp:
             expect(json.loads(resp.read())["value"] == "ok", "gateway GET returns the stored value")
-    wait_for(
-        "node-b and node-c follow node-a (IN_SYNC)",
-        lambda: all_in_sync(cluster, "node-a", ("node-b", "node-c")),
-        30,
-    )
+    wait_for(f"{replicas} follow {first} (IN_SYNC)", lambda: all_in_sync(cluster, first, replicas), 30)
 
-    expect(cluster.command("node-a", "SET", "verify:boot", "1") == "+OK", "write accepted by node-a")
+    expect(cluster.command(first, "SET", "verify:boot", "1") == "+OK", f"write accepted by {first}")
     wait_for(
-        "write visible on node-b and node-c",
-        lambda: all(cluster.command(n, "GET", "verify:boot") == "1" for n in ("node-b", "node-c")),
+        "write visible on the replicas",
+        lambda: all(cluster.command(n, "GET", "verify:boot") == "1" for n in replicas),
         30,
     )
-    boot = wait_for(
-        "replicas IN_SYNC after the write", lambda: all_in_sync(cluster, "node-a", ("node-b", "node-c")), 30
-    )
+    boot = wait_for("replicas IN_SYNC after the write", lambda: all_in_sync(cluster, first, replicas), 30)
     boot_epoch = boot["primary_epoch"]
 
     with PrimarySampler(cluster) as sampler:
-        cluster.docker("stop", "node-a")
-        wait_for(
-            "majority failover: node-c is the single primary", lambda: cluster.primaries() == ["node-c"], 60
-        )
+        cluster.docker("stop", first)
+        leader = wait_for(
+            "majority failover: one new primary",
+            lambda: (p := cluster.primaries()) and len(p) == 1 and p[0] != first and p,
+            60,
+        )[0]
+        other = next(n for n in replicas if n != leader)
         expect(
-            cluster.command("node-c", "SET", "verify:after", "failover") == "+OK", "write accepted by node-c"
+            cluster.command(leader, "SET", "verify:after", "failover") == "+OK", f"write accepted by {leader}"
         )
         wait_for(
-            "post-failover write on node-b",
-            lambda: cluster.command("node-b", "GET", "verify:after") == "failover",
+            f"post-failover write on {other}",
+            lambda: cluster.command(other, "GET", "verify:after") == "failover",
             30,
         )
         report = wait_for(
-            "node-b IN_SYNC with node-c", lambda: all_in_sync(cluster, "node-c", ("node-b",)), 30
+            f"{other} IN_SYNC with {leader}", lambda: all_in_sync(cluster, leader, (other,)), 30
         )
         failover_epoch = report["primary_epoch"]
         expect(failover_epoch > boot_epoch, f"failover epoch {failover_epoch} > bootstrap epoch {boot_epoch}")
 
-        cluster.docker("start", "node-a")
+        cluster.docker("start", first)
         expect(
-            cluster.image_ids().get("node-a") == images.get("node-a"),
-            "restarted node-a runs the newly built image",
+            cluster.image_ids().get(first) == images.get(first),
+            f"restarted {first} runs the newly built image",
         )
         report = wait_for(
-            "node-a catches up: node-a and node-b IN_SYNC with node-c (epoch, sequence, digest)",
-            lambda: all_in_sync(cluster, "node-c", ("node-a", "node-b")),
+            f"{first} catches up: {first} and {other} IN_SYNC with {leader} (epoch, sequence, digest)",
+            lambda: all_in_sync(cluster, leader, (first, other)),
             90,
         )
-        expect(cluster.primaries() == ["node-c"], "node-c is still the only primary")
-        expect(report["primary_epoch"] == failover_epoch, "node-c kept leadership in the same epoch")
+        expect(cluster.primaries() == [leader], f"{leader} is still the only primary")
+        expect(report["primary_epoch"] == failover_epoch, f"{leader} kept leadership in the same epoch")
         expect(
-            cluster.command("node-a", "GET", "verify:after") == "failover",
-            "node-a has the post-failover write",
+            cluster.command(first, "GET", "verify:after") == "failover",
+            f"{first} has the post-failover write",
         )
-        expect(cluster.command("node-a", "GET", "verify:boot") == "1", "node-a has the pre-failover write")
-        rejected = cluster.command("node-a", "SET", "verify:after", "conflict")
-        expect(rejected.startswith("-"), f"node-a refuses writes ({rejected})")
-        expect(cluster.command("node-c", "GET", "verify:after") == "failover", "leader data unchanged")
+        expect(cluster.command(first, "GET", "verify:boot") == "1", f"{first} has the pre-failover write")
+        rejected = cluster.command(first, "SET", "verify:after", "conflict")
+        expect(rejected.startswith("-"), f"{first} refuses writes ({rejected})")
+        expect(cluster.command(leader, "GET", "verify:after") == "failover", "leader data unchanged")
 
         expect(
-            cluster.command("node-c", "SET", "verify:resumed", "yes") == "+OK", "new write accepted by node-c"
+            cluster.command(leader, "SET", "verify:resumed", "yes") == "+OK",
+            f"new write accepted by {leader}",
         )
         wait_for(
-            "replication resumes to node-a and node-b",
-            lambda: all(cluster.command(n, "GET", "verify:resumed") == "yes" for n in ("node-a", "node-b")),
+            f"replication resumes to {first} and {other}",
+            lambda: all(cluster.command(n, "GET", "verify:resumed") == "yes" for n in (first, other)),
             30,
         )
         report = wait_for(
-            "all nodes IN_SYNC with node-c", lambda: all_in_sync(cluster, "node-c", ("node-a", "node-b")), 30
+            f"all nodes IN_SYNC with {leader}", lambda: all_in_sync(cluster, leader, (first, other)), 30
         )
 
     expect(
@@ -390,7 +392,7 @@ def scenario(cluster: Cluster, up: bool) -> None:
     )
     wait_for("all containers healthy", lambda: all(cluster.health().get(n) == "healthy" for n in NODES), 60)
 
-    print("\nFinal STALENESS report from node-c:")
+    print(f"\nFinal STALENESS report from {leader}:")
     print(json.dumps(report, indent=2))
 
     # -- M17 / M20 ---------------------------------------------------
@@ -436,7 +438,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--algorithms", default="bully,ring", help="comma-separated: bully,ring")
+    parser.add_argument("--algorithms", default="raft,bully,ring", help="comma-separated: raft,bully,ring")
     parser.add_argument("--project-prefix", default="mrverify", help="prefix for throwaway Compose projects")
     parser.add_argument(
         "--ports", default=None, help="host ports for node-a,node-b,node-c (default: free ports)"
@@ -450,8 +452,8 @@ def main() -> int:
     args = parser.parse_args()
 
     algorithms = [a.strip() for a in args.algorithms.split(",") if a.strip()]
-    if any(a not in ("bully", "ring") for a in algorithms):
-        raise SystemExit("--algorithms accepts bully and/or ring")
+    if any(a not in ("raft", "bully", "ring") for a in algorithms):
+        raise SystemExit("--algorithms accepts raft, bully and/or ring")
 
     if args.use_existing_cluster:
         ports = dict(zip(NODES, (int(p) for p in (args.ports or "6380,6381,6382").split(","))))

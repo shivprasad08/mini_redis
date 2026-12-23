@@ -46,7 +46,7 @@ services:
       --peer node-c,node-c:6381,node-c:6380
       --write-mode ${WRITE_MODE:-async}
       --mutex-algo ${MUTEX_ALGO:-ricart-agrawala}
-      --election-algo ${ELECTION_ALGO:-bully}
+      --election-algo ${ELECTION_ALGO:-raft}
       --simulate-latency-ms ${SIMULATE_LATENCY_MS:-0.0}
       --clock-skew-ms ${CLOCK_SKEW_MS:-0.0}
       --data-dir /data
@@ -84,7 +84,7 @@ services:
       --peer node-c,node-c:6381,node-c:6380
       --write-mode ${WRITE_MODE:-async}
       --mutex-algo ${MUTEX_ALGO:-ricart-agrawala}
-      --election-algo ${ELECTION_ALGO:-bully}
+      --election-algo ${ELECTION_ALGO:-raft}
       --simulate-latency-ms ${SIMULATE_LATENCY_MS:-0.0}
       --clock-skew-ms ${CLOCK_SKEW_MS:-0.0}
       --data-dir /data
@@ -122,7 +122,7 @@ services:
       --peer node-b,node-b:6381,node-b:6380
       --write-mode ${WRITE_MODE:-async}
       --mutex-algo ${MUTEX_ALGO:-ricart-agrawala}
-      --election-algo ${ELECTION_ALGO:-bully}
+      --election-algo ${ELECTION_ALGO:-raft}
       --simulate-latency-ms ${SIMULATE_LATENCY_MS:-0.0}
       --clock-skew-ms ${CLOCK_SKEW_MS:-0.0}
       --data-dir /data
@@ -163,7 +163,7 @@ services:
       --seed node-c:6381
       --write-mode ${WRITE_MODE:-async}
       --mutex-algo ${MUTEX_ALGO:-ricart-agrawala}
-      --election-algo ${ELECTION_ALGO:-bully}
+      --election-algo ${ELECTION_ALGO:-raft}
       --data-dir /data
       --fsync ${FSYNC_POLICY:-always}
       ${DEBUG_COMMANDS:+--enable-debug-commands}

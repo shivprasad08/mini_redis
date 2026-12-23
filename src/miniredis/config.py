@@ -58,7 +58,7 @@ class NodeConfig:
     simulate_latency_ms: float = 0.0
     clock_skew_ms: float = 0.0
     mutex_algo: MutexAlgo = "ricart-agrawala"
-    election_algo: ElectionAlgo = "bully"
+    election_algo: ElectionAlgo = "raft"
     # Raft (P4): heartbeat H, minimum election timeout T_min, lease = T_min - margin.
     raft_heartbeat_ms: int = 150
     raft_election_timeout_ms: int = 1500

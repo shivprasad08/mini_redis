@@ -217,6 +217,8 @@ class RaftElection(LeadershipMixin):
 
     async def start(self) -> None:
         if self._ticker is None and not self._closed:
+            if self._core.voters == {self._node_id}:  # alone: no one to wait for or race
+                await self.start_election()
             self._ticker = asyncio.create_task(self._tick_loop())
 
     async def stop_background(self) -> None:
@@ -337,6 +339,17 @@ class RaftElection(LeadershipMixin):
             self._spawn_apply()
             if self._leadership_listener is not None:
                 self._leadership_listener()
+
+    async def learn_leader(self, leader_id: str, term: int) -> None:
+        """A non-voter (a joining node) learns the leader from a progress probe: no
+        heartbeat reaches it before it is a member. Non-voters never vote."""
+        core = self._core
+        if core.is_voter() or core.leader_id is not None:
+            return
+        core.observe_term(term, self._loop_time())
+        if term == core.term:
+            core.leader_id = leader_id
+            await self._apply()
 
     def read_guard(self) -> None:
         """Before serving a command: a primary whose lease ended stops being primary now."""

@@ -31,7 +31,7 @@ def test_defaults_match_the_cli_defaults() -> None:
     assert (config.host, config.port, config.grpc_port, config.role) == ("127.0.0.1", 6380, 6381, "primary")
     assert (config.write_mode, config.election_algo, config.mutex_algo) == (
         "async",
-        "bully",
+        "raft",
         "ricart-agrawala",
     )
     assert config.data_dir == os.path.join("data", "127.0.0.1_6381")

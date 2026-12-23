@@ -28,7 +28,7 @@ from miniredis.election.raft_core import (
     VoteRequest,
 )
 from tests.test_config import load as load_config
-from tests.test_leader_recovery import NODE_IDS, _wait_until, cluster_factory  # noqa: F401
+from tests.test_leader_recovery import NODE_IDS, _wait_until, cluster_factory, steer_election  # noqa: F401
 from tests.test_raft import core, elect, raft_cluster, wait_for_leader  # noqa: F401, F811
 
 # ── the lease ───────────────────────────────────────────────────────────────
@@ -208,3 +208,21 @@ async def test_a_stalled_leader_refuses_the_first_command_after_its_lease_ran_ou
     node.election.read_guard()  # what the dispatcher runs before any command
     assert node.election.role == "replica" and not node.dispatcher.writes_enabled
     assert await cluster.command(leader, "SET", "k", "v") != b"+OK"
+
+
+async def test_an_asymmetric_cut_does_not_depose_a_leader_the_majority_still_hears(
+    raft_cluster,  # noqa: F811
+) -> None:
+    """Only the a<->c link fails. node-b still hears node-a, so it is sticky and refuses
+    node-c's pre-vote: node-a stays the only leader and no term moves. (Bully elects
+    node-c here: test_asymmetric_partition_fences_stale_primary.)"""
+    cluster = raft_cluster(write_mode="quorum")
+    await cluster.start(*NODE_IDS)
+    await steer_election(cluster, "node-a")
+    term = cluster.nodes["node-a"].election.election_epoch
+    cluster.faults.cut("node-a", "node-c")
+    await asyncio.sleep(3.5)  # a negative check: past 2 T_min, node-c has campaigned
+    assert cluster.primaries() == ["node-a"]
+    assert {cluster.nodes[n].election.election_epoch for n in NODE_IDS} == {term}, "no term moved"
+    assert await cluster.command("node-a", "SET", "k", "v") == b"+OK", "quorum via node-b"
+    assert cluster.max_concurrent_primaries == 1

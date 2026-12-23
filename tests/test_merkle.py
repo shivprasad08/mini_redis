@@ -20,7 +20,7 @@ from miniredis.merkle import LEAVES, bucket_of
 from miniredis.peer_channel import open_peer_channel
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 from miniredis.storage import Store
-from tests.test_leader_recovery import _wait_until
+from tests.test_leader_recovery import _wait_until, steer_election
 from tests.test_membership import CORE, MemberCluster
 
 # ── the tree ──────────────────────────────────────────────────────────
@@ -113,15 +113,7 @@ async def mcluster(tmp_path: Path):
         cluster = MemberCluster(tmp_path if persistent else None)
         clusters.append(cluster)
         await cluster.start(*CORE)
-        await _wait_until(
-            lambda: (
-                cluster.primaries() == ["node-a"]
-                and cluster.follows("node-b", "node-a")
-                and cluster.follows("node-c", "node-a")
-            ),
-            10,
-            "bootstrap",
-        )
+        await steer_election(cluster, "node-a", timeout=10)
         return cluster
 
     yield make
@@ -341,15 +333,7 @@ async def test_repair_command_fixes_corrupted_and_dropped_keys(tmp_path: Path) -
     cluster = DebugCluster(tmp_path)
     await cluster.start(*CORE)
     try:
-        await _wait_until(
-            lambda: (
-                cluster.primaries() == ["node-a"]
-                and cluster.follows("node-b", "node-a")
-                and cluster.follows("node-c", "node-a")
-            ),
-            10,
-            "bootstrap",
-        )
+        await steer_election(cluster, "node-a", timeout=10)
         await _fill(cluster, 200)
         for i in range(3):
             assert await cluster.command("node-b", "DEBUG", "CORRUPT", f"key{i}", "bad") == b"+OK"

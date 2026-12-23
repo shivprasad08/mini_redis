@@ -47,7 +47,8 @@ import grpc
 from miniredis.cluster import WriteAdmissionGate, majority_count
 from miniredis.config import WriteMode
 from miniredis.dispatcher import Dispatcher
-from miniredis.election.leadership import LeadershipMixin, next_epoch
+from miniredis.election.lab_epochs import next_epoch
+from miniredis.election.leadership import LeadershipMixin
 from miniredis.election.metrics import ElectionMetrics
 from miniredis.election.proto import election_pb2, election_pb2_grpc
 from miniredis.health.heartbeat import FailureDetector, stop_watchers
@@ -220,7 +221,7 @@ class RingElection(LeadershipMixin):
             self._retry_skip_count = 0
 
         election_id = f"ring-{self._node_id}-{int(time.time() * 1000)}"
-        proposed_epoch = int(time.time_ns())
+        proposed_epoch = next_epoch(self._election_epoch)  # item (b): never below the current epoch
         self._participating_election_ids.add(election_id)
 
         logger.info(
@@ -581,7 +582,7 @@ class RingElection(LeadershipMixin):
             logger.warning(f"[RING] Refusing promotion under obsolete epoch {epoch} < {self._election_epoch}")
             return
         self._role = "primary"
-        self._election_epoch = epoch if epoch is not None else int(time.time_ns())
+        self._election_epoch = epoch if epoch is not None else next_epoch(self._election_epoch)
         self._current_primary_id = self._node_id
         self._current_primary_address = self._tcp_address
         self._dispatcher.set_writes_enabled(True)

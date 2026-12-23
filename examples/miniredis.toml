@@ -37,7 +37,7 @@ suspicion_timeout_ms = 5000     # SUSPECT -> DEAD after this long               
 
 # ── replication and algorithms ────────────────────────────────────────────────
 write_mode = "async"            # "async" (fire-and-forget) or "quorum"               (--write-mode)
-election_algo = "bully"         # "raft", or the "bully" / "ring" comparison modes    (--election-algo)
+election_algo = "raft"          # or the "bully" / "ring" comparison modes (lab_mode) (--election-algo)
 raft_heartbeat_ms = 150         # Raft heartbeat H                                    (--raft-heartbeat-ms)
 raft_election_timeout_ms = 1500 # Raft minimum election timeout T_min                 (--raft-election-timeout-ms)
 raft_drift_margin_ms = 500      # Raft lease = T_min - margin; H <= lease / 5         (--raft-drift-margin-ms)

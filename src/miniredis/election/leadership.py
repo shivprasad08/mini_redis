@@ -40,8 +40,9 @@ progress and drives the election's own transitions (``accept_coordinator``,
 Epochs
 ──────
 Epoch ``0`` means "this process has not learned any leadership yet".
-Bootstraps and elections both produce ``max(previous + 1, time.time_ns())``
-so epochs are unique and monotonic. Epochs are deliberately *not*
+Bully and Ring bootstraps and elections produce ``lab_epochs.next_epoch``
+(``max(previous + 1, time.time_ns())``) so epochs are unique and monotonic.
+Epochs are deliberately *not*
 persisted: the data they describe is in memory, and a persisted epoch on
 an empty node would make it look up to date. A restarted node must learn
 the current epoch (and the state that goes with it) from the cluster.
@@ -51,7 +52,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -72,11 +72,6 @@ class StateSyncer(Protocol):
     """Pulls a snapshot from *grpc_address* and adopts it locally."""
 
     def __call__(self, grpc_address: str, *, require_primary: bool = True) -> Awaitable[bool]: ...
-
-
-def next_epoch(current_epoch: int) -> int:
-    """Return a fresh leadership epoch, unique and newer than *current_epoch*."""
-    return max(current_epoch + 1, time.time_ns())
 
 
 # ──────────────────────────────────────────────────────────────────────

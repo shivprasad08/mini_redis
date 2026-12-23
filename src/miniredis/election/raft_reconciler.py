@@ -10,6 +10,7 @@ stalled lag (``LeadershipReconciler._repair_replica_state``).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from miniredis.election.leadership import LeadershipReconciler, probe_peer_progress
@@ -33,6 +34,8 @@ class RaftReconciler(LeadershipReconciler):
         leader = election.current_primary_id
         peer = self._peers.get(leader) if leader and leader != self._node_id else None
         if peer is None:
+            if not election.core.is_voter():
+                await self._discover_leader()
             return
         if leader != self._synced_leader:
             self._reset_counters()
@@ -61,3 +64,24 @@ class RaftReconciler(LeadershipReconciler):
             await self._state_syncer(peer.grpc_address)
             return
         await self._repair_replica_state(leader, response)
+
+    async def _discover_leader(self) -> None:
+        """Follow the primary with the highest term among the peers that answer."""
+        peers = dict(self._peers)
+        replies = await asyncio.gather(
+            *(
+                probe_peer_progress(
+                    pid,
+                    peer.grpc_address,
+                    self._node_id,
+                    self._lamport_clock,
+                    self._probe_timeout_seconds,
+                    self._rpc_filter,
+                )
+                for pid, peer in peers.items()
+            )
+        )
+        leaders = [(r.term, pid) for pid, r in zip(peers, replies, strict=True) if r and r.role == "primary"]
+        if leaders:
+            term, leader = max(leaders)
+            await self._election.learn_leader(leader, term)

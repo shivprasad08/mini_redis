@@ -23,7 +23,7 @@ from miniredis.storage import Store
 from miniredis.testing.history import HistoryRecorder, RecordingClient
 from miniredis.testing.linearizability import Operation, check, load_jsonl
 from tests.known_items._setup import known_item_setup, require
-from tests.test_leader_recovery import LocalCluster, _bootstrap, _free_ports, _wait_until
+from tests.test_leader_recovery import LocalCluster, _bootstrap, _free_ports, _wait_until, steer_election
 from tests.test_transactions import TRANSFER, _locked
 
 TOKEN = str(FencingToken(epoch=1, lamport_ts=1, counter=1, node_id="client")).encode()
@@ -131,7 +131,7 @@ async def test_h_fenced_set_on_a_replica_is_refused() -> None:
 async def test_h_a_replica_stays_read_only_after_a_partition_heals(cluster_factory) -> None:
     """Item (h), fixed in P4: when a partition heals, the majority monitor reopens the
     gate only on the primary (Bully; Raft does not run the monitor)."""
-    cluster: LocalCluster = cluster_factory(write_mode="quorum")
+    cluster: LocalCluster = cluster_factory(election_algo="bully", write_mode="quorum")
     await _bootstrap(cluster)
     b = cluster.nodes["node-b"]
     assert (
@@ -172,7 +172,7 @@ async def test_e_async_mode_loses_an_acknowledged_write_on_failover(cluster_fact
         assert (await writer.set("k", "lost"))["result"] == "ok", "async mode acknowledges at once"
         await writer.close()
         await cluster.stop("node-a")
-        await _wait_until(lambda: cluster.primaries() == ["node-c"], 15, "node-c takes over")
+        await steer_election(cluster, "node-c")
         reader = RecordingClient("reader", "127.0.0.1", cluster.tcp["node-c"], recorder)
         assert (await reader.get("k"))["value"] == "kept"
         await reader.close()

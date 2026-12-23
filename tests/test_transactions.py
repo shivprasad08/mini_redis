@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from miniredis.node import NodeConfig
-from tests.test_leader_recovery import _wait_until
+from tests.test_leader_recovery import _wait_until, steer_election
 from tests.test_membership import ALL, CORE, MemberCluster, _join_d
 
 
@@ -130,15 +130,7 @@ async def tcluster(tmp_path: Path):
         cluster = TxnCluster(tmp_path if persistent else None, **kwargs)
         clusters.append(cluster)
         await cluster.start(*CORE)
-        await _wait_until(
-            lambda: (
-                cluster.primaries() == ["node-a"]
-                and cluster.follows("node-b", "node-a")
-                and cluster.follows("node-c", "node-a")
-            ),
-            10,
-            "bootstrap",
-        )
+        await steer_election(cluster, "node-a", timeout=10)
         return cluster
 
     yield make
@@ -296,9 +288,7 @@ async def test_reads_never_see_a_prepared_value(tcluster) -> None:
 
 async def _fail_over(cluster: TxnCluster) -> None:
     await cluster.stop("node-a")
-    await _wait_until(
-        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "node-c leads"
-    )
+    await steer_election(cluster, "node-c")
 
 
 async def test_coordinator_crash_after_partial_decision_new_primary_commits(tcluster) -> None:
@@ -514,7 +504,7 @@ async def test_removed_participant_does_not_lock_keys_forever(tcluster) -> None:
     await _wait_until(lambda: "node-b" not in cluster.voters("node-c"), 10, "node-b removed")
     await cluster.stop("node-a")  # coordinator down: IN_DOUBT, keys locked
     await task
-    await _wait_until(lambda: cluster.primaries() == ["node-d"], 15, "node-d leads (2 of 3 voters)")
+    await steer_election(cluster, "node-d")  # 2 of the 3 voters
     await _wait_until(
         lambda: cluster.state("node-d", txid) == "IN_DOUBT", 10, "IN_DOUBT while the coordinator is down"
     )

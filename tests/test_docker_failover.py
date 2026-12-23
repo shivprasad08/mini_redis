@@ -31,7 +31,7 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("election_algo", ["bully", "ring"])
+@pytest.mark.parametrize("election_algo", ["raft", "bully", "ring"])
 def test_docker_failover_and_old_primary_rejoin(election_algo: str) -> None:
     result = subprocess.run(
         [

@@ -8,13 +8,13 @@ mechanisms that a production-like deployment does not need:
   lab mechanism and keeps working;
 * Chandy–Lamport global snapshots (``SNAPSHOT``);
 * Cristian time synchronization and simulated clock skew;
-* Ring election (Bully stays available);
+* the Bully and Ring elections (comparison modes; Raft is the default);
 * ``--simulate-latency-ms``;
 * Lamport event logging (the ``lamport_event`` info lines).
 
 With ``--no-lab-mode``:
 
-* ring election, a nonzero clock skew and a positive simulated latency are
+* bully and ring election, a nonzero clock skew and a positive simulated latency are
   configuration errors at startup;
 * the Ricart–Agrawala manager, the snapshot manager and the time synchronizer
   are not created, so their background work never starts. Expiry deadlines use
@@ -57,8 +57,8 @@ def config_errors(config: NodeConfig) -> list[str]:
     if config.lab_mode:
         return []
     errors = []
-    if config.election_algo == "ring":
-        errors.append("election_algo 'ring' needs lab_mode (use 'bully')")
+    if config.election_algo in ("bully", "ring"):
+        errors.append(f"election_algo '{config.election_algo}' needs lab_mode (use 'raft')")
     if config.clock_skew_ms != 0:
         errors.append(f"clock_skew_ms {config.clock_skew_ms:g} needs lab_mode (use 0)")
     if config.simulate_latency_ms > 0:

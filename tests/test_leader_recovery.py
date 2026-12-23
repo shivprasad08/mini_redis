@@ -307,6 +307,13 @@ class FaultInjector:
     def heal(self) -> None:
         self._blocked.clear()
 
+    def unblock(self, source: str, target: str, rpcs: set[str]) -> None:
+        for rpc in rpcs:
+            self._blocked.discard((source, target, rpc))
+
+    def node_ids(self) -> set[str]:
+        return set(self._address_to_node.values())
+
     def readdress(self, old_address: str, new_address: str) -> None:
         """A node moved to a new port (see LocalCluster.start); keep its faults."""
         self._address_to_node[new_address] = self._address_to_node.pop(old_address)
@@ -328,7 +335,7 @@ class FaultInjector:
 class LocalCluster:
     def __init__(
         self,
-        election_algo: str = "bully",
+        election_algo: str = "raft",
         write_mode: str = "async",
         extra_node_ids: tuple[str, ...] = (),
         data_dir: Path | None = None,
@@ -376,6 +383,12 @@ class LocalCluster:
         )
 
     async def start(self, *node_ids: str) -> None:
+        restarted = [nid for nid in node_ids if nid in self._started]
+        if restarted and self.data_dir is None and self.election_algo == "raft":
+            raise AssertionError(
+                f"restarting {restarted} without a data dir: an in-memory Raft node forgets its "
+                "term and vote, which is unsafe (pass data_dir=tmp_path)"
+            )
         for attempt in range(1, PORT_ATTEMPTS + 1):
             new = {nid: MiniRedisNode(self.config(nid)) for nid in node_ids}
             self.nodes.update(new)
@@ -517,17 +530,50 @@ async def cluster_factory():
         await cluster.close()
 
 
+VOTE_RPCS = {"PreVote", "RequestVote"}
+
+
+async def steer_election(
+    cluster: LocalCluster, winner: str, timeout: float = 15, followers: list[str] | None = None
+) -> None:
+    """Wait until *winner* leads and every running node follows it (and, under Raft, has
+    synced from it). Under Raft, only
+    *winner* may campaign meanwhile (the others' vote requests are dropped), so a test
+    that needs a known leader gets it without depending on timeouts. Bully and Ring
+    send no PreVote/RequestVote, so for them this only waits. *followers* defaults to
+    every other running node."""
+    losers = [(n, t) for n in cluster.nodes if n != winner for t in cluster.faults.node_ids()]
+    for source, target in losers:
+        cluster.faults.block(source, target, VOTE_RPCS)
+    try:
+        await _wait_until(
+            lambda: (
+                cluster.primaries() == [winner]
+                and all(
+                    cluster.follows(n, winner) and _synced_epoch(cluster, n, winner)
+                    for n in (followers if followers is not None else cluster.nodes)
+                    if n != winner
+                )
+            ),
+            timeout,
+            f"{winner} leads and every running node follows it",
+        )
+    finally:
+        for source, target in losers:
+            cluster.faults.unblock(source, target, VOTE_RPCS)
+
+
+def _synced_epoch(cluster: LocalCluster, node_id: str, leader_id: str) -> bool:
+    """A Raft follower reports the leader's epoch once its first sync from it is done."""
+    if cluster.election_algo != "raft":
+        return True
+    mine = cluster.nodes[node_id].progress.snapshot().epoch
+    return mine == cluster.nodes[leader_id].progress.snapshot().epoch
+
+
 async def _bootstrap(cluster: LocalCluster) -> None:
     await cluster.start(*NODE_IDS)
-    await _wait_until(
-        lambda: (
-            cluster.primaries() == ["node-a"]
-            and cluster.follows("node-b", "node-a")
-            and cluster.follows("node-c", "node-a")
-        ),
-        timeout=10,
-        message="node-a bootstraps and both replicas follow it",
-    )
+    await steer_election(cluster, "node-a", timeout=10)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -535,7 +581,7 @@ async def _bootstrap(cluster: LocalCluster) -> None:
 # ──────────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("election_algo", ["bully", "ring"])
+@pytest.mark.parametrize("election_algo", ["raft", "bully", "ring"])
 async def test_fresh_bootstrap_initial_primary(cluster_factory, election_algo: str) -> None:
     cluster = cluster_factory(election_algo=election_algo)
     await _bootstrap(cluster)
@@ -580,11 +626,7 @@ async def test_isolated_configured_primary_never_self_promotes(cluster_factory) 
     assert (await cluster.command("node-a", "SET", "k", "v")).startswith(b"-ERR")
 
     await cluster.start("node-b")
-    await _wait_until(
-        lambda: cluster.primaries() == ["node-a"] and cluster.follows("node-b", "node-a"),
-        timeout=10,
-        message="bootstrap once a majority is reachable",
-    )
+    await steer_election(cluster, "node-a", timeout=10)  # once a majority is reachable
     # The counter comes from the background sampler, which counts a node only once its
     # write gate is open too; wait until it has seen node-a accept writes.
     await _wait_until(
@@ -598,31 +640,21 @@ async def test_isolated_configured_primary_never_self_promotes(cluster_factory) 
 @pytest.mark.parametrize(
     "election_algo,write_mode",
     [
+        ("raft", "async"),
+        ("raft", "quorum"),
         ("bully", "async"),
-        pytest.param(
-            "ring",
-            "async",
-            marks=pytest.mark.xfail(
-                strict=False,
-                reason="flaky ~5%: ring epoch from wall clock; suspicion (b), tracked in P3",
-            ),
-        ),
+        ("ring", "async"),  # the wall-clock epoch (item b) made this flaky until P4
         ("bully", "quorum"),
-        pytest.param(
-            "ring",
-            "quorum",
-            marks=pytest.mark.xfail(
-                strict=False,
-                reason="flaky ~5%: ring epoch from wall clock; suspicion (b), tracked in P3",
-            ),
-        ),
+        ("ring", "quorum"),
     ],
 )
 async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
-    cluster_factory, election_algo: str, write_mode: str
+    cluster_factory, tmp_path: Path, election_algo: str, write_mode: str
 ) -> None:
     """The Docker reproduction: failover to node-c, then restart node-a."""
-    cluster = cluster_factory(election_algo=election_algo, write_mode=write_mode)
+    cluster = cluster_factory(
+        election_algo=election_algo, write_mode=write_mode, data_dir=tmp_path
+    )  # restarts (B)
     await _bootstrap(cluster)
     assert await cluster.command("node-a", "SET", "before", "failover") == b"+OK"
     await _wait_until(lambda: cluster.in_sync("node-c", "node-a"), 5, "pre-failover write replicated")
@@ -630,11 +662,7 @@ async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
 
     # 2. Primary failover.
     await cluster.stop("node-a")
-    await _wait_until(
-        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"),
-        timeout=15,
-        message="node-c elected, node-b follows it",
-    )
+    await steer_election(cluster, "node-c")
     failover_epoch = cluster.nodes["node-c"].election.election_epoch
     assert failover_epoch > initial_epoch
 
@@ -682,9 +710,9 @@ async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
     assert cluster.max_concurrent_primaries == 1
 
 
-async def test_fast_restart_before_failure_detection(cluster_factory) -> None:
+async def test_fast_restart_before_failure_detection(cluster_factory, tmp_path: Path) -> None:
     """Peers still name node-a leader when it returns empty: it must not lead with lost state."""
-    cluster = cluster_factory()
+    cluster = cluster_factory(data_dir=tmp_path)  # restarts (B)
     await _bootstrap(cluster)
     assert await cluster.command("node-a", "SET", "durable", "1") == b"+OK"
     await _wait_until(
@@ -712,20 +740,21 @@ async def test_fast_restart_before_failure_detection(cluster_factory) -> None:
     assert cluster.max_concurrent_primaries == 1
 
 
-async def test_rejoin_under_rpc_failures_reports_honestly(cluster_factory) -> None:
+async def test_rejoin_under_rpc_failures_reports_honestly(cluster_factory, tmp_path: Path) -> None:
     """Temporary RPC failures neither promote the stale node nor fake synchronization."""
-    cluster = cluster_factory()
+    cluster = cluster_factory(data_dir=tmp_path)  # restarts (B)
     await _bootstrap(cluster)
     assert await cluster.command("node-a", "SET", "before", "failover") == b"+OK"
     await _wait_until(lambda: cluster.in_sync("node-c", "node-a"), 5, "pre-failover write replicated")
     await cluster.stop("node-a")
-    await _wait_until(
-        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "failover"
-    )
+    await steer_election(cluster, "node-c")
+    # Cut node-a off before the write: a ReplicateWrite started while node-a is down would
+    # otherwise reach it once it restarts on the same port (the filter is checked when a
+    # call starts), and its persisted log is where term 2's first write continues.
+    cluster.faults.isolate("node-a")
     assert await cluster.command("node-c", "SET", "k", "v") == b"+OK"
 
     # Restart node-a fully cut off from the cluster.
-    cluster.faults.isolate("node-a")
     await cluster.start("node-a")
     for _ in range(30):
         await asyncio.sleep(0.05)
@@ -741,9 +770,10 @@ async def test_rejoin_under_rpc_failures_reports_honestly(cluster_factory) -> No
     await _wait_until(lambda: cluster.follows("node-a", "node-c"), 10, "node-a follows node-c")
     await asyncio.sleep(0.5)
     report = await cluster.staleness("node-c")
-    # Reachable now, but missing the pre-failover history: never IN_SYNC.
+    # Reachable now, but missing the post-failover write: never IN_SYNC.
     assert report["node-a"]["status"] not in ("IN_SYNC", "UNREACHABLE"), report["node-a"]
-    assert await cluster.command("node-a", "GET", "before") == b"$-1", "history not synced yet"
+    assert await cluster.command("node-a", "GET", "before") == b"failover", "replayed from its own ledger"
+    assert await cluster.command("node-a", "GET", "k") == b"$-1", "history not synced yet"
     assert not cluster.in_sync("node-a", "node-c")
 
     cluster.faults.heal()
@@ -760,11 +790,7 @@ async def test_partitioned_primary_cannot_resume_after_heal(cluster_factory) -> 
     cluster = cluster_factory()
     await _bootstrap(cluster)
     cluster.faults.isolate("node-a")
-    await _wait_until(
-        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"),
-        timeout=15,
-        message="majority side elects node-c",
-    )
+    await steer_election(cluster, "node-c", followers=["node-b"])  # the majority side
     assert (await cluster.command("node-a", "SET", "k", "minority")).startswith(b"-ERR")
     assert await cluster.command("node-c", "SET", "k", "majority") == b"+OK"
 
@@ -775,9 +801,9 @@ async def test_partitioned_primary_cannot_resume_after_heal(cluster_factory) -> 
     assert cluster.max_concurrent_primaries == 1
 
 
-@pytest.mark.parametrize("round_", range(3))
+@pytest.mark.parametrize("round_", range(5))
 async def test_concurrent_startup_produces_single_primary(cluster_factory, round_: int) -> None:
-    cluster = cluster_factory(election_algo="ring" if round_ == 2 else "bully")
+    cluster = cluster_factory(election_algo=("bully", "bully", "ring", "raft", "raft")[round_])
     order = [NODE_IDS[(i + round_) % 3] for i in range(3)]
     await asyncio.gather(*(cluster.start(nid) for nid in order))
     await _wait_until(
@@ -797,11 +823,7 @@ async def test_late_configured_primary_joins_elected_leader(cluster_factory) -> 
     """If replicas elect a leader before node-a ever starts, node-a must follow it."""
     cluster = cluster_factory()
     await cluster.start("node-b", "node-c")
-    await _wait_until(
-        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"),
-        timeout=15,
-        message="replicas elect node-c when the configured primary never appears",
-    )
+    await steer_election(cluster, "node-c")  # elected before the configured primary appears
     assert await cluster.command("node-c", "SET", "k", "v") == b"+OK"
 
     await cluster.start("node-a")
@@ -811,8 +833,8 @@ async def test_late_configured_primary_joins_elected_leader(cluster_factory) -> 
     assert cluster.max_concurrent_primaries == 1
 
 
-async def test_replica_restart_rejoins_and_catches_up(cluster_factory) -> None:
-    cluster = cluster_factory()
+async def test_replica_restart_rejoins_and_catches_up(cluster_factory, tmp_path: Path) -> None:
+    cluster = cluster_factory(data_dir=tmp_path)  # restarts (B)
     await _bootstrap(cluster)
     assert await cluster.command("node-a", "SET", "k1", "v1") == b"+OK"
     await _wait_until(lambda: cluster.in_sync("node-b", "node-a"), 5, "k1 replicated")
@@ -876,7 +898,7 @@ async def test_asymmetric_partition_fences_stale_primary(cluster_factory, write_
     - async mode: node-a may acknowledge writes in that window, but none of
       them reach the new leader and they are discarded when node-a rejoins.
     """
-    cluster = cluster_factory(write_mode=write_mode)
+    cluster = cluster_factory(election_algo="bully", write_mode=write_mode)  # Raft: see below
     await _bootstrap(cluster)
     cluster.faults.cut("node-a", "node-c")
     await _wait_until(
@@ -909,14 +931,12 @@ async def test_asymmetric_partition_fences_stale_primary(cluster_factory, write_
     assert cluster.overlap_seconds < 3.0, cluster.overlap_seconds
 
 
-async def test_rejoin_converges_after_write_burst(cluster_factory) -> None:
+async def test_rejoin_converges_after_write_burst(cluster_factory, tmp_path: Path) -> None:
     """Concurrent writes during rejoin cause gaps; the replica converges once they stop."""
-    cluster = cluster_factory()
+    cluster = cluster_factory(data_dir=tmp_path)  # restarts (B)
     await _bootstrap(cluster)
     await cluster.stop("node-a")
-    await _wait_until(
-        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "failover"
-    )
+    await steer_election(cluster, "node-c")
 
     async def burst() -> list[str]:
         keys = []

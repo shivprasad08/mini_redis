@@ -20,7 +20,7 @@ from miniredis.election.election import PeerEndpoint
 from miniredis.links import LinkGuard
 from miniredis.replication.proto import replication_pb2
 from miniredis.snapshot import SnapshotManager, valid_snapshot_id
-from tests.test_leader_recovery import NODE_IDS, LocalCluster, _wait_until
+from tests.test_leader_recovery import NODE_IDS, LocalCluster, _wait_until, steer_election
 
 # ──────────────────────────────────────────────────────────────────────
 # Unit tests with a hand-driven transport
@@ -193,15 +193,7 @@ async def snap_cluster():
         cluster = SnapCluster(**kwargs)
         clusters.append(cluster)
         await cluster.start(*NODE_IDS)
-        await _wait_until(
-            lambda: (
-                cluster.primaries() == ["node-a"]
-                and cluster.follows("node-b", "node-a")
-                and cluster.follows("node-c", "node-a")
-            ),
-            10,
-            "bootstrap",
-        )
+        await steer_election(cluster, "node-a", timeout=10)
         return cluster
 
     yield make

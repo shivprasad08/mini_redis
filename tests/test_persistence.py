@@ -17,12 +17,12 @@ import pytest
 from miniredis.ledger import LedgerCorruptionError, verify_file
 from miniredis.node import MiniRedisNode, NodeConfig
 from miniredis.replication.proto import replication_pb2
-from tests.test_leader_recovery import NODE_IDS, LocalCluster, _free_ports, _wait_until
+from tests.test_leader_recovery import NODE_IDS, LocalCluster, _free_ports, _wait_until, steer_election
 
 
 class PersistentCluster(LocalCluster):
     def __init__(self, base: Path, fsync_policy: str = "always", **kw) -> None:
-        super().__init__(**kw)
+        super().__init__(data_dir=base, **kw)
         self.base = base
         self.fsync_policy = fsync_policy
 
@@ -44,15 +44,7 @@ async def pcluster(tmp_path: Path):
         cluster = PersistentCluster(tmp_path, **kwargs)
         clusters.append(cluster)
         await cluster.start(*NODE_IDS)
-        await _wait_until(
-            lambda: (
-                cluster.primaries() == ["node-a"]
-                and cluster.follows("node-b", "node-a")
-                and cluster.follows("node-c", "node-a")
-            ),
-            10,
-            "bootstrap",
-        )
+        await steer_election(cluster, "node-a", timeout=10)
         return cluster
 
     yield make
@@ -224,9 +216,7 @@ async def test_failover_rejoin_and_continued_writes_keep_ledgers_consistent(pclu
     await _wait_until(lambda: cluster.in_sync("node-c", "node-a"), 5, "sync")
 
     await cluster.stop("node-a")
-    await _wait_until(
-        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "failover"
-    )
+    await steer_election(cluster, "node-c")
     for i in range(2):
         assert await cluster.command("node-c", "SET", f"post{i}", str(i)) == b"+OK"
 
