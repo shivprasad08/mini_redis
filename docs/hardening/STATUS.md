@@ -12,7 +12,7 @@ Last updated: 2026-12-23, on `feat/raft-election` (from `main` at 994ac95).
 | P1 | Repo hygiene, tooling and CI | Done (PR #1) |
 | P2 | Refactor for change, no behavior change (command registry, `WritePath`, one config system) | Done (PR #1) |
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11â€“#14, #20, #21) |
-| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **In progress**: plan approved 2026-12-23; done: (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
+| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **Done, ready to push** (2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Planned |
 | P6 | Reads and docs: linearizable reads from replicas, redirects, README startup commands (d) | Planned |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
@@ -66,7 +66,8 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 
 ## Next steps
 
-1. Before the push: full suite on 3.11/3.12/3.13 in containers, wall time against `main`.
+1. The user pushes `feat/raft-election` and opens the PR (checks must pass before merging).
+2. P5: Raft log replication (items (a), (j); quorum as the safe default).
 
 ## P4 results
 
@@ -76,6 +77,12 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
   dir), so both stay `xfail(strict=False)` with the reason updated. Ring is a lab mode.
 - Docs: README "P4 — Raft Leader Election", baseline_report (stress row, (b)/(h)/(p) fixed),
   flaky_tests (ring rows fixed, three P4 test races).
+
+Pre-push checks (on ef97ced):
+
+- Full suite in containers: 3.11, 3.12, 3.13 each 1773 passed, 4 skipped, 13 xfailed,
+  2 xpassed (the non-strict ring cases), about 6 min each.
+- Local wall time, six parallel parts: `main` 113 s (1,676 passed) vs branch 109 s (1,773 passed).
 
 ## P4 lease numbers
 
