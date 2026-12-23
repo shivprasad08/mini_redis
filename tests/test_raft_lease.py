@@ -1,0 +1,210 @@
+"""P4 (c): the leader lease and leader stickiness.
+
+The numbers (``RaftTimings``): heartbeat H = 150 ms, election timeout T_min = 1.5 s
+(each timeout drawn from [T_min, 2 T_min]), drift margin 500 ms, lease L = T_min -
+margin = 1 s. A leader's lease ends L after the send time of the latest round a
+majority acknowledged; a node that acknowledged it votes for no one for T_min.
+So a leader cut off from the others stops accepting writes before any of them
+can be elected.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import random
+import time
+
+import pytest
+
+from miniredis.config import ConfigError
+from miniredis.election.raft_core import (
+    FOLLOWER,
+    LEADER,
+    Heartbeat,
+    HeartbeatReply,
+    RaftCore,
+    VoteReply,
+    VoteRequest,
+)
+from tests.test_config import load as load_config
+from tests.test_leader_recovery import NODE_IDS, _wait_until, cluster_factory  # noqa: F401
+from tests.test_raft import core, elect, raft_cluster, wait_for_leader  # noqa: F401, F811
+
+# ── the lease ───────────────────────────────────────────────────────────────
+
+
+def test_the_lease_runs_from_the_send_time_of_the_latest_majority_round() -> None:
+    leader = core("a")
+    elect(leader, now=10.0)  # the vote round was sent at 10.0
+    assert leader.lease_deadline == pytest.approx(11.0)
+    leader.on_heartbeat_reply("b", HeartbeatReply(leader.term, True), sent_at=10.5, now=10.9)
+    assert leader.lease_deadline == pytest.approx(11.5), "the send time counts, not the reply time"
+    leader.on_heartbeat_reply("c", HeartbeatReply(leader.term, True), sent_at=10.2, now=11.0)
+    assert leader.lease_deadline == pytest.approx(11.5), "a late reply to an older round never shortens it"
+    leader.on_heartbeat_reply("b", HeartbeatReply(leader.term, False), sent_at=11.0, now=11.1)
+    assert leader.lease_deadline == pytest.approx(11.5), "a refusal renews nothing"
+    assert leader.tick(11.49) == [] and leader.lease_valid(11.49)
+    leader.tick(11.5)
+    assert leader.role == FOLLOWER and leader.reason == "leader lease expired"
+    assert not leader.lease_valid(11.5)
+
+
+def test_with_five_voters_the_lease_needs_two_other_acknowledgements() -> None:
+    leader = RaftCore("a", "abcde", now=0.0, rng=random.Random(1))
+    leader.campaign(10.0)
+    for peer in "bc":
+        leader.on_vote_reply(peer, VoteReply(0, True, True), 10.0)  # the voter's own term
+    for peer in "bc":
+        leader.on_vote_reply(peer, VoteReply(1, True, False), 10.0)
+    assert leader.role == LEADER
+    leader.on_heartbeat_reply("d", HeartbeatReply(1, True), sent_at=10.6, now=10.7)
+    assert leader.lease_deadline == pytest.approx(11.0), "one other ack is not a majority of five"
+    leader.on_heartbeat_reply("e", HeartbeatReply(1, True), sent_at=10.4, now=10.8)
+    assert leader.lease_deadline == pytest.approx(11.4), "the older of the two most recent acks"
+
+
+def test_a_lone_voter_holds_the_lease_while_alone() -> None:
+    leader = RaftCore("a", "a", now=0.0, rng=random.Random(1))
+    leader.campaign(1.0)
+    leader.tick(1.0)
+    assert leader.role == LEADER and leader.lease_valid(1e9)
+    leader.set_voters("ab")
+    leader.lease_deadline = 5.0  # what a membership change leaves: a finite lease to renew
+    leader.tick(5.0)
+    assert leader.role == FOLLOWER
+
+
+@pytest.mark.parametrize(
+    ("heartbeat", "timeout", "margin"),
+    [(250, 1500, 500), (150, 1500, 0), (150, 1500, 1500)],
+)
+def test_unsafe_lease_numbers_are_a_config_error(heartbeat: int, timeout: int, margin: int) -> None:
+    env = {
+        "MINIREDIS_RAFT_HEARTBEAT_MS": str(heartbeat),
+        "MINIREDIS_RAFT_ELECTION_TIMEOUT_MS": str(timeout),
+        "MINIREDIS_RAFT_DRIFT_MARGIN_MS": str(margin),
+    }
+    with pytest.raises(ConfigError, match="raft timings"):
+        load_config(env=env)
+
+
+# ── stickiness ──────────────────────────────────────────────────────────────
+
+
+def test_a_follower_that_heard_the_leader_ignores_votes_for_t_min() -> None:
+    voter = core("b")
+    assert voter.on_heartbeat(Heartbeat(1, "a"), now=10.0).success
+    for request in (VoteRequest(2, "c", 0, 0, pre_vote=True), VoteRequest(2, "c", 0, 0)):
+        assert not voter.on_vote_request(request, now=11.4).granted
+    assert voter.term == 1 and voter.voted_for is None, "a refused request does not move the term"
+    assert voter.on_vote_request(VoteRequest(2, "c", 0, 0, pre_vote=True), now=11.5).granted
+    assert voter.on_vote_request(VoteRequest(2, "c", 0, 0), now=11.5).granted
+    assert (voter.term, voter.voted_for) == (2, "c")
+
+
+def test_granting_a_vote_makes_the_voter_sticky() -> None:
+    voter = core("b")
+    assert voter.on_vote_request(VoteRequest(1, "a", 0, 0), now=10.0).granted
+    assert not voter.on_vote_request(VoteRequest(2, "c", 0, 0), now=11.0).granted
+    assert voter.term == 1
+
+
+def test_a_leader_ignores_vote_requests_even_from_a_higher_term() -> None:
+    leader = core("a")
+    elect(leader, now=10.0)
+    for request in (VoteRequest(9, "b", 5, 5, pre_vote=True), VoteRequest(9, "b", 5, 5)):
+        assert not leader.on_vote_request(request, now=100.0).granted
+    assert leader.role == LEADER and leader.term == 1
+
+
+# ── the lease beats the election ────────────────────────────────────────────
+
+
+def _deliver(sender: RaftCore, messages: list, nodes: dict[str, RaftCore], now: float) -> None:
+    """Instant delivery among *nodes*; messages to anyone else are lost."""
+    queue = [(sender, peer, message) for peer, message in messages]
+    while queue:
+        source, peer, message = queue.pop(0)
+        target = nodes.get(peer)
+        if target is None:
+            continue
+        if isinstance(message, VoteRequest):
+            reply = target.on_vote_request(message, now)
+            queue += [(source, p, m) for p, m in source.on_vote_reply(peer, reply, now)]
+        elif isinstance(message, Heartbeat):
+            ack = target.on_heartbeat(message, now)
+            source.on_heartbeat_reply(peer, ack, sent_at=now, now=now)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_a_cut_off_leader_loses_its_lease_before_anyone_else_can_win(seed: int) -> None:
+    rng = random.Random(seed)
+    cores = {n: core(n, rng=random.Random(rng.random())) for n in "abc"}
+    a = cores["a"]
+    _deliver(a, a.campaign(1.0), cores, 1.0)
+    assert a.role == LEADER
+    last_round = 1.0 + rng.uniform(0, 2)  # the last heartbeat round that got through
+    for peer in "bc":
+        _deliver(a, [(peer, a.heartbeat())], cores, last_round)
+    others = {n: c for n, c in cores.items() if n != "a"}  # a is cut off from here on
+    lease_end = winner_at = math.inf
+    now = last_round
+    while now < last_round + 10 and winner_at == math.inf:
+        now = round(now + 0.005, 6)
+        a.tick(now)
+        if a.role != LEADER and lease_end == math.inf:
+            lease_end = now
+        for node in others.values():
+            _deliver(node, node.tick(now), others, now)
+        if any(c.role == LEADER for c in others.values()):
+            winner_at = now
+    assert lease_end == pytest.approx(last_round + 1.0, abs=0.006)
+    assert winner_at - lease_end >= 0.5 - 0.006, "the drift margin separates the two"
+
+
+# ── in-process clusters ─────────────────────────────────────────────────────
+
+
+async def test_a_partitioned_leader_stops_writing_before_another_node_is_elected(
+    raft_cluster,  # noqa: F811
+) -> None:
+    cluster = raft_cluster()
+    await cluster.start(*NODE_IDS)
+    leader = await wait_for_leader(cluster)
+    old = cluster.nodes[leader]
+    assert await cluster.command(leader, "SET", "k", "before") == b"+OK"
+    cluster.faults.isolate(leader)
+    loop_time = old.election._loop_time
+    cut_at = loop_time()
+    closed_at = elected_at = None
+    while elected_at is None and loop_time() - cut_at < 15:
+        if closed_at is None and not old.write_gate.can_serve_writes:
+            closed_at = loop_time()
+        if any(cluster.nodes[n].election.role == "primary" for n in NODE_IDS if n != leader):
+            elected_at = loop_time()
+        await asyncio.sleep(0.005)
+    assert closed_at is not None and elected_at is not None
+    assert closed_at < elected_at, (
+        f"gate closed {closed_at - cut_at:.3f}s, new leader {elected_at - cut_at:.3f}s"
+    )
+    assert closed_at - cut_at <= 1.0 + 0.2, "within L of the last acknowledged round"
+    assert await cluster.command(leader, "SET", "k", "after") != b"+OK"
+
+
+async def test_a_stalled_leader_refuses_the_first_command_after_its_lease_ran_out(
+    raft_cluster,  # noqa: F811
+) -> None:
+    """An event-loop stall (a long fsync, a GC pause): no write after the lease, even
+    one handled before the ticker or any heartbeat reply gets to run."""
+    cluster = raft_cluster()
+    await cluster.start(*NODE_IDS)
+    leader = await wait_for_leader(cluster)
+    node = cluster.nodes[leader]
+    assert node.write_gate.can_serve_writes
+    time.sleep(1.2)  # noqa: ASYNC251  # blocks the event loop past L = 1 s, on purpose
+    assert not node.write_gate.can_serve_writes, "checked against the clock, not a timer"
+    assert node.write_gate.reason == "leader lease expired"
+    node.election.read_guard()  # what the dispatcher runs before any command
+    assert node.election.role == "replica" and not node.dispatcher.writes_enabled
+    assert await cluster.command(leader, "SET", "k", "v") != b"+OK"

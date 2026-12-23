@@ -12,7 +12,7 @@ Last updated: 2026-12-23, on `feat/raft-election` (from `main` at 994ac95).
 | P1 | Repo hygiene, tooling and CI | Done (PR #1) |
 | P2 | Refactor for change, no behavior change (command registry, `WritePath`, one config system) | Done (PR #1) |
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
-| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **In progress**: plan approved 2026-12-23; done: (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs |
+| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **In progress**: plan approved 2026-12-23; done: (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Planned |
 | P6 | Reads and docs: linearizable reads from replicas, redirects, README startup commands (d) | Planned |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
@@ -66,16 +66,28 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 
 ## Next steps
 
-1. P4 (c): lease and stickiness tests (a partitioned leader stops writing before another
-   node can win), lease-checked reads, the three lease numbers documented here.
-2. P4 (d): item (h), FENCED_SET refused with `-READONLY` on a non-leader; the majority
+1. P4 (d): item (h), FENCED_SET refused with `-READONLY` on a non-leader; the majority
    monitor must not reopen a non-primary's gate.
-3. P4 (e): Raft as the default (config, docker-compose), Bully/Ring lab-only with the
+2. P4 (e): Raft as the default (config, docker-compose), Bully/Ring lab-only with the
    wall-clock epoch moved out of `leadership.py`; tests wait for an elected leader;
    xfail removals; the 1,000-run simulator (term rule, restarts, leader stalls).
-4. P4 (f): failover after-run (baseline: Bully, 3-node, median of 10 = 3.75 s), the 30-seed
+3. P4 (f): failover after-run (baseline: Bully, 3-node, median of 10 = 3.75 s), the 30-seed
    stress after-run, docs.
-5. Before the push: full suite on 3.11/3.12/3.13 in containers, wall time against `main`.
+4. Before the push: full suite on 3.11/3.12/3.13 in containers, wall time against `main`.
+
+## P4 lease numbers
+
+| Name | Setting | Default | Rule |
+|---|---|---|---|
+| H, heartbeat | `raft_heartbeat_ms` | 150 ms | H <= L/5 |
+| T_min, election timeout | `raft_election_timeout_ms` | 1500 ms | timeouts drawn from [T_min, 2 T_min] |
+| Drift margin | `raft_drift_margin_ms` | 500 ms | 0 < margin < T_min |
+| L, lease | derived | 1000 ms | L = T_min - margin |
+
+The lease ends L after the send time of the latest heartbeat (or vote) round a majority
+acknowledged. A node that acknowledged it grants no vote for T_min, so a cut-off leader
+stops writing about `margin` before anyone else can win. Clocks are monotonic only. The
+rules are checked when the config loads. Tests: [test_raft_lease.py](../../tests/test_raft_lease.py).
 
 ## P4 decisions
 

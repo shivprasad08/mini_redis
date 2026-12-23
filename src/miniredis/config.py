@@ -275,4 +275,19 @@ def load_config(argv: Sequence[str] | None = None, environ: Mapping[str, str] | 
 
     config = node_config_from_settings(resolve_settings(argv, environ))
     check_config(config)
+    check_raft_timings(config)
     return config
+
+
+def check_raft_timings(config: NodeConfig) -> None:
+    """The lease is safe only with H <= L/5 and 0 < margin < T_min (see raft_core)."""
+    from miniredis.election.raft_core import RaftTimings
+
+    try:
+        RaftTimings(
+            heartbeat_s=config.raft_heartbeat_ms / 1000.0,
+            election_timeout_s=config.raft_election_timeout_ms / 1000.0,
+            drift_margin_s=config.raft_drift_margin_ms / 1000.0,
+        ).check()
+    except ValueError as exc:
+        raise ConfigError(f"raft timings: {exc}") from None
