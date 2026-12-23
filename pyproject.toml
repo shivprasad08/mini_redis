@@ -27,10 +27,10 @@ dev = [
     "grpcio-tools==1.86.1",
     "pytest-cov>=7.1.0",
     "pytest-timeout>=2.4.0",
-    "hypothesis>=6.170.40",  # tests/property
+    "hypothesis>=6.177.1",  # tests/property
     # Inline failure annotations on CI; inert outside GitHub Actions.
-    "pytest-github-actions-annotate-failures>=0.4",
-    "ruff==0.17.7",  # keep in step with .pre-commit-config.yaml
+    "pytest-github-actions-annotate-failures>=0.4.3",
+    "ruff==0.17.8",  # keep in step with .pre-commit-config.yaml
     "mypy>=2.5.0",
     "pre-commit>=4.7.0",
 ]
