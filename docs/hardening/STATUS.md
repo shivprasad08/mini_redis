@@ -33,20 +33,21 @@ From [docs/chaos/baseline_report.md](../chaos/baseline_report.md), section 3:
 | Item | Summary | Fix in |
 |---|---|---|
 | (a) | A refused quorum write stays on the replicas that acked it | P5 |
-| (b) | Ring election epochs come from the wall clock | P4 |
+| (b) | Ring election epochs come from the wall clock | **Fixed** in P4 (8746447) |
 | (c) | Unbounded parser buffer | P12 |
 | (d) | README "Three-Node Demonstration" elects node-c | P6 |
 | (e) | Async mode loses acknowledged writes on failover (by design) | P5 (quorum default) |
 | (f) | Quorum throughput ceiling (commit lock) | P9 |
 | (g) | Ricartâ€“Agrawala gather returns `CancelledError` | P12 |
-| (h) | FENCED_SET on a replica returns `+OK` after a partition heals (top severity) | P4 |
+| (h) | FENCED_SET on a replica returns `+OK` after a partition heals (top severity) | **Fixed** in P4 (5b35c46) |
 | (i) | Empty READONLY reason on FENCED_SET quorum failure | P12 |
 | (j) | Key locked after an unpersisted EXEC commit | P5 |
-| (k) | One missed probe round closes the write gate; event-loop fsync stalls | P4 (gate), P7, P12 |
+| (k) | One missed probe round closes the write gate; event-loop fsync stalls | Gate part fixed under Raft in P4 (no majority monitor); P7, P12 |
 | (n) | Deeply nested arrays raise `RecursionError` | P12 |
 | (o) | Lenient length parsing | P12 |
-| (p) | A stale Bully winner rolls back quorum-acknowledged writes (top severity) | P4 |
+| (p) | A stale Bully winner rolls back quorum-acknowledged writes (top severity) | **Fixed** under Raft in P4 (8746447); Bully keeps it (lab mode) |
 | (q) | Snapshot marker from a member that joined during the snapshot | P7 |
+| (r) | Ring rejoin race: a restarted old primary ends one epoch above the failover epoch (lab-only, low) | Not planned unless Ring leaves lab mode |
 
 Fixed: (l) post-session hang (PR #14, follow-ups in PR #21).
 
@@ -71,17 +72,26 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 
 ## P4 results
 
-- Stress (seeds 1–30, frozen tool 7c8848b): **0 violations, 0 inconclusive** (baseline 7/30).
+- Stress (seeds 1â€“30, frozen tool 7c8848b): **0 violations, 0 inconclusive** (baseline 7/30).
 - Failover, 3-node in-process, median of 10: Raft **1.86 s**, Bully 3.75 s before P4.
-- Ring rejoin xfails: item (b) is fixed, but a second Ring race remains (2 of 60 with a data
-  dir), so both stay `xfail(strict=False)` with the reason updated. Ring is a lab mode.
-- Docs: README "P4 — Raft Leader Election", baseline_report (stress row, (b)/(h)/(p) fixed),
+- Ring rejoin xfails: item (b) is fixed, but a second Ring race remains (item (r); 2 of 60 with a
+  data dir), so both stay `xfail(strict=False)` with the reason updated. Ring is a lab mode.
+- Docker (3 nodes + gateway, Raft): the `MINIREDIS_DOCKER_TESTS=1` docker failover test
+  passes for raft, bully and ring; `verify_failover_recovery.py --algorithms raft` passes;
+  manual `docker kill` of leader node-a: node-b won term 2, first `+OK` 1.95 s after the
+  kill, and the pre-kill write survived on every node and through the gateway.
+- Found there and fixed (6db0e9c): healthy Raft replicas answered SET with "minority
+  partition"; they now say `-ERR node is not primary`. Goldens unchanged.
+- `steer_election`: 82 test functions (94 collected items). Not used by the election-safety,
+  vote, term, lease, stickiness and simulator tests (except the asymmetric-cut lease test);
+  the (p) tests use it only for the initial leader.
+- Docs: README "P4 â€” Raft Leader Election", baseline_report (stress row, (b)/(h)/(p) fixed),
   flaky_tests (ring rows fixed, three P4 test races).
 
-Pre-push checks (on ef97ced):
+Pre-push checks (on e8c7189, after the replica refusal fix):
 
-- Full suite in containers: 3.11, 3.12, 3.13 each 1773 passed, 4 skipped, 13 xfailed,
-  2 xpassed (the non-strict ring cases), about 6 min each.
+- Full suite in containers: 3.11, 3.12, 3.13 each 1774 passed, 4 skipped, 13 xfailed,
+  2 xpassed (the non-strict ring cases), about 6 min each (on ef97ced: 1773 passed).
 - Local wall time, six parallel parts: `main` 113 s (1,676 passed) vs branch 109 s (1,773 passed).
 
 ## P4 lease numbers
