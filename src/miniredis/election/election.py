@@ -23,7 +23,8 @@ import grpc
 from miniredis.cluster import WriteAdmissionGate, majority_count
 from miniredis.config import WriteMode
 from miniredis.dispatcher import Dispatcher
-from miniredis.election.leadership import LeadershipMixin, next_epoch
+from miniredis.election.lab_epochs import next_epoch
+from miniredis.election.leadership import LeadershipMixin
 from miniredis.election.metrics import ElectionMetrics
 from miniredis.election.proto import election_pb2, election_pb2_grpc
 from miniredis.health.heartbeat import FailureDetector, stop_watchers

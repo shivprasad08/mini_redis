@@ -7,6 +7,10 @@ service ElectionService {
 	rpc Coordinator (CoordinatorMessage) returns (CoordinatorAck);
 	rpc RingElection (RingElectionMessage) returns (RingElectionAck);
 	rpc RingCoordinator (RingCoordinatorMessage) returns (RingCoordinatorAck);
+	// P4: Raft leader election (miniredis.election.raft). A pre-vote is a
+	// RequestVote with pre_vote set; it changes no state on the voter.
+	rpc RequestVote (VoteRequest) returns (VoteReply);
+	rpc LeaderHeartbeat (LeaderHeartbeatRequest) returns (LeaderHeartbeatReply);
 }
 
 message ElectionMessage {
@@ -60,4 +64,36 @@ message RingCoordinatorMessage {
 message RingCoordinatorAck {
 	bool acknowledged = 1;
 	uint64 lamport_timestamp = 2;
+}
+
+// P4: Raft messages. log_epoch/log_sequence: the candidate's last applied write
+// (term, sequence in that term), compared by the voting rule.
+
+message VoteRequest {
+	uint64 term = 1;
+	string candidate_id = 2;
+	uint64 log_epoch = 3;
+	int64 log_sequence = 4;
+	bool pre_vote = 5;
+	uint64 lamport_timestamp = 6;
+}
+
+message VoteReply {
+	uint64 term = 1;
+	bool granted = 2;
+	bool pre_vote = 3;
+	uint64 lamport_timestamp = 4;
+}
+
+message LeaderHeartbeatRequest {
+	uint64 term = 1;
+	string leader_id = 2;
+	string leader_tcp_address = 3;
+	uint64 lamport_timestamp = 4;
+}
+
+message LeaderHeartbeatReply {
+	uint64 term = 1;
+	bool success = 2;
+	uint64 lamport_timestamp = 3;
 }

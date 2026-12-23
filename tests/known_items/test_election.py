@@ -20,28 +20,23 @@ from miniredis.node import MiniRedisNode
 from miniredis.pubsub import PubSub
 from miniredis.storage import Store
 from tests.known_items._setup import KnownItemSetupError, confirm_replication, known_item_setup, require
-from tests.test_leader_recovery import _bootstrap, _free_ports, _wait_until
+from tests.test_leader_recovery import (
+    NODE_IDS,
+    _bootstrap,
+    _free_ports,
+    _wait_until,
+    leader_write,
+    steer_election,
+)
 
 README = Path(__file__).resolve().parents[2] / "README.md"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="item (b): a ring election proposes int(time.time_ns()) as its epoch (ring.py:222), "
-    "not max(current + 1, time_ns()) like Bully (leadership.py:79), so a node whose clock is "
-    "behind proposes an epoch every node ignores as obsolete (ring.py:327), and the epochs a "
-    "node sees depend on wall-clock skew (P4)",
-)
 async def test_b_ring_election_epoch_is_newer_than_the_current_one(monkeypatch) -> None:
+    """Item (b), fixed in P4: Ring proposes lab_epochs.next_epoch, like Bully."""
     current = time.time_ns()
     proposed = await _ring_proposal(monkeypatch, current, clock_behind_s=5)
     assert proposed > current
-
-
-async def test_b_characterize_ring_epoch_follows_the_wall_clock(monkeypatch) -> None:
-    current = time.time_ns()
-    assert await _ring_proposal(monkeypatch, current, clock_behind_s=5) == current - 5_000_000_000
 
 
 async def _ring_proposal(monkeypatch, current_epoch: int, clock_behind_s: int) -> int:
@@ -81,8 +76,9 @@ def _readme_commands(start: str, end: str) -> list[list[str]]:
     strict=True,
     raises=AssertionError,
     reason="item (d): in the README's Three-Node Demonstration node-b and node-c know each "
-    "other, form a majority before node-a starts and elect node-c (Bully: highest id), so the "
-    "README's next step (cli_client --port 6380, SET) reaches a replica (P4 or README)",
+    "other, form a majority before node-a starts and elect one of themselves (Raft: whichever "
+    "times out first; Bully: node-c), so the README's next step (cli_client --port 6380, SET) "
+    "reaches a replica (README)",
 )
 async def test_d_readme_three_node_demonstration_makes_node_a_primary() -> None:
     with known_item_setup("item (d): start the nodes like the README"):
@@ -92,7 +88,7 @@ async def test_d_readme_three_node_demonstration_makes_node_a_primary() -> None:
 
 async def _start_like_the_readme() -> str:
     """Start the nodes in the README's order. node-a starts only once node-b and node-c
-    have elected node-c, the state a person reaches before opening terminal 3; without
+    have elected one of themselves, the state a person reaches before opening terminal 3; without
     that wait a slow start could let node-a join first (XPASS(strict), CI run 49337982349)."""
     commands = _readme_commands("### Three-Node Demonstration", "#### 2. Perform Writes")
     require(
@@ -117,10 +113,12 @@ async def _start_like_the_readme() -> str:
             config = load_config(argv, environ={})
             if config.node_id == "node-a":
                 try:
-                    await _wait_until(lambda: primaries() == ["node-c"] and agreed(), 15, "node-c")
+                    await _wait_until(
+                        lambda: primaries() in (["node-b"], ["node-c"]) and agreed(), 15, "b or c"
+                    )
                 except AssertionError:
                     raise KnownItemSetupError(
-                        f"node-b and node-c did not elect node-c within 15 s (primaries: {primaries()})"
+                        f"node-b and node-c did not elect a leader within 15 s (primaries: {primaries()})"
                     ) from None
             node = MiniRedisNode(config)
             await node.start()
@@ -218,20 +216,54 @@ async def _stale_node_b_starts_an_election(cluster) -> None:
         await asyncio.sleep(3)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="item (p): a lower-priority Bully node whose Election probe times out declares victory "
-    "although the higher-priority primary is alive (election.py:316-333; accept_coordinator at "
-    ":561-579 does not abort the running round), its catch-up ignores peers that did not answer "
-    "GetProgress (leadership.py:365-370), and the followers adopt its stale state: a write "
-    "acknowledged by a quorum is rolled back on every node. Fix in P4 (Raft election restriction).",
-)
-async def test_p_a_quorum_acknowledged_write_survives_an_election(cluster_factory) -> None:
-    cluster = cluster_factory(election_algo="bully", write_mode="quorum")
-    await _stale_node_b_starts_an_election(cluster)
-    values = [await cluster.command(n, "GET", "k") for n in ("node-a", "node-b", "node-c")]
-    assert values == [b"new"] * 3
+async def _stale_node_b_campaigns_under_raft(cluster, stop_leader: bool) -> None:
+    """The Raft form of the (p) setup: node-c leads, node-b misses ``SET k new`` that
+    node-c and node-a acknowledge as a quorum, then node-b campaigns (with node-c
+    still up, or after it stops)."""
+    with known_item_setup("item (p) setup (Raft)"):
+        await cluster.start(*NODE_IDS)
+        await steer_election(cluster, "node-c")
+        require(await leader_write(cluster, "node-c", "SET", "k", "old") == b"+OK", "SET k old refused")
+        await confirm_replication(cluster, "node-c", ("node-a", "node-b"), timeout=10)
+        cluster.faults.block("node-c", "node-b", {"ReplicateWrite"})
+        reply = await leader_write(cluster, "node-c", "SET", "k", "new")
+        require(reply == b"+OK", f"SET k new (quorum: node-c + node-a) got {reply!r}")
+    if stop_leader:
+        await cluster.stop("node-c")
+    await cluster.nodes["node-b"].election.start_election()
+    cluster.faults.heal()
+
+
+@pytest.mark.parametrize("stop_leader", [False, True], ids=["leader-up", "leader-down"])
+async def test_p_a_quorum_acknowledged_write_survives_an_election(cluster_factory, stop_leader: bool) -> None:
+    """Item (p), fixed in P4 by Raft's voting rule: node-b, which missed the write, gets no
+    vote from node-a (whose log is newer) nor from a leader, so it cannot win."""
+    cluster = cluster_factory(election_algo="raft", write_mode="quorum")
+    await _stale_node_b_campaigns_under_raft(cluster, stop_leader)
+    running = [n for n in NODE_IDS if n in cluster.nodes]
+    await _wait_until(
+        lambda: (
+            len(cluster.primaries()) == 1
+            and all(
+                cluster.follows(n, cluster.primaries()[0]) for n in running if n != cluster.primaries()[0]
+            )
+        ),
+        15,
+        "one leader that every running node follows",
+    )
+    assert cluster.primaries() == (["node-a"] if stop_leader else ["node-c"])
+    values: list[bytes] = []
+
+    async def all_new() -> bool:
+        values[:] = [await cluster.command(n, "GET", "k") for n in running]
+        return values == [b"new"] * len(running)
+
+    for _ in range(100):
+        if await all_new():
+            break
+        await asyncio.sleep(0.1)
+    assert values == [b"new"] * len(running)
+    assert cluster.max_concurrent_primaries == 1
 
 
 async def test_p_characterize_a_stale_node_wins_and_rolls_back_the_write(cluster_factory) -> None:

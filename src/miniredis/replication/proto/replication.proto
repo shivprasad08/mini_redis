@@ -30,6 +30,11 @@ message WriteOp {
   string sender_id = 10;
   uint64 link_seq = 11;
   string link_incarnation = 12;
+  // P4 (Raft): on a leader's first write of its term (sequence 1), the log
+  // position its term continues; a replica whose own position differs refuses.
+  bool history_check = 13;
+  uint64 prev_epoch = 14;
+  int64 prev_sequence = 15;
 }
 
 message Ack {
@@ -57,6 +62,9 @@ message ProgressResponse {
   int64 gap_observed_sequence = 8;
   uint64 lamport_timestamp = 9;
   string primary_node_id = 10;
+  uint64 log_epoch = 11;      // P4: last applied write (term, sequence)
+  int64 log_sequence = 12;
+  uint64 term = 13;           // P4: the node's current term
 }
 
 // Safe state recovery and catch-up snapshot messages
@@ -64,6 +72,7 @@ message ProgressResponse {
 message SyncSnapshotRequest {
   string requester_node_id = 1;
   uint64 lamport_timestamp = 2;
+  uint64 term = 3;            // P4: the requester's current term (the term rule)
 }
 
 message SnapshotItem {
@@ -84,6 +93,9 @@ message SyncSnapshotResponse {
   map<string, string> fencing_watermarks = 8; // M16 fencing high-water marks, key -> token
   string ledger_head = 9;                     // M20 chain head at the snapshot point ("" if not persisted)
   repeated TxnSnapshotState txn_states = 10;  // 2PC: transaction states at the snapshot point
+  uint64 log_epoch = 11;      // P4: the source's log position at the snapshot point
+  int64 log_sequence = 12;
+  uint64 term = 13;           // P4: the source's current term
 }
 
 // M17 Chandy-Lamport snapshot messages. Markers travel on the same FIFO link as
@@ -132,6 +144,7 @@ message ReleaseSnapshotAck {
 message MerkleBeginRequest {
   string requester_node_id = 1;
   uint64 lamport_timestamp = 2;
+  uint64 term = 3;            // P4: the requester's current term (the term rule)
 }
 
 message MerkleBeginResponse {
@@ -148,6 +161,9 @@ message MerkleBeginResponse {
   repeated TxnSnapshotState txn_states = 11;  // 2PC: transaction states at sequence S
   int64 keyspace_bytes = 12;                  // key + value bytes at S (full-snapshot size estimate)
   int64 key_count = 13;
+  uint64 log_epoch = 14;      // P4: the source's log position at sequence S
+  int64 log_sequence = 15;
+  uint64 term = 16;           // P4: the source's current term
 }
 
 // A transaction as the snapshot source knows it, so an installing replica can

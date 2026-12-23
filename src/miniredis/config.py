@@ -36,7 +36,7 @@ __all__ = [
 
 BootstrapRole = Literal["primary", "replica"]
 WriteMode = Literal["async", "quorum"]
-ElectionAlgo = Literal["bully", "ring"]
+ElectionAlgo = Literal["raft", "bully", "ring"]
 MutexAlgo = Literal["ricart-agrawala", "centralized"]
 FsyncPolicy = Literal["always", "batch", "interval"]
 
@@ -58,7 +58,11 @@ class NodeConfig:
     simulate_latency_ms: float = 0.0
     clock_skew_ms: float = 0.0
     mutex_algo: MutexAlgo = "ricart-agrawala"
-    election_algo: ElectionAlgo = "bully"
+    election_algo: ElectionAlgo = "raft"
+    # Raft (P4): heartbeat H, minimum election timeout T_min, lease = T_min - margin.
+    raft_heartbeat_ms: int = 150
+    raft_election_timeout_ms: int = 1500
+    raft_drift_margin_ms: int = 500
     reconcile_interval_seconds: float = 1.0
     # Test hook for simulating network faults: (rpc_name, target_address) -> allowed.
     rpc_filter: Callable[[str, str], bool] | None = None
@@ -248,6 +252,9 @@ def node_config_from_settings(values: Mapping[str, Any]) -> NodeConfig:
         clock_skew_ms=values["clock_skew_ms"],
         mutex_algo=values["mutex_algo"],
         election_algo=values["election_algo"],
+        raft_heartbeat_ms=values["raft_heartbeat_ms"],
+        raft_election_timeout_ms=values["raft_election_timeout_ms"],
+        raft_drift_margin_ms=values["raft_drift_margin_ms"],
         data_dir=data_dir,
         fsync_policy=values["fsync_policy"],
         fsync_interval_ms=values["fsync_interval_ms"],
@@ -268,4 +275,19 @@ def load_config(argv: Sequence[str] | None = None, environ: Mapping[str, str] | 
 
     config = node_config_from_settings(resolve_settings(argv, environ))
     check_config(config)
+    check_raft_timings(config)
     return config
+
+
+def check_raft_timings(config: NodeConfig) -> None:
+    """The lease is safe only with H <= L/5 and 0 < margin < T_min (see raft_core)."""
+    from miniredis.election.raft_core import RaftTimings
+
+    try:
+        RaftTimings(
+            heartbeat_s=config.raft_heartbeat_ms / 1000.0,
+            election_timeout_s=config.raft_election_timeout_ms / 1000.0,
+            drift_margin_s=config.raft_drift_margin_ms / 1000.0,
+        ).check()
+    except ValueError as exc:
+        raise ConfigError(f"raft timings: {exc}") from None

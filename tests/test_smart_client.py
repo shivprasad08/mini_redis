@@ -14,20 +14,14 @@ from miniredis.smart_client import (
     SmartClient,
     UncertainWriteError,
 )
-from tests.test_leader_recovery import NODE_IDS, LocalCluster, _free_ports, _wait_until
+from tests.test_leader_recovery import NODE_IDS, LocalCluster, _free_ports, _wait_until, steer_election
 
 
 @pytest.fixture
 async def cluster():
     c = LocalCluster()
     await c.start(*NODE_IDS)
-    await _wait_until(
-        lambda: (
-            c.primaries() == ["node-a"] and c.follows("node-b", "node-a") and c.follows("node-c", "node-a")
-        ),
-        10,
-        "bootstrap",
-    )
+    await steer_election(c, "node-a", timeout=10)
     yield c
     await c.close()
 
@@ -61,11 +55,12 @@ async def test_writes_continue_after_primary_failover(cluster) -> None:
     )
     await cluster.stop("node-a")
     await client.set("after", "2")  # retried until the new primary is elected
-    assert client.primary == f"127.0.0.1:{cluster.tcp['node-c']}"
+    (leader,) = cluster.primaries()  # Raft: node-b or node-c, whichever won
+    assert leader != "node-a" and client.primary == f"127.0.0.1:{cluster.tcp[leader]}"
     assert client.rediscoveries > 0
     assert await client.get("before") == b"1" and await client.get("after") == b"2"
     status = await client.status()
-    assert status["primary"] == "node-c"
+    assert status["primary"] == leader
     assert (
         next(n for n in status["nodes"] if n["address"].endswith(str(cluster.tcp["node-a"])))["healthy"]
         is False

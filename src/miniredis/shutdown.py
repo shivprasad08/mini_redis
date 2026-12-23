@@ -55,6 +55,7 @@ async def shutdown(node: MiniRedisNode) -> None:
         node._majority_monitor.stop() if node._majority_monitor is not None else None,
         election.failure_detector.stop() if election and election.failure_detector else None,
         election.time_synchronizer.stop() if election and election.time_synchronizer else None,
+        election.stop_background() if election is not None and hasattr(election, "stop_background") else None,
     )
     # 3. Outbound channels: replication, links, locks, election.
     replicator = node.dispatcher.replicator

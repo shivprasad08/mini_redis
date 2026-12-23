@@ -143,8 +143,14 @@ class WritePath:
 
     def refusal(self) -> bytes | None:
         """The error for a node that must not accept writes now, else None."""
-        if not self._write_gate.can_serve_writes:
-            return encode_error("ERR minority partition, refusing writes")
+        gate = self._write_gate
+        if not gate.can_serve_writes:
+            if gate.leased:
+                # Raft has no majority monitor: a closed gate means "not the leader". A leader
+                # whose lease ended (e.g. while this write waited for the commit lock) has
+                # just been stepped down by the gate's lease check, synchronously.
+                return encode_error("ERR node is not primary")
+            return encode_error("ERR minority partition, refusing writes")  # Bully, Ring
         if not self._writes_enabled:
             return encode_error("ERR node is not primary")
         return None

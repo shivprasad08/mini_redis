@@ -23,7 +23,14 @@ from miniredis.membership.gossip import Gossip
 from miniredis.membership.proto import membership_pb2
 from miniredis.node import NodeConfig
 from miniredis.peer_channel import open_peer_channel
-from tests.test_leader_recovery import FaultInjector, LocalCluster, _free_ports, _wait_until
+from tests.test_leader_recovery import (
+    FaultInjector,
+    LocalCluster,
+    _free_ports,
+    _wait_until,
+    leader_write,
+    steer_election,
+)
 
 CORE = ("node-a", "node-b", "node-c")
 ALL = (*CORE, "node-d")
@@ -77,15 +84,7 @@ async def mcluster(tmp_path: Path):
         cluster = MemberCluster(tmp_path if persistent else None, **kwargs)
         clusters.append(cluster)
         await cluster.start(*CORE)
-        await _wait_until(
-            lambda: (
-                cluster.primaries() == ["node-a"]
-                and cluster.follows("node-b", "node-a")
-                and cluster.follows("node-c", "node-a")
-            ),
-            10,
-            "bootstrap",
-        )
+        await steer_election(cluster, "node-a", timeout=10)
         return cluster
 
     yield make
@@ -173,7 +172,7 @@ async def test_killed_node_is_suspected_then_dead_and_false_suspicion_is_refuted
 async def test_join_learner_catches_up_then_becomes_voter(mcluster) -> None:
     cluster = await mcluster()
     for i in range(5):
-        assert await cluster.command("node-a", "SET", f"pre{i}", str(i)) == b"+OK"
+        assert await leader_write(cluster, "node-a", "SET", f"pre{i}", str(i)) == b"+OK"
     await _join_d(cluster)
 
     for n in cluster.nodes:
@@ -187,7 +186,7 @@ async def test_join_learner_catches_up_then_becomes_voter(mcluster) -> None:
         assert await cluster.command("node-d", "GET", f"pre{i}") == str(i).encode(), (
             "caught up from the snapshot"
         )
-    assert await cluster.command("node-a", "SET", "post", "join") == b"+OK"
+    assert await leader_write(cluster, "node-a", "SET", "post", "join") == b"+OK"
     await _wait_until(lambda: cluster.in_sync("node-d", "node-a"), 10, "node-d receives new writes")
     assert await cluster.command("node-d", "GET", "post") == b"join"
     assert cluster.max_concurrent_primaries == 1
@@ -272,13 +271,18 @@ async def test_split_brain_safety_after_join(mcluster) -> None:
     assert not cluster.same_epoch_overlap
 
 
-@pytest.mark.parametrize("election_algo", ["bully", "ring"])
+@pytest.mark.parametrize("election_algo", ["raft", "bully", "ring"])
 async def test_election_with_four_voters(mcluster, election_algo: str) -> None:
     cluster = await mcluster(election_algo=election_algo)
     await _join_d(cluster)
     await cluster.stop("node-a")
-    await _wait_until(lambda: cluster.primaries() == ["node-d"], 20, "highest voter node-d elected by 3 of 4")
-    assert await cluster.command("node-d", "SET", "k", "v") == b"+OK"
+    if election_algo == "raft":  # any up-to-date voter may win: let node-d campaign
+        await steer_election(cluster, "node-d", timeout=20)
+    else:
+        await _wait_until(
+            lambda: cluster.primaries() == ["node-d"], 20, "highest voter node-d elected by 3 of 4"
+        )
+    assert await leader_write(cluster, "node-d", "SET", "k", "v") == b"+OK"
     await _wait_until(
         lambda: cluster.in_sync("node-b", "node-d") and cluster.in_sync("node-c", "node-d"),
         10,
@@ -291,7 +295,7 @@ async def test_quorum_writes_use_the_new_majority(mcluster) -> None:
     cluster = await mcluster(write_mode="quorum")
     await _join_d(cluster)
     await cluster.stop("node-b")
-    assert await cluster.command("node-a", "SET", "k1", "v") == b"+OK", "3 of 4 voters is a majority"
+    assert await leader_write(cluster, "node-a", "SET", "k1", "v") == b"+OK", "3 of 4 voters is a majority"
     await cluster.stop("node-c")
     # node-a + node-d would be a majority of the old 3-voter set, but not of 4.
     await _wait_until(
@@ -427,11 +431,7 @@ class EpochMonitor:
 
 async def _fail_over_to_c(cluster: MemberCluster) -> None:
     await cluster.stop("node-a")
-    await _wait_until(
-        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"),
-        15,
-        "node-c takes over",
-    )
+    await steer_election(cluster, "node-c")
 
 
 async def test_new_leader_completes_a_prepared_change_before_its_own(mcluster) -> None:
@@ -479,9 +479,12 @@ async def test_returning_old_primary_does_not_override_the_new_leader(mcluster) 
     base = a.membership.config
     member_b = base.voters["node-b"]
     # node-a committed REMOVE node-b locally (epoch 1) and failed before anyone else saw it.
+    # Cut off first: gossip would otherwise spread the stale configuration before the stop.
+    cluster.faults.isolate("node-a")
     stale = base.with_change("REMOVE", member_b, term_a)
     assert await a.membership.adopt(stale, "test: committed only on the old primary")
     await _fail_over_to_c(cluster)
+    cluster.faults.heal()
 
     c = cluster.nodes["node-c"]
     ok, error = await c.membership.propose(
@@ -572,8 +575,9 @@ async def test_ring_is_rebuilt_from_the_committed_voters(mcluster) -> None:
     )
 
 
-async def test_bully_with_four_voters_needs_three(mcluster) -> None:
-    cluster = await mcluster()
+@pytest.mark.parametrize("election_algo", ["raft", "bully"])
+async def test_four_voters_need_three_to_elect(mcluster, election_algo: str) -> None:
+    cluster = await mcluster(election_algo=election_algo)
     await _join_d(cluster)
     assert cluster.nodes["node-a"].membership.config.majority == 3
     await cluster.stop("node-a")

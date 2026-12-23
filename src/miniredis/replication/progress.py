@@ -60,6 +60,12 @@ class ProgressSnapshot:
     gap_detected: bool
     gap_expected_sequence: int  # 0 when no gap
     gap_observed_sequence: int  # 0 when no gap
+    # Log position (P4): the (term, sequence) of the last write applied, or of the
+    # leader state installed by a snapshot. Unlike ``epoch``, never moved by merely
+    # learning of a newer leader. Raft's voting rule compares it.
+    log_epoch: int = 0
+    log_sequence: int = 0
+    history_mismatch: bool = False  # a new leader's first write did not continue this history
 
 
 def _canonical_op(
@@ -115,6 +121,8 @@ class ReplicationProgress:
         self._gap_detected = False
         self._gap_expected_sequence = 0
         self._gap_observed_sequence = 0
+        self._log_position = (0, 0)
+        self._history_mismatch = False
         self._lock = threading.Lock()
 
     # ── role / epoch management ──────────────────────────────────────
@@ -198,6 +206,7 @@ class ReplicationProgress:
 
             # Contiguous write — advance and fingerprint.
             self._last_applied_sequence = sequence
+            self._log_position = (epoch, sequence)
             canonical = _canonical_op(epoch, sequence, op_type, key, value, ttl_seconds, expiry_deadline_ms)
             self._history_digest = _chain_digest(self._history_digest, canonical)
 
@@ -214,6 +223,15 @@ class ReplicationProgress:
             self._gap_detected = True
             self._gap_expected_sequence = expected_sequence
             self._gap_observed_sequence = observed_sequence
+
+    def log_position(self) -> tuple[int, int]:
+        with self._lock:
+            return self._log_position
+
+    def record_history_mismatch(self) -> None:
+        """A new leader's first write expected another history: re-sync from it."""
+        with self._lock:
+            self._history_mismatch = True
 
     def reset_gap(self) -> None:
         """Explicitly clear a previously detected gap.
@@ -234,6 +252,7 @@ class ReplicationProgress:
         sequence: int,
         history_digest: str,
         role: Role = "replica",
+        log_position: tuple[int, int] | None = None,
     ) -> None:
         """Restore progress tracker state from a verified leader snapshot.
 
@@ -245,6 +264,10 @@ class ReplicationProgress:
             self._epoch = epoch
             self._last_applied_sequence = sequence
             self._history_digest = history_digest
+            # The source's own log position when it sent one; a ledger checkpoint or
+            # repair record stores (epoch, sequence), which is at or above it.
+            self._log_position = log_position if log_position is not None else (epoch, sequence)
+            self._history_mismatch = False
             self._gap_detected = False
             self._gap_expected_sequence = 0
             self._gap_observed_sequence = 0
@@ -263,6 +286,9 @@ class ReplicationProgress:
                 gap_detected=self._gap_detected,
                 gap_expected_sequence=self._gap_expected_sequence,
                 gap_observed_sequence=self._gap_observed_sequence,
+                log_epoch=self._log_position[0],
+                log_sequence=self._log_position[1],
+                history_mismatch=self._history_mismatch,
             )
 
     # ── convenience properties (read-only, for introspection) ────────

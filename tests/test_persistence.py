@@ -17,12 +17,19 @@ import pytest
 from miniredis.ledger import LedgerCorruptionError, verify_file
 from miniredis.node import MiniRedisNode, NodeConfig
 from miniredis.replication.proto import replication_pb2
-from tests.test_leader_recovery import NODE_IDS, LocalCluster, _free_ports, _wait_until
+from tests.test_leader_recovery import (
+    NODE_IDS,
+    LocalCluster,
+    _free_ports,
+    _wait_until,
+    leader_write,
+    steer_election,
+)
 
 
 class PersistentCluster(LocalCluster):
     def __init__(self, base: Path, fsync_policy: str = "always", **kw) -> None:
-        super().__init__(**kw)
+        super().__init__(data_dir=base, **kw)
         self.base = base
         self.fsync_policy = fsync_policy
 
@@ -44,15 +51,7 @@ async def pcluster(tmp_path: Path):
         cluster = PersistentCluster(tmp_path, **kwargs)
         clusters.append(cluster)
         await cluster.start(*NODE_IDS)
-        await _wait_until(
-            lambda: (
-                cluster.primaries() == ["node-a"]
-                and cluster.follows("node-b", "node-a")
-                and cluster.follows("node-c", "node-a")
-            ),
-            10,
-            "bootstrap",
-        )
+        await steer_election(cluster, "node-a", timeout=10)
         return cluster
 
     yield make
@@ -158,9 +157,9 @@ async def test_verify_detects_tampering_and_corrupted_ledger_refuses_start(tmp_p
 async def test_replicated_writes_build_identical_chains(pcluster) -> None:
     cluster = await pcluster()
     for i in range(10):
-        assert await cluster.command("node-a", "SET", f"k{i}", str(i)) == b"+OK"
-    assert await cluster.command("node-a", "DEL", "k3") == b":1"
-    assert await cluster.command("node-a", "EXPIRE", "k4", "600") == b":1"
+        assert await leader_write(cluster, "node-a", "SET", f"k{i}", str(i)) == b"+OK"
+    assert await leader_write(cluster, "node-a", "DEL", "k3") == b":1"
+    assert await leader_write(cluster, "node-a", "EXPIRE", "k4", "600") == b":1"
     await _wait_until(
         lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "sync"
     )
@@ -182,7 +181,7 @@ async def test_replicated_writes_build_identical_chains(pcluster) -> None:
 
 async def test_duplicate_replication_message_is_not_logged_twice(pcluster) -> None:
     cluster = await pcluster()
-    assert await cluster.command("node-a", "SET", "k", "v") == b"+OK"
+    assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
     await _wait_until(lambda: cluster.in_sync("node-b", "node-a"), 5, "sync")
     replica = cluster.nodes["node-b"]
     before = replica.ledger.record_count
@@ -206,7 +205,9 @@ async def test_duplicate_replication_message_is_not_logged_twice(pcluster) -> No
 
 async def test_concurrent_clients_get_contiguous_logged_sequences(pcluster) -> None:
     cluster = await pcluster(fsync_policy="batch")
-    replies = await asyncio.gather(*(cluster.command("node-a", "SET", f"c{i}", str(i)) for i in range(50)))
+    replies = await asyncio.gather(
+        *(leader_write(cluster, "node-a", "SET", f"c{i}", str(i)) for i in range(50))
+    )
     assert all(r == b"+OK" for r in replies)
     records = [json.loads(line) for line in cluster.ledger_path("node-a").read_bytes().splitlines()]
     assert [r["seq"] for r in records] == list(range(1, 51))
@@ -220,19 +221,17 @@ async def test_concurrent_clients_get_contiguous_logged_sequences(pcluster) -> N
 async def test_failover_rejoin_and_continued_writes_keep_ledgers_consistent(pcluster) -> None:
     cluster = await pcluster()
     for i in range(3):
-        assert await cluster.command("node-a", "SET", f"pre{i}", str(i)) == b"+OK"
+        assert await leader_write(cluster, "node-a", "SET", f"pre{i}", str(i)) == b"+OK"
     await _wait_until(lambda: cluster.in_sync("node-c", "node-a"), 5, "sync")
 
     await cluster.stop("node-a")
-    await _wait_until(
-        lambda: cluster.primaries() == ["node-c"] and cluster.follows("node-b", "node-c"), 15, "failover"
-    )
+    await steer_election(cluster, "node-c")
     for i in range(2):
-        assert await cluster.command("node-c", "SET", f"post{i}", str(i)) == b"+OK"
+        assert await leader_write(cluster, "node-c", "SET", f"post{i}", str(i)) == b"+OK"
 
     await cluster.start("node-a")  # restarts from its own (older) ledger
     await _wait_until(lambda: cluster.in_sync("node-a", "node-c"), 15, "node-a rejoins")
-    assert await cluster.command("node-c", "SET", "later", "x") == b"+OK"
+    assert await leader_write(cluster, "node-c", "SET", "later", "x") == b"+OK"
     await _wait_until(
         lambda: (
             cluster.in_sync("node-a", "node-c")
@@ -256,7 +255,7 @@ async def test_failover_rejoin_and_continued_writes_keep_ledgers_consistent(pclu
 async def test_full_cluster_restart_recovers_replicated_data(pcluster) -> None:
     cluster = await pcluster()
     for i in range(5):
-        assert await cluster.command("node-a", "SET", f"k{i}", str(i)) == b"+OK"
+        assert await leader_write(cluster, "node-a", "SET", f"k{i}", str(i)) == b"+OK"
     await _wait_until(
         lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "sync"
     )
@@ -280,7 +279,7 @@ async def test_full_cluster_restart_recovers_replicated_data(pcluster) -> None:
 
 async def test_snapshot_includes_ledger_heads(pcluster) -> None:
     cluster = await pcluster()
-    assert await cluster.command("node-a", "SET", "k", "v") == b"+OK"
+    assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
     await _wait_until(
         lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 5, "sync"
     )

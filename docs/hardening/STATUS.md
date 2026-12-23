@@ -1,0 +1,170 @@
+# Production hardening: status
+
+Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
+file at the start of every working session; update it on the branch that changes it.
+
+Last updated: 2026-12-23, on `feat/raft-election` (from `main` at 994ac95).
+
+## Phases
+
+| Phase | Scope | State |
+|---|---|---|
+| P1 | Repo hygiene, tooling and CI | Done (PR #1) |
+| P2 | Refactor for change, no behavior change (command registry, `WritePath`, one config system) | Done (PR #1) |
+| P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
+| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **Done, ready to push** (2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
+| P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Planned |
+| P6 | Reads and docs: linearizable reads from replicas, redirects, README startup commands (d) | Planned |
+| P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
+| P8 | Not defined yet | — |
+| P9 | Throughput: the commit lock held across the quorum round trip (f) | Planned |
+| P10 | Not defined yet | — |
+| P11 | Not defined yet | — |
+| P12 | Limits and hardening: parser limits (c, n, o), RA gather (g), FENCED_SET quorum reason (i), fsync off the event loop (k) | Planned |
+| P13–P17 | Not defined yet | — |
+
+Only the scopes above are recorded in the repo (baseline report, test reasons, TODO tags).
+The undefined phases are left blank on purpose rather than guessed.
+
+## Open items
+
+From [docs/chaos/baseline_report.md](../chaos/baseline_report.md), section 3:
+
+| Item | Summary | Fix in |
+|---|---|---|
+| (a) | A refused quorum write stays on the replicas that acked it | P5 |
+| (b) | Ring election epochs come from the wall clock | **Fixed** in P4 (8746447) |
+| (c) | Unbounded parser buffer | P12 |
+| (d) | README "Three-Node Demonstration" elects node-c | P6 |
+| (e) | Async mode loses acknowledged writes on failover (by design) | P5 (quorum default) |
+| (f) | Quorum throughput ceiling (commit lock) | P9 |
+| (g) | Ricart–Agrawala gather returns `CancelledError` | P12 |
+| (h) | FENCED_SET on a replica returns `+OK` after a partition heals (top severity) | **Fixed** in P4 (5b35c46) |
+| (i) | Empty READONLY reason on FENCED_SET quorum failure | P12 |
+| (j) | Key locked after an unpersisted EXEC commit | P5 |
+| (k) | One missed probe round closes the write gate; event-loop fsync stalls | Gate part fixed under Raft in P4 (no majority monitor); P7, P12 |
+| (n) | Deeply nested arrays raise `RecursionError` | P12 |
+| (o) | Lenient length parsing | P12 |
+| (p) | A stale Bully winner rolls back quorum-acknowledged writes (top severity) | **Fixed** under Raft in P4 (8746447); Bully keeps it (lab mode) |
+| (q) | Snapshot marker from a member that joined during the snapshot | P7 |
+| (r) | Ring rejoin race: a restarted old primary ends one epoch above the failover epoch (lab-only, low) | Not planned unless Ring leaves lab mode |
+
+Fixed: (l) post-session hang (PR #14, follow-ups in PR #21).
+
+Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.md).
+
+## P4 acceptance (from the brief)
+
+- `test_p_a_quorum_acknowledged_write_survives_an_election` and the (h) and (b) xfail tests
+  pass with their xfail marks removed; the `strict=False` ring rejoin xfails resolved or
+  removed with a reason.
+- New tests for votes, term persistence across restart, pre-vote, the lease and leader
+  stickiness.
+- Election safety: at most one leader per term across 1,000 randomized in-process runs.
+- Stress proof: `python -m miniredis.testing.chaos.stress`, seeds 1–30, 0 violations and
+  0 inconclusive (baseline on `main`: 7 of 30). Both counts in the PR description.
+- Full suite green on Python 3.11, 3.12 and 3.13 (containers), with wall time against `main`.
+
+## Next steps
+
+1. The user pushes `feat/raft-election` (PR #24) and merges once all checks pass.
+2. Next branch, right after the merge (pulled forward from P12): ledger fsync off the event
+   loop (`ledger.py` `_append`), keeping the order and the rule that a write is
+   acknowledged only after its fsync; measure event-loop stalls and Raft step-downs
+   before and after on Windows. Plan first.
+3. P5: Raft log replication (items (a), (j); quorum as the safe default).
+
+## P4 results
+
+- Stress (seeds 1–30, frozen tool 7c8848b): **0 violations, 0 inconclusive** (baseline 7/30).
+- Failover, 3-node in-process, median of 10: Raft **1.86 s**, Bully 3.75 s before P4.
+- Ring rejoin xfails: item (b) is fixed, but a second Ring race remains (item (r); 2 of 60 with a
+  data dir), so both stay `xfail(strict=False)` with the reason updated. Ring is a lab mode.
+- Docker (3 nodes + gateway, Raft): the `MINIREDIS_DOCKER_TESTS=1` docker failover test
+  passes for raft, bully and ring; `verify_failover_recovery.py --algorithms raft` passes;
+  manual `docker kill` of leader node-a: node-b won term 2, first `+OK` 1.95 s after the
+  kill, and the pre-kill write survived on every node and through the gateway.
+- Found there and fixed (6db0e9c): healthy Raft replicas answered SET with "minority
+  partition"; they now say `-ERR node is not primary`. Goldens unchanged.
+- `steer_election`: 82 test functions (94 collected items). Not used by the election-safety,
+  vote, term, lease, stickiness and simulator tests (except the asymmetric-cut lease test);
+  the (p) tests use it only for the initial leader.
+- Docs: README "P4 — Raft Leader Election", baseline_report (stress row, (b)/(h)/(p) fixed),
+  flaky_tests (ring rows fixed, three P4 test races).
+
+Lease gap closed (da8a3f6): a write that waited for the commit lock while the leader's
+lease ended (before the next tick) was refused with "minority partition". The write gate's
+lease check now steps the leader down synchronously, so the write is refused with
+`-ERR node is not primary` before anything is applied; under Raft a closed gate always says
+"not primary", "minority partition" stays for Bully/Ring. Goldens unchanged (63/63).
+Containers on da8a3f6: 3.11, 3.12, 3.13 each 1798 passed, 4 skipped, 13 xfailed, 2 xpassed.
+
+PR #24 CI follow-up 2 (31d1270), CI run 51281636655: the 1,000-seed simulator test hit
+the 60 s timeout (ubuntu and windows py3.11; on Windows the timeout ended the process, so no
+FAILED line). It is now ten batches of 100 seeds: 15.5–16.0 s each at `--cpus=0.5` with
+coverage. test_merkle's repair test (windows py3.13): node-a's lease ran out during a stall
+and it stepped down (correct Raft behaviour; likely the ledger's synchronous fsync on the
+shared event loop, item (k)). Writes after setup in the steered tests go through
+`leader_write` / `leader_transaction`: retry only on `-ERR node is not primary` (refused
+before anything is applied), steer the same node back in, log each re-steer, fail after 3.
+Merkle repair test 20/20 on Windows (0 re-steers). Containers on 31d1270: 3.11 and 3.13
+1797 passed, 4 skipped, 13 xfailed, 2 xpassed; 3.12 the same except 14 xfailed, 1 xpassed
+(one ring rejoin case, item (r), failed as allowed).
+
+PR #24 CI follow-up (3f51288): `test_fast_restart_before_failure_detection` timed out on
+macos py3.12 and windows py3.13. Not a Raft bug: node-a restarts with its data dir and may
+win term 2 (node-a won 6 of 50 under load), but the test waited for a leader other than
+node-a. Now parametrized (data kept: any leader of a newer term; write log lost: never
+node-a) with the deadline 3 * (T_min + T_max) + 1.5 s from the config; 50/50 under suite
+load, 30/30 with `--cpus=0.5`. Added a RaftCore restart test, the simulator's end-of-run
+liveness check and fast-restart scenario (with two mutation tests). Stress re-run on
+3f51288 (seeds 1–30, tool unchanged): 30 linearizable, 0 violations, 0 inconclusive,
+0 errors; leadership moved in 29 of 30 (seed 30 kept one primary);
+`artifacts/stress/20261223-131433`. Local suite: 1782 passed, 4 skipped, 13 xfailed,
+2 xpassed.
+
+Pre-push checks (on e8c7189, after the replica refusal fix):
+
+- Full suite in containers: 3.11, 3.12, 3.13 each 1774 passed, 4 skipped, 13 xfailed,
+  2 xpassed (the non-strict ring cases), about 6 min each (on ef97ced: 1773 passed).
+- Local wall time, six parallel parts: `main` 113 s (1,676 passed) vs branch 109 s (1,773 passed).
+
+## P4 lease numbers
+
+| Name | Setting | Default | Rule |
+|---|---|---|---|
+| H, heartbeat | `raft_heartbeat_ms` | 150 ms | H <= L/5 |
+| T_min, election timeout | `raft_election_timeout_ms` | 1500 ms | timeouts drawn from [T_min, 2 T_min] |
+| Drift margin | `raft_drift_margin_ms` | 500 ms | 0 < margin < T_min |
+| L, lease | derived | 1000 ms | L = T_min - margin |
+
+The lease ends L after the send time of the latest heartbeat (or vote) round a majority
+acknowledged. A node that acknowledged it grants no vote for T_min, so a cut-off leader
+stops writing about `margin` before anyone else can win. Clocks are monotonic only. The
+rules are checked when the config loads. Tests: [test_raft_lease.py](../../tests/test_raft_lease.py).
+
+## P4 test changes (e)
+
+- Clusters default to Raft. `steer_election(cluster, winner)` (tests/test_leader_recovery.py)
+  lets only the chosen node campaign until it leads and the others have synced from it, so
+  tests that need a known leader do not depend on timeouts; under Bully/Ring it only waits.
+- Tests that restart a Raft node use `data_dir=tmp_path`; `LocalCluster.start` refuses an
+  in-memory Raft restart (it would forget its term and vote).
+- Bully-only behaviour stays pinned to `election_algo="bully"`: the (h) gate test, the
+  asymmetric-partition test and the (p) characterization. Raft has its own tests for each.
+- Simulator: `python -m miniredis.testing.raft_sim --runs 1000`
+  ([raft_sim.py](../../src/miniredis/testing/raft_sim.py)); six mutation tests break one
+  mechanism each and check that the runs catch it.
+
+## P4 decisions
+
+- FENCED_SET on a non-leader: `-READONLY <reason>`. One recorded golden changed:
+  `fenced_set_on_replica` (`+OK` was the item (h) defect) is now `-READONLY node is not primary`.
+- A replica moves back to older state only from the leader it accepted for its current
+  term, and only when that term is newer than its last applied write
+  ([adoption.py](../../src/miniredis/replication/adoption.py)).
+- Term rule: every replica-side request (write, heartbeat, sync, Merkle) carries the
+  sender's term; lower is refused, higher is adopted and persisted, a leader steps down.
+- Internal .proto changes so far: `RequestVote`, `LeaderHeartbeat` (election);
+  `WriteOp.history_check/prev_epoch/prev_sequence`, `term` and `log_epoch/log_sequence` on
+  progress, snapshot and Merkle messages (replication). Client protocol and ledger unchanged.

@@ -8,7 +8,7 @@ import json
 import pytest
 
 from miniredis.gateway import serve
-from tests.test_leader_recovery import NODE_IDS, LocalCluster, _free_ports, _wait_until
+from tests.test_leader_recovery import NODE_IDS, LocalCluster, _free_ports, steer_election
 
 
 async def http(
@@ -30,15 +30,7 @@ async def http(
 async def gateway():
     cluster = LocalCluster()
     await cluster.start(*NODE_IDS)
-    await _wait_until(
-        lambda: (
-            cluster.primaries() == ["node-a"]
-            and cluster.follows("node-b", "node-a")
-            and cluster.follows("node-c", "node-a")
-        ),
-        10,
-        "bootstrap",
-    )
+    await steer_election(cluster, "node-a", timeout=10)
     port = _free_ports(1)[0]
     server = await serve([f"127.0.0.1:{cluster.tcp[n]}" for n in NODE_IDS], "127.0.0.1", port)
     yield cluster, port
@@ -108,7 +100,7 @@ async def test_status_reflects_failover_and_gateway_keeps_writing(gateway) -> No
     status, body = await http(port, "PUT", "/kv/after", b'{"value": "failover"}')
     assert status == 200, body
     _, body = await http(port, "GET", "/status")
-    assert body["primary"] == "node-c"
+    assert body["primary"] in ("node-b", "node-c") and [body["primary"]] == cluster.primaries()
     assert (
         next(n for n in body["nodes"] if n["address"].endswith(str(cluster.tcp["node-a"])))["healthy"]
         is False

@@ -38,6 +38,7 @@ def test_lab_mode_is_on_by_default_and_settable_from_every_source(tmp_path: Path
     ("flags", "setting", "message"),
     [
         (["--election-algo", "ring"], {"election_algo": "ring"}, "election_algo 'ring' needs lab_mode"),
+        (["--election-algo", "bully"], {"election_algo": "bully"}, "election_algo 'bully' needs lab_mode"),
         (["--clock-skew-ms", "-5"], {"clock_skew_ms": -5.0}, "clock_skew_ms -5 needs lab_mode"),
         (
             ["--simulate-latency-ms", "1"],

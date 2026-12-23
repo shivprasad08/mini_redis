@@ -84,15 +84,17 @@ Stop the service that is currently primary (here `node-a`):
   ```
 
 #### Step C: Observe Failover & Promotion
-1. Replicas detect missing heartbeats: `PRIMARY DECLARED DEAD`.
-2. The election runs among the survivors (Bully: the highest live node id wins — `node-c` here).
-3. The dashboard shows the new ★ PRIMARY with a higher epoch.
+1. The replicas stop receiving the leader's Raft heartbeats; after their election timeout
+   (1.5–3 s) one of them runs a pre-vote, then an election in the next term.
+2. The survivor with the most recent log wins (Raft: either `node-b` or `node-c`; Bully,
+   a lab mode, picks the highest live node id).
+3. The dashboard shows the new ★ PRIMARY with a higher term (epoch).
 
 #### Step D: Verify Data and Rejoin
 
 ```bash
-python -m miniredis.cli_client --port 6382     # node-c, the new primary
-docker compose start node-a                     # rejoins as a replica of node-c and catches up
+python -m miniredis.cli_client --port 6382     # node-c (6381 if node-b won; ROLE tells you)
+docker compose start node-a                     # rejoins as a replica of the new leader and catches up
 ```
 
 ```text
@@ -362,7 +364,7 @@ A **sequence gap** is permanent once detected. It is never automatically cleared
 
 ### Election Epoch and Applied Sequence Semantics
 
-An election epoch is monotonically increasing. Each new primary that wins an election (Bully or Ring), and the primary that bootstraps a brand-new cluster, gets a new epoch (`max(previous + 1, time_ns())`). Epoch `0` means "this process has not learned any leadership yet" (fresh or restarted node). When a new epoch starts, the per-epoch sequence counter resets to 0. The history fingerprint is **not** reset — it accumulates across epoch transitions so divergence can be detected even when two nodes both start a new epoch at sequence 0.
+An election epoch is monotonically increasing. Under Raft (the default) the epoch is the Raft **term**: 1, 2, 3, …, persisted with the node's vote and never derived from a clock. The Bully and Ring comparison modes (lab_mode) give each new primary `max(previous + 1, time_ns())` instead. Epoch `0` means "this process has not learned any leadership yet" (fresh node). When a new epoch starts, the per-epoch sequence counter resets to 0. The history fingerprint is **not** reset — it accumulates across epoch transitions so divergence can be detected even when two nodes both start a new epoch at sequence 0.
 
 ### History Fingerprint Purpose and Limitations
 
@@ -391,13 +393,13 @@ The command takes no arguments. It queries every configured replica via a `GetPr
 ```json
 {
   "primary_node_id": "node-a",
-  "primary_epoch": 1728634891234567890,
+  "primary_epoch": 3,
   "primary_last_applied_sequence": 5,
   "nodes": [
     {
       "node_id": "node-a",
       "role": "primary",
-      "epoch": 1728634891234567890,
+      "epoch": 3,
       "last_applied_sequence": 5,
       "history_digest": "3b4c5d...",
       "status": "LOCAL_PRIMARY",
@@ -406,7 +408,7 @@ The command takes no arguments. It queries every configured replica via a `GetPr
     {
       "node_id": "node-b",
       "role": "replica",
-      "epoch": 1728634891234567890,
+      "epoch": 3,
       "last_applied_sequence": 5,
       "history_digest": "3b4c5d...",
       "status": "IN_SYNC",
@@ -492,15 +494,20 @@ Expected results:
 - `test_mutex.py` & `test_mutex_integration.py` — 22 tests covering mutual exclusion and fencing tokens.
 - `test_ring_election.py` & `test_election_comparison.py` — 6 tests covering ring election and algorithm comparison.
 - `test_deployment.py` — 5 tests validating Docker and Terraform deployment configurations.
-- `test_leader_recovery.py` — 26 tests covering safe bootstrap, failover, old-primary rejoin (Bully and Ring, async and quorum), epoch fencing, symmetric and asymmetric partitions, replica repair (gap, stalled lag, divergent digest), write bursts and concurrent startup.
-- `test_docker_failover.py` — 2 opt-in Docker tests (skipped unless `MINIREDIS_DOCKER_TESTS=1`).
-- Full suite — **378 passed, 2 skipped** (all async tests share one session event loop; see `tests/conftest.py`).
+- `test_leader_recovery.py` — 32 tests covering safe bootstrap, failover, old-primary rejoin (Raft, Bully and Ring, async and quorum), epoch fencing, symmetric and asymmetric partitions, replica repair (gap, stalled lag, divergent digest), write bursts and concurrent startup.
+- `test_docker_failover.py` — 3 opt-in Docker tests, Raft, Bully and Ring (skipped unless `MINIREDIS_DOCKER_TESTS=1`).
+- Full suite — **1800 passed, 4 skipped, 13 xfailed** (known items, see [docs/chaos/baseline_report.md](docs/chaos/baseline_report.md); all async tests share one session event loop, see `tests/conftest.py`).
 
 ### Three-Node Demonstration
 
 #### 1. Start Three Nodes
 
 Open three PowerShell terminals in the repository root.
+
+> **Which node leads (item d).** node-b and node-c know each other and are a majority, so
+> if node-a starts more than about a second after them they elect one of themselves (Raft:
+> whichever times out first). Start Terminal 3 first, or run `ROLE` on any node and point
+> the CLI below at the primary it names.
 
 **Terminal 1 — Replica B (start before primary):**
 ```powershell
@@ -664,17 +671,42 @@ OK
 
 ---
 
-## M18 — Ring-Based Leader Election
+## P4 — Raft Leader Election (default)
 
-M18 implements ring-based distributed leader election (Chang-Roberts / token-ring style) alongside election performance metrics and comparison against Bully election.
+Leaders are elected with Raft ([raft_core.py](src/miniredis/election/raft_core.py), a pure state machine; [raft.py](src/miniredis/election/raft.py) drives it). Replication still uses the existing replicator; Raft log replication is P5.
+
+- **Terms and votes.** Each node keeps `(term, voted_for)` in `raft_state.json` in its data dir, written and fsynced before any reply that depends on it. A node votes once per term. Terms only count up (from the highest stored epoch at startup); the wall clock is never read.
+- **Pre-vote.** A node first asks whether a majority *would* vote for it; only then does it start a real election in the next term. An isolated node never inflates the term.
+- **Voting rule.** A voter refuses a candidate whose last applied write (term, sequence) is older than its own, so a node that missed a quorum-acknowledged write cannot win (this fixes item (p)).
+- **Leader lease.** The write gate checks the lease synchronously: a leader accepts writes only within `L` of the send time of its latest heartbeat round a majority acknowledged. A write that finds the lease ended steps the leader down at that point, before anything is applied, and is refused with `-ERR node is not primary` like on any non-leader (`minority partition` is a Bully/Ring reply). A node that acknowledged it votes for no one for `T_min` (*stickiness*), so a cut-off leader stops writing before anyone else can be elected.
+- **Term rule.** Every replica-side request (writes, heartbeats, snapshot sync, Merkle repair) carries the sender's term: a lower term is refused, a higher one is adopted, persisted, and makes a leader step down.
+- **History check.** A new leader's first write names the log position it continues; a replica elsewhere refuses it and re-syncs. A replica only moves back past its last write to the leader it accepted for a newer term.
+- **Primary bias.** The configured `--role primary` node times out first (0.3–0.6 s), so it usually leads a fresh cluster; nothing depends on it.
+
+| Setting | Default | Rule |
+|---|---|---|
+| `raft_heartbeat_ms` (H) | 150 | H ≤ L/5 |
+| `raft_election_timeout_ms` (T_min) | 1500 | timeouts drawn from [T_min, 2·T_min] |
+| `raft_drift_margin_ms` | 500 | 0 < margin < T_min; lease L = T_min − margin = 1000 ms |
+
+The rules are checked when the config loads. Evidence: [test_raft.py](tests/test_raft.py), [test_raft_history.py](tests/test_raft_history.py), [test_raft_lease.py](tests/test_raft_lease.py), and 1,000 seeded simulations with crashes, restarts, partitions and leader stalls ([test_raft_sim.py](tests/test_raft_sim.py); `python -m miniredis.testing.raft_sim --runs 1000`).
+
+**Failover time** (3-node in-process cluster, quorum mode, primary stopped → first write accepted by a new leader, median of 10, [bench_failover.py](scripts/bench_failover.py)): Raft **1.86 s**, Bully 3.75 s (before P4).
+
+**Restarts need a data dir.** A Raft node started with `--no-persistence` keeps its term and vote in memory only; restarting it can make it vote twice in a term. Use persistence (the default) for any node that may restart.
+
+## M18 — Ring-Based Leader Election (lab mode)
+
+M18 implements ring-based distributed leader election (Chang-Roberts / token-ring style) alongside election performance metrics and comparison against Bully election. Bully and Ring are comparison modes: they need `lab_mode` and choose leaders by node id, not by data.
 
 ### Algorithm Selection
 
 `miniredis-server` accepts:
 
 ```bash
---election-algo bully  # Default: Bully election (Garcia-Molina)
---election-algo ring   # M18: Ring-based election
+--election-algo raft   # Default: Raft (P4)
+--election-algo bully  # Lab mode: Bully election (Garcia-Molina)
+--election-algo ring   # Lab mode, M18: Ring-based election
 ```
 
 ### How Ring Election Works
@@ -803,6 +835,8 @@ The Compose setup (`docker-compose.yml`) configures:
 
 ### Safe Restart and Leader Recovery
 
+> Under Raft (the default) leadership works as described in [P4 — Raft Leader Election](#p4--raft-leader-election-default): no survey or bootstrap step, a persisted term and vote, and a lease instead of the majority monitor. The rest of this section describes the Bully and Ring lab modes.
+
 Nodes keep data, epoch and replication progress in memory only, so a restarted process knows nothing about the cluster. `--role` is therefore a **bootstrap hint**, not an instruction:
 
 1. Every node starts *joining*: role `replica`, epoch `0`, writes refused (`PING`/`GET` work, so health checks pass).
@@ -818,7 +852,7 @@ Fencing is epoch-based and reuses the existing write gate: replicas reject write
 **Limitations:**
 - **Full cluster restart:** with M20 persistence each node replays its ledger and an election picks a leader from the persisted state; with `--no-persistence` all data is lost and the cluster bootstraps again.
 - If a *majority* restarts at once while the only node holding data is unreachable, that majority can bootstrap a fresh cluster. When the old node reconnects, the higher-epoch side wins and the other side's writes are discarded — there is no merge.
-- **No leader leases.** In an asymmetric partition (e.g. only the `node-a`↔`node-c` link fails) the old primary keeps a majority through `node-b` while `node-c` is elected, so for up to about one reconciler interval (1 s) two nodes are write-authorized — always in *different* epochs, never the same one. The stale one fences itself on its first rejected write or the next leadership survey.
+- **No leader leases (Bully/Ring).** In an asymmetric partition (e.g. only the `node-a`↔`node-c` link fails) the old primary keeps a majority through `node-b` while `node-c` is elected, so for up to about one reconciler interval (1 s) two nodes are write-authorized — always in *different* epochs, never the same one. The stale one fences itself on its first rejected write or the next leadership survey.
 - **`async` mode:** in that window, or before a deposed primary learns of the newer epoch, it can acknowledge client writes that are never replicated; they are discarded when it rejoins. More generally, any acknowledged async write that the primary had not yet delivered is lost if the primary fails, and replica backlogs are only throttled, not hard-bounded (see [Async vs quorum write paths](#async-vs-quorum-write-paths)).
 - **`quorum` mode:** once a majority has accepted the newer epoch, a stale primary cannot commit anything (replicas reject it). It is still not Raft: a quorum write acknowledged during the election itself (after the winner's catch-up, before the replicas accept the new epoch) can be lost.
 - **Sustained write load:** asynchronous writes are sent as independent RPCs and can arrive out of order, so a rejoining replica may hit gaps and re-sync repeatedly; it is guaranteed to converge once writes pause, and `STALENESS` reports `LAGGING`/`DIVERGENT_GAP` until then.
@@ -1044,7 +1078,7 @@ docker compose start node-b                     # transfers commit again
 
 ## Merkle-Tree Anti-Entropy Repair
 
-Implementation: [`src/miniredis/merkle.py`](src/miniredis/merkle.py) (the tree), `merkle_repair_from_primary` and the `Merkle*` RPCs in [`replication/replicator.py`](src/miniredis/replication/replicator.py) / [`replication.proto`](src/miniredis/replication/proto/replication.proto). Tests: [`tests/test_merkle.py`](tests/test_merkle.py).
+Implementation: [`src/miniredis/merkle.py`](src/miniredis/merkle.py) (the tree), `merkle_repair_from_primary` in [`replication/sync.py`](src/miniredis/replication/sync.py), the `Merkle*` RPCs in [`replication/replicator.py`](src/miniredis/replication/replicator.py) / [`replication.proto`](src/miniredis/replication/proto/replication.proto). Tests: [`tests/test_merkle.py`](tests/test_merkle.py).
 
 Instead of copying the whole keyspace, a lagging or divergent replica compares hash trees with the primary and transfers only the keys that differ (as in Cassandra/DynamoDB).
 
