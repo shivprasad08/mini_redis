@@ -20,6 +20,7 @@ import json
 import re
 import socket
 from collections.abc import Callable, Collection
+from pathlib import Path
 
 import grpc
 import pytest
@@ -325,7 +326,11 @@ class FaultInjector:
 
 class LocalCluster:
     def __init__(
-        self, election_algo: str = "bully", write_mode: str = "async", extra_node_ids: tuple[str, ...] = ()
+        self,
+        election_algo: str = "bully",
+        write_mode: str = "async",
+        extra_node_ids: tuple[str, ...] = (),
+        data_dir: Path | None = None,
     ) -> None:
         # One _free_ports() call for every node, extra ones included: separate calls can
         # hand out a port that an earlier call already released to another node.
@@ -335,6 +340,8 @@ class LocalCluster:
         self.grpc = {nid: ports[i + len(all_ids)] for i, nid in enumerate(all_ids)}
         self.election_algo = election_algo
         self.write_mode = write_mode
+        # Restarts then exercise the persisted ledger, term and vote (in-memory nodes forget them).
+        self.data_dir = data_dir
         self.faults = FaultInjector({f"127.0.0.1:{self.grpc[nid]}": nid for nid in NODE_IDS})
         self.nodes: dict[str, MiniRedisNode] = {}
         self.max_concurrent_primaries = 0
@@ -364,6 +371,7 @@ class LocalCluster:
             election_algo=self.election_algo,
             reconcile_interval_seconds=0.2,
             rpc_filter=self.faults.filter_for(node_id),
+            data_dir=str(self.data_dir / node_id) if self.data_dir is not None else None,
         )
 
     async def start(self, *node_ids: str) -> None:

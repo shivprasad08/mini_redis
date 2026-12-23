@@ -38,8 +38,11 @@ from miniredis.cluster import ClusterMajorityMonitor, WriteAdmissionGate
 from miniredis.config import NodeConfig
 from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.election.election import BullyElection, PeerEndpoint
+from miniredis.election.factory import build_election
 from miniredis.election.leadership import LeadershipReconciler, probe_peer_progress
 from miniredis.election.proto import election_pb2_grpc
+from miniredis.election.raft import RaftElection
+from miniredis.election.raft_reconciler import RaftReconciler
 from miniredis.election.ring import RingElection
 from miniredis.health.heartbeat import FailureDetector, HealthServicer
 from miniredis.health.proto import health_pb2_grpc
@@ -130,7 +133,8 @@ class MiniRedisNode:
         self._established = asyncio.Event()
         self._sync_lock = asyncio.Lock()
         self.repairs: list[dict[str, Any]] = []  # recent catch-ups: merkle repairs and full snapshots
-        self.election: BullyElection | RingElection | None = None
+        self.election: BullyElection | RingElection | RaftElection | None = None
+        self.raft = config.election_algo == "raft"
         self._build()
         self._apply_membership(self.initial_config)
 
@@ -171,20 +175,15 @@ class MiniRedisNode:
         )
 
         peer_grpc_addresses = {peer.grpc_address for peer in self._peers.values()}
-        election_cls = RingElection if config.election_algo == "ring" else BullyElection
-        self.election = election_cls(
+        self.election = build_election(
+            config,
             node_id=self.node_id,
             tcp_address=self.tcp_address,
             grpc_address=self.grpc_address,
             peers=self._peers,
             dispatcher=self.dispatcher,
             total_cluster_size=self._total_cluster_size,
-            failure_detector=None,
             write_gate=self.write_gate,
-            role="replica",  # joining; never the configured role — see module docstring
-            write_mode=config.write_mode,
-            rpc_filter=config.rpc_filter,
-            simulate_latency_ms=config.simulate_latency_ms,
             lamport_clock=self.lamport_clock,
             progress=self.progress,
             lock_manager=self.lock_manager,
@@ -277,7 +276,8 @@ class MiniRedisNode:
         self.replica_servicer.attach_txn_manager(self.txn)
         self.dispatcher.set_status_provider(self._role_status)
 
-        self._reconciler = LeadershipReconciler(
+        reconciler_cls = RaftReconciler if self.raft else LeadershipReconciler
+        self._reconciler = reconciler_cls(
             election=election,
             progress=self.progress,
             peers=self._peers,
@@ -290,6 +290,8 @@ class MiniRedisNode:
             on_follow=self._on_follow,
         )
         election.attach_leadership_listener(self._reconciler.wake)
+        if self.raft:
+            self.dispatcher.set_read_guard(election.read_guard)  # type: ignore[union-attr]
 
     def merkle_report(self) -> dict[str, Any]:
         """MERKLE: this node's tree root, bucket count and last repair."""
@@ -604,6 +606,8 @@ class MiniRedisNode:
             self.txn.restore(records)  # prepared transactions keep their keys locked
             self.replica_servicer.reset_state(epoch, seq)
             await self.ledger.start()
+            if isinstance(self.election, RaftElection):  # terms count up from the stored epochs
+                self.election.raise_term_floor(max(epoch, self.membership.config.term))
             logger.info(
                 "Node %s replayed %d ledger records: epoch=%s seq=%s, %d keys",
                 self.node_id,
@@ -652,6 +656,31 @@ class MiniRedisNode:
         self._grpc_started = True
         logger.info("gRPC server listening on %s", self.grpc_address)
 
+        if isinstance(election, RaftElection):
+            await election.start()  # the lease replaces the majority monitor
+        else:
+            await self._start_majority_monitor(election)
+
+        # Local import: server.py imports this module from main().
+        from miniredis.server import run_server
+
+        # Clients (and Docker health checks) can connect while the node is
+        # still joining; reads are served and writes refused until a role
+        # is established.
+        self._tcp_server = await run_server(
+            host=config.host,
+            port=config.port,
+            handler=self.dispatcher.handle_command,
+            on_disconnect=self.dispatcher.handle_disconnect,
+            clients=self._clients,
+        )
+
+        await self.gossip.start()
+        self.txn.start()  # 2PC cooperative termination (acts only while primary)
+        self._lifecycle_task = asyncio.create_task(self._lifecycle())
+
+    async def _start_majority_monitor(self, election: BullyElection | RingElection) -> None:
+        config = self._config
         voters = self.membership.config.voters
         self._majority_monitor = ClusterMajorityMonitor(
             node_id=self.node_id,
@@ -676,29 +705,12 @@ class MiniRedisNode:
         self._majority_monitor.on_state_change(_on_majority_change)
         await self._majority_monitor.start()
 
-        # Local import: server.py imports this module from main().
-        from miniredis.server import run_server
-
-        # Clients (and Docker health checks) can connect while the node is
-        # still joining; reads are served and writes refused until a role
-        # is established.
-        self._tcp_server = await run_server(
-            host=config.host,
-            port=config.port,
-            handler=self.dispatcher.handle_command,
-            on_disconnect=self.dispatcher.handle_disconnect,
-            clients=self._clients,
-        )
-
-        await self.gossip.start()
-        self.txn.start()  # 2PC cooperative termination (acts only while primary)
-        self._lifecycle_task = asyncio.create_task(self._lifecycle())
-
     async def _lifecycle(self) -> None:
         assert self.election is not None and self._reconciler is not None
         config = self._config
         try:
-            role = await self._reconciler.establish_initial_role(config.role)
+            # Raft elects every leader, the first one too; --role only biases its timeout.
+            role = "replica" if self.raft else await self._reconciler.establish_initial_role(config.role)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -707,7 +719,7 @@ class MiniRedisNode:
             logger.exception("Node %s failed to establish its initial role", self.node_id)
             role = "replica"
 
-        if role != "primary" and self.election.role != "primary":
+        if role != "primary" and self.election.role != "primary" and not self.raft:
             if not self.election.current_primary_id and config.primary_address:
                 # Brand-new cluster: watch the configured primary, as before.
                 if self.election.failure_detector is None:

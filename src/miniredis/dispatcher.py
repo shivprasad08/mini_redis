@@ -204,6 +204,10 @@ class Dispatcher:
         """Commands that answer ``-ERR command disabled (enable lab_mode)``."""
         self._disabled = names
 
+    def set_read_guard(self, guard) -> None:
+        """Called before every command (Raft: a leader whose lease ended steps down first)."""
+        self._read_guard = guard
+
     def set_status_provider(self, provider) -> None:
         """M24: callable returning this node's role/epoch/progress for ROLE."""
         self._status_provider = provider
@@ -281,6 +285,9 @@ class Dispatcher:
         if session is not None and session.queue is not None and command.name not in TXN_CONTROL_COMMANDS:
             return queue_command(session, session.queue, command)
 
+        guard = getattr(self, "_read_guard", None)
+        if guard is not None:
+            guard()
         spec = lookup(command.name)
         if spec is None:
             return encode_error(f"ERR unknown command '{command.name}'")

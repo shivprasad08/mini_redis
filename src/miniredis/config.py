@@ -36,7 +36,7 @@ __all__ = [
 
 BootstrapRole = Literal["primary", "replica"]
 WriteMode = Literal["async", "quorum"]
-ElectionAlgo = Literal["bully", "ring"]
+ElectionAlgo = Literal["raft", "bully", "ring"]
 MutexAlgo = Literal["ricart-agrawala", "centralized"]
 FsyncPolicy = Literal["always", "batch", "interval"]
 
@@ -59,6 +59,10 @@ class NodeConfig:
     clock_skew_ms: float = 0.0
     mutex_algo: MutexAlgo = "ricart-agrawala"
     election_algo: ElectionAlgo = "bully"
+    # Raft (P4): heartbeat H, minimum election timeout T_min, lease = T_min - margin.
+    raft_heartbeat_ms: int = 150
+    raft_election_timeout_ms: int = 1500
+    raft_drift_margin_ms: int = 500
     reconcile_interval_seconds: float = 1.0
     # Test hook for simulating network faults: (rpc_name, target_address) -> allowed.
     rpc_filter: Callable[[str, str], bool] | None = None
@@ -248,6 +252,9 @@ def node_config_from_settings(values: Mapping[str, Any]) -> NodeConfig:
         clock_skew_ms=values["clock_skew_ms"],
         mutex_algo=values["mutex_algo"],
         election_algo=values["election_algo"],
+        raft_heartbeat_ms=values["raft_heartbeat_ms"],
+        raft_election_timeout_ms=values["raft_election_timeout_ms"],
+        raft_drift_margin_ms=values["raft_drift_margin_ms"],
         data_dir=data_dir,
         fsync_policy=values["fsync_policy"],
         fsync_interval_ms=values["fsync_interval_ms"],

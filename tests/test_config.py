@@ -128,7 +128,11 @@ def test_invalid_toml_values_name_the_file_and_key(tmp_path: Path, body: str, me
 @pytest.mark.parametrize(
     "name,value,message",
     [
-        ("MINIREDIS_ELECTION_ALGO", "raft", "MINIREDIS_ELECTION_ALGO: 'raft' is not one of bully, ring"),
+        (
+            "MINIREDIS_ELECTION_ALGO",
+            "paxos",
+            "MINIREDIS_ELECTION_ALGO: 'paxos' is not one of raft, bully, ring",
+        ),
         ("MINIREDIS_PORT", "abc", "MINIREDIS_PORT: expected an integer"),
         ("MINIREDIS_SIMULATE_LATENCY_MS", "nan", "MINIREDIS_SIMULATE_LATENCY_MS: value must be finite"),
         ("MINIREDIS_PERSISTENCE", "maybe", "MINIREDIS_PERSISTENCE: expected true/false"),

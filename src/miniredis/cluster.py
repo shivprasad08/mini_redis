@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from typing import Literal
 
 import grpc
@@ -35,20 +34,44 @@ def majority_count(total_cluster_size: int) -> int:
     return total_cluster_size // 2 + 1
 
 
-@dataclass
 class WriteAdmissionGate:
-    """Node-local gate for accepting or rejecting client writes."""
+    """Node-local gate for accepting or rejecting client writes.
 
-    can_serve_writes: bool = True
-    reason: str = ""
+    Raft adds a lease check (``set_lease_check``): an open gate admits writes only
+    while the check reports no problem, so a leader whose lease has ended refuses
+    writes at once, without waiting for any task to close the gate.
+    """
+
+    def __init__(self, can_serve_writes: bool = True, reason: str = "") -> None:
+        self._open = can_serve_writes
+        self._reason = reason
+        self._lease_check: Callable[[], str | None] | None = None
+
+    def set_lease_check(self, check: Callable[[], str | None] | None) -> None:
+        """*check* returns None while the lease is valid, else why it is not."""
+        self._lease_check = check
+
+    def _lease_problem(self) -> str | None:
+        return self._lease_check() if self._open and self._lease_check is not None else None
+
+    @property
+    def can_serve_writes(self) -> bool:
+        return self._open and self._lease_problem() is None
+
+    @property
+    def reason(self) -> str:
+        return self._lease_problem() or self._reason
 
     def block_writes(self, reason: str) -> None:
-        self.can_serve_writes = False
-        self.reason = reason
+        self._open = False
+        self._reason = reason
 
     def allow_writes(self) -> None:
-        self.can_serve_writes = True
-        self.reason = ""
+        self._open = True
+        self._reason = ""
+
+    def __repr__(self) -> str:
+        return f"WriteAdmissionGate(can_serve_writes={self.can_serve_writes}, reason={self.reason!r})"
 
 
 class ClusterMajorityMonitor:

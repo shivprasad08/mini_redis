@@ -1,0 +1,72 @@
+# Production hardening: status
+
+Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
+file at the start of every working session; update it on the branch that changes it.
+
+Last updated: 2026-12-23, on `feat/raft-election` (from `main` at 994ac95).
+
+## Phases
+
+| Phase | Scope | State |
+|---|---|---|
+| P1 | Repo hygiene, tooling and CI | Done (PR #1) |
+| P2 | Refactor for change, no behavior change (command registry, `WritePath`, one config system) | Done (PR #1) |
+| P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
+| P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | **In progress**: plan approved 2026-12-23; commit (a) terms, persistence, pre-vote done |
+| P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Planned |
+| P6 | Reads and docs: linearizable reads from replicas, redirects, README startup commands (d) | Planned |
+| P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
+| P8 | Not defined yet | — |
+| P9 | Throughput: the commit lock held across the quorum round trip (f) | Planned |
+| P10 | Not defined yet | — |
+| P11 | Not defined yet | — |
+| P12 | Limits and hardening: parser limits (c, n, o), RA gather (g), FENCED_SET quorum reason (i), fsync off the event loop (k) | Planned |
+| P13–P17 | Not defined yet | — |
+
+Only the scopes above are recorded in the repo (baseline report, test reasons, TODO tags).
+The undefined phases are left blank on purpose rather than guessed.
+
+## Open items
+
+From [docs/chaos/baseline_report.md](../chaos/baseline_report.md), section 3:
+
+| Item | Summary | Fix in |
+|---|---|---|
+| (a) | A refused quorum write stays on the replicas that acked it | P5 |
+| (b) | Ring election epochs come from the wall clock | P4 |
+| (c) | Unbounded parser buffer | P12 |
+| (d) | README "Three-Node Demonstration" elects node-c | P6 |
+| (e) | Async mode loses acknowledged writes on failover (by design) | P5 (quorum default) |
+| (f) | Quorum throughput ceiling (commit lock) | P9 |
+| (g) | Ricart–Agrawala gather returns `CancelledError` | P12 |
+| (h) | FENCED_SET on a replica returns `+OK` after a partition heals (top severity) | P4 |
+| (i) | Empty READONLY reason on FENCED_SET quorum failure | P12 |
+| (j) | Key locked after an unpersisted EXEC commit | P5 |
+| (k) | One missed probe round closes the write gate; event-loop fsync stalls | P4 (gate), P7, P12 |
+| (n) | Deeply nested arrays raise `RecursionError` | P12 |
+| (o) | Lenient length parsing | P12 |
+| (p) | A stale Bully winner rolls back quorum-acknowledged writes (top severity) | P4 |
+| (q) | Snapshot marker from a member that joined during the snapshot | P7 |
+
+Fixed: (l) post-session hang (PR #14, follow-ups in PR #21).
+
+Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.md).
+
+## P4 acceptance (from the brief)
+
+- `test_p_a_quorum_acknowledged_write_survives_an_election` and the (h) and (b) xfail tests
+  pass with their xfail marks removed; the `strict=False` ring rejoin xfails resolved or
+  removed with a reason.
+- New tests for votes, term persistence across restart, pre-vote, the lease and leader
+  stickiness.
+- Election safety: at most one leader per term across 1,000 randomized in-process runs.
+- Stress proof: `python -m miniredis.testing.chaos.stress`, seeds 1–30, 0 violations and
+  0 inconclusive (baseline on `main`: 7 of 30). Both counts in the PR description.
+- Full suite green on Python 3.11, 3.12 and 3.13 (containers), with wall time against `main`.
+
+## Next steps
+
+1. Get the P4 plan approved (term/vote storage, RPC changes, write gating, lease numbers,
+   test migration, commits).
+2. Implement P4 in commits (a)–(f), each suite-gated.
+3. Run the stress "after" set and record it in the baseline report.

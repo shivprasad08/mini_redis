@@ -37,7 +37,10 @@ suspicion_timeout_ms = 5000     # SUSPECT -> DEAD after this long               
 
 # ── replication and algorithms ────────────────────────────────────────────────
 write_mode = "async"            # "async" (fire-and-forget) or "quorum"               (--write-mode)
-election_algo = "bully"         # "bully" or "ring"                                   (--election-algo)
+election_algo = "bully"         # "raft", or the "bully" / "ring" comparison modes    (--election-algo)
+raft_heartbeat_ms = 150         # Raft heartbeat H                                    (--raft-heartbeat-ms)
+raft_election_timeout_ms = 1500 # Raft minimum election timeout T_min                 (--raft-election-timeout-ms)
+raft_drift_margin_ms = 500      # Raft lease = T_min - margin; H <= lease / 5         (--raft-drift-margin-ms)
 mutex_algo = "ricart-agrawala"  # "ricart-agrawala" or "centralized"                  (--mutex-algo)
 txn_timeout_ms = 2000           # 2PC: every participant must vote within this time   (--txn-timeout-ms)
 snapshot_timeout_ms = 5000      # Chandy-Lamport SNAPSHOT completion deadline         (--snapshot-timeout-ms)
