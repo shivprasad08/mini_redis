@@ -140,6 +140,12 @@ before and after).
   without the fail-stop, the fail-stop test fails; with acks not waiting, 15 fail; with the
   replica acking before its own fsync, the quorum test fails.
 - Goldens 63/63, files unchanged (the harness's fake ledger gained `failed = None`).
+- Containers on 2d984bc: 3.12 and 3.13 each 1812 passed, 4 skipped, 13 xfailed, 2 xpassed;
+  3.11 the same except 14 xfailed, 1 xpassed (one non-strict Ring rejoin case, item (r)).
+- Stress (seeds 1–30, frozen tool 7c8848b) on 2d984bc: 29 linearizable, 0 violations,
+  0 inconclusive; seed 9 did not start (Docker: toxiproxy's host port 127.0.0.1:49213
+  "already allocated") and was linearizable when re-run alone. Leadership moved in all 30
+  (2 or 3 primaries). `artifacts/stress/20261223-174716`, seed 9: `20261223-180127`.
 
 - Raft state (term/vote) file, out of scope (stays on the loop): a save costs p50 2.0–2.3 ms,
   p99 3.9–24 ms, max 6–58 ms (200 saves, 8 runs); it happens only on term or vote changes
