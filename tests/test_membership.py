@@ -626,3 +626,18 @@ async def test_ping_req_is_answered() -> None:
     view._on_config_hint = lambda address, epoch: None  # as on a real node: versions are compared
     ack = await view.handle_ping_req(request)
     assert ack.ok is False and view.get("node-b").status == "ALIVE"
+
+
+async def test_a_ping_req_served_after_gossip_stopped_opens_no_channel() -> None:
+    """Node shutdown stops gossip (closing its channels) before the gRPC server: a
+    PingReq served in between must not open a channel that nothing closes (found by
+    tests/leak_check.py in test_four_voters_need_three_to_elect)."""
+    view = Gossip("node-a", "127.0.0.1:1", "127.0.0.1:2")
+    await view.start()
+    await view.stop()
+    ack = await view.handle_ping_req(
+        membership_pb2.PingRequest(
+            sender=view._self.to_proto(), target_id="node-b", target_address="127.0.0.1:3"
+        )
+    )
+    assert not ack.ok and view._channels == {}

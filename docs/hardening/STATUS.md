@@ -75,12 +75,15 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    runs and in none of 19 others; left running on purpose, 2 of 3 runs cascaded, 0 of 3
    controls). With the fixes, 10 single-process Windows py3.11 runs: 0 cascades, 6-8 lease
    step-downs each. PR #25 stays.
-2. Waiting for review (product change, not committed): gossip opens a peer channel for a
-   PingReq served after `Gossip.stop()` (node shutdown stops gossip before the gRPC server),
-   and nothing closes it.
+2. Fixed on the same branch (product): gossip opened a peer channel for a PingReq served
+   after `Gossip.stop()` (node shutdown stops gossip before the gRPC server), and nothing
+   closed it; `_ping` now returns early once stop() has begun.
 3. Open: one run left 9 gRPC channels after `test_join_refused_without_majority`; not
    reproduced in 19 runs since.
-4. P5: Raft log replication (items (a), (j); quorum as the safe default).
+4. After this branch merges, before P5: root cause of
+   `test_dead_voter_fails_locks_and_snapshots_fast_until_removed` (7 of 10 single-process
+   runs fail: `LEAVE node-d` times out), same approach as the cascade.
+5. P5: Raft log replication (items (a), (j); quorum as the safe default).
 
 ## Ledger fsync off the event loop: behaviour
 
