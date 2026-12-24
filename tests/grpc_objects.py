@@ -90,12 +90,22 @@ def _holders(wrappers: list[Any]) -> list[list[str]]:
     index = {id(w): i for i, w in enumerate(wrappers)}
     holders: list[list[str]] = [[] for _ in wrappers]
     for referrer in gc.get_referrers(*wrappers):
-        if isinstance(referrer, list):
+        if isinstance(referrer, list) or _is_argument_tuple(referrer, wrappers):
             continue
         held = {index[id(r)] for r in gc.get_referents(referrer) if id(r) in index}
         for i in held:
             holders[i].append(type(referrer).__name__)
     return [sorted(h) for h in holders]
+
+
+def _is_argument_tuple(referrer: Any, wrappers: list[Any]) -> bool:
+    """Since Python 3.13, gc.get_referrers(*objs) with several objects lists its own
+    argument tuple among their referrers; it holds nothing once the call returns."""
+    return (
+        isinstance(referrer, tuple)
+        and len(referrer) == len(wrappers)
+        and all(r is w for r, w in zip(referrer, wrappers, strict=True))
+    )
 
 
 def live_grpc() -> LiveGrpc:

@@ -14,7 +14,7 @@ import pytest
 
 from miniredis.ledger import LedgerCorruptionError
 from miniredis.node import MiniRedisNode, NodeConfig
-from tests import leak_check
+from tests import grpc_objects, leak_check
 from tests.test_leader_recovery import _free_ports
 
 
@@ -60,3 +60,13 @@ async def test_sees_a_node_whose_failed_start_was_not_stopped(tmp_path: Path) ->
     assert left.nodes == [node]
     await node.stop()
     assert not leak_check.leftovers(window, asyncio.get_running_loop()).nodes
+
+
+def test_holders_ignores_its_own_argument_tuple() -> None:
+    """On Python 3.13 gc.get_referrers(*objs) reports its argument tuple; two objects
+    nothing else refers to must still have no holders (CI run 51625021784, py3.13)."""
+
+    class Orphan:
+        pass
+
+    assert grpc_objects._holders([Orphan(), Orphan()]) == [[], []]
