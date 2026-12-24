@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-23, on `fix/ledger-fsync-off-loop` (from `main` at 9daf24a).
+Last updated: 2026-12-24, on `test/per-test-leak-check` (from `main` at 67075aa).
 
 ## Phases
 
@@ -67,10 +67,23 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 
 ## Next steps
 
-1. `fix/ledger-fsync-off-loop` (item (k)'s fsync part, pulled forward from P12) is ready to
-   push: 6cc2778 (probe, before numbers), 904dd66 (fix), docs. The user pushes and opens
-   the PR, and merges once every check passes.
-2. P5: Raft log replication (items (a), (j); quorum as the safe default).
+1. `test/per-test-leak-check` (test-only so far): a per-test leak check (tests/leak_check.py)
+   and the leaks it found. The single-process lease-expiry cascade seen after PR #25 came
+   from a test, not from the fsync thread: when
+   `test_new_leader_completes_a_prepared_change_before_its_own` failed, its 10 ms
+   `EpochMonitor` sampler kept running into every later test (it failed in all 3 cascading
+   runs and in none of 19 others; left running on purpose, 2 of 3 runs cascaded, 0 of 3
+   controls). With the fixes, 10 single-process Windows py3.11 runs: 0 cascades, 6-8 lease
+   step-downs each. PR #25 stays.
+2. Fixed on the same branch (product): gossip opened a peer channel for a PingReq served
+   after `Gossip.stop()` (node shutdown stops gossip before the gRPC server), and nothing
+   closed it; `_ping` now returns early once stop() has begun.
+3. Open: one run left 9 gRPC channels after `test_join_refused_without_majority`; not
+   reproduced in 19 runs since.
+4. After this branch merges, before P5: root cause of
+   `test_dead_voter_fails_locks_and_snapshots_fast_until_removed` (7 of 10 single-process
+   runs fail: `LEAVE node-d` times out), same approach as the cascade.
+5. P5: Raft log replication (items (a), (j); quorum as the safe default).
 
 ## Ledger fsync off the event loop: behaviour
 

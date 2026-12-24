@@ -83,12 +83,26 @@ def channel_target(channel: Any) -> str:
     return target.decode() if isinstance(target, bytes) else str(target)
 
 
-def _holders(obj: Any) -> list[str]:
-    return sorted(type(r).__name__ for r in gc.get_referrers(obj) if not isinstance(r, list))
+def _holders(wrappers: list[Any]) -> list[list[str]]:
+    """The type names of what refers to each wrapper (lists aside), in one heap
+    traversal for all of them: this runs on the tests' shared event loop, where a
+    traversal per wrapper took seconds late in a single-process run."""
+    index = {id(w): i for i, w in enumerate(wrappers)}
+    holders: list[list[str]] = [[] for _ in wrappers]
+    for referrer in gc.get_referrers(*wrappers):
+        if isinstance(referrer, list):
+            continue
+        held = {index[id(r)] for r in gc.get_referents(referrer) if id(r) in index}
+        for i in held:
+            holders[i].append(type(referrer).__name__)
+    return [sorted(h) for h in holders]
 
 
 def live_grpc() -> LiveGrpc:
-    """Open aio channels, running aio servers and pending call callbacks."""
+    """Open aio channels, running aio servers and pending call callbacks.
+
+    Two heap traversals (gc.get_objects, then gc.get_referrers of every wrapper at
+    once), run synchronously on the event loop: poll it sparingly."""
     found = LiveGrpc()
     wrappers = []
     for obj in gc.get_objects():
@@ -100,8 +114,8 @@ def live_grpc() -> LiveGrpc:
                 found.servers.append(obj)
         elif type(obj).__name__ == "CallbackWrapper" and type(obj).__module__.startswith("grpc"):
             wrappers.append(obj)
-    for wrapper in wrappers:
-        holders = _holders(wrapper)
+    del obj  # not a holder of the last object seen
+    for holders in _holders(wrappers) if wrappers else []:
         if not holders or "AioServer" in holders or any("request_call" in h for h in holders):
             continue
         found.pending_callbacks.append(",".join(holders))

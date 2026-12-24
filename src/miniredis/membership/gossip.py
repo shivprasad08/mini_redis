@@ -229,6 +229,8 @@ class Gossip:
         return membership_pb2_grpc.MembershipServiceStub(self._channels[address])
 
     async def _ping(self, node_id: str, address: str) -> membership_pb2.GossipAck | None:
+        if self._stopping:  # a PingReq served after stop() would open a channel nobody closes
+            return None
         if self._rpc_filter is not None and not self._rpc_filter("Ping", address):
             return None
         try:

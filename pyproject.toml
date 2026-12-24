@@ -47,6 +47,7 @@ asyncio_default_fixture_loop_scope = "session"
 timeout = 60
 markers = [
     "docker: needs a running Docker daemon; opt-in with MINIREDIS_DOCKER_TESTS=1",
+    "allow_leftovers(reason): the test leaves something running on purpose (tests/leak_check.py)",
 ]
 
 [tool.coverage.run]

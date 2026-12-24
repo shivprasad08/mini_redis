@@ -28,10 +28,14 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from grpc._cython import cygrpc
 from pytest_asyncio import is_async_test
 
 from miniredis.peer_channel import close_peer_channels
+from tests import leak_check
 from tests.grpc_objects import live_grpc, track_channel_origins
+
+leak_check.install()
 
 
 def free_topology(topology: dict[str, Any]) -> dict[str, Any]:
@@ -145,6 +149,30 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     faulthandler.dump_traceback_later(EXIT_DEADLINE_SECONDS, exit=True)
 
 
+@pytest_asyncio.fixture(loop_scope="session", autouse=True)
+async def _nothing_left_running(request: pytest.FixtureRequest) -> AsyncIterator[None]:
+    """Fail the test that leaves a node, task, thread, gRPC server or channel, or
+    socket running after its teardown (tests/leak_check.py). Opt out, for a test
+    that shares state with later ones on purpose, with
+    ``@pytest.mark.allow_leftovers(reason="...")``."""
+    marker = request.node.get_closest_marker("allow_leftovers")
+    if marker is not None and not marker.kwargs.get("reason"):
+        pytest.fail("allow_leftovers needs reason=...", pytrace=False)
+    loop = asyncio.get_running_loop()
+    window = leak_check.open_window(request.node.nodeid, loop)
+    try:
+        yield
+    finally:
+        leak_check.close_window()
+    if marker is not None:
+        return
+    left = await leak_check.settle(window)
+    if left:
+        found = left.describe()
+        await leak_check.clean_up(left)
+        pytest.fail(f"left running after the test: {found}", pytrace=False)
+
+
 @pytest_asyncio.fixture(scope="session", loop_scope="session", autouse=True)
 async def _no_grpc_left_at_exit() -> AsyncIterator[None]:
     """Fail the session if any gRPC channel, server or pending call callback is
@@ -158,6 +186,11 @@ async def _no_grpc_left_at_exit() -> AsyncIterator[None]:
     shutdown.
     """
     track_channel_origins()  # so the failure names where each leftover channel was opened
+    # grpc.aio's poller (a thread and a socketpair, bound to this loop) lives while any
+    # aio object holds a reference, so it would start and stop with garbage collection
+    # in whichever test came along. One reference for the session keeps it up from here,
+    # so the per-test leak check never counts it as a test's.
+    cygrpc.init_grpc_aio()
     yield
     deadline = time.monotonic() + 2.0
     while True:
