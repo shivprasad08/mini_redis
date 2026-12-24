@@ -37,7 +37,7 @@ async def _pending_settles(baseline: int, seconds: float = 2.0) -> int:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + seconds
     while (pending := len(live_grpc().pending_callbacks)) > baseline and loop.time() < deadline:
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.1)  # each check walks the heap on the shared loop
     return pending
 
 
