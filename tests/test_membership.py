@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 import grpc
@@ -422,11 +423,29 @@ class EpochMonitor:
                     self.seen.setdefault(config.epoch, set()).add(_membership(config))
             await asyncio.sleep(0.01)
 
-    async def stop(self) -> None:
+    async def cancel(self) -> None:
         self._task.cancel()
         await asyncio.gather(self._task, return_exceptions=True)
+
+    async def stop(self) -> None:
+        await self.cancel()
         conflicts = {epoch: sets for epoch, sets in self.seen.items() if len(sets) > 1}
         assert not conflicts, f"two memberships with the same configuration epoch: {conflicts}"
+
+
+@pytest.fixture
+async def epoch_monitor() -> AsyncIterator[Callable[[MemberCluster, tuple[str, ...]], EpochMonitor]]:
+    """Makes EpochMonitors; a test that fails before ``monitor.stop()`` would otherwise
+    leave its sampler running into every later test (it did: tests/leak_check.py)."""
+    made: list[EpochMonitor] = []
+
+    def make(cluster: MemberCluster, nodes: tuple[str, ...]) -> EpochMonitor:
+        made.append(EpochMonitor(cluster, nodes))
+        return made[-1]
+
+    yield make
+    for monitor in made:
+        await monitor.cancel()
 
 
 async def _fail_over_to_c(cluster: MemberCluster) -> None:
@@ -434,9 +453,9 @@ async def _fail_over_to_c(cluster: MemberCluster) -> None:
     await steer_election(cluster, "node-c")
 
 
-async def test_new_leader_completes_a_prepared_change_before_its_own(mcluster) -> None:
+async def test_new_leader_completes_a_prepared_change_before_its_own(mcluster, epoch_monitor) -> None:
     cluster = await mcluster()
-    monitor = EpochMonitor(cluster, ("node-b", "node-c"))
+    monitor = epoch_monitor(cluster, ("node-b", "node-c"))
     a = cluster.nodes["node-a"]
     term_a = a.election.election_epoch
     base = a.membership.config
@@ -471,9 +490,9 @@ async def test_new_leader_completes_a_prepared_change_before_its_own(mcluster) -
     await monitor.stop()
 
 
-async def test_returning_old_primary_does_not_override_the_new_leader(mcluster) -> None:
+async def test_returning_old_primary_does_not_override_the_new_leader(mcluster, epoch_monitor) -> None:
     cluster = await mcluster(persistent=True)
-    monitor = EpochMonitor(cluster, ("node-b", "node-c"))
+    monitor = epoch_monitor(cluster, ("node-b", "node-c"))
     a = cluster.nodes["node-a"]
     term_a = a.election.election_epoch
     base = a.membership.config

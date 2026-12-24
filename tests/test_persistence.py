@@ -59,8 +59,8 @@ async def pcluster(tmp_path: Path):
         await cluster.close()
 
 
-async def _single_node(tmp_path: Path, port: int, grpc_port: int, **overrides) -> MiniRedisNode:
-    node = MiniRedisNode(
+def _solo(tmp_path: Path, port: int, grpc_port: int, **overrides) -> MiniRedisNode:
+    return MiniRedisNode(
         NodeConfig(
             node_id="solo",
             port=port,
@@ -71,6 +71,10 @@ async def _single_node(tmp_path: Path, port: int, grpc_port: int, **overrides) -
             **overrides,
         )
     )
+
+
+async def _single_node(tmp_path: Path, port: int, grpc_port: int, **overrides) -> MiniRedisNode:
+    node = _solo(tmp_path, port, grpc_port, **overrides)
     await node.start()
     await node.wait_established(10)
     return node
@@ -149,8 +153,12 @@ async def test_verify_detects_tampering_and_corrupted_ledger_refuses_start(tmp_p
     await node.stop()
 
     tampered = path.read_bytes()
-    with pytest.raises(LedgerCorruptionError):
-        await _single_node(tmp_path, port, grpc_port)
+    refused = _solo(tmp_path, port, grpc_port)  # same data dir and ports
+    try:
+        with pytest.raises(LedgerCorruptionError):
+            await refused.start()
+    finally:
+        await refused.stop()  # a failed start is stopped like any other
     assert path.read_bytes() == tampered, "corrupted ledger preserved for investigation"
 
 

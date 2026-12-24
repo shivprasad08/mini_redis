@@ -154,7 +154,7 @@ async def _start_ring_node(
 # ── Unit tests for Ring Election ───────────────────────────────────
 
 
-def test_ring_topology_deterministic():
+async def test_ring_topology_deterministic():
     """Verify nodes form a deterministic ascending ring order."""
     peers = {
         "node3": PeerEndpoint("node3", "127.0.0.1:5003", "127.0.0.1:6003"),
@@ -176,6 +176,7 @@ def test_ring_topology_deterministic():
     successors = ring_election._get_successor_candidates()
     # From node2, successor order should be node3, then node1
     assert successors == ["node3", "node1"]
+    await ring_election.aclose()  # closes its peer channels
 
 
 @pytest.mark.asyncio

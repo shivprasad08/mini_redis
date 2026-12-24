@@ -131,15 +131,17 @@ async def test_replicate_expire(replica_server: tuple[Store, str]) -> None:
 async def test_unreachable_replica_doesnt_raise(caplog: pytest.LogCaptureFixture) -> None:
     """Test that a dead replica doesn't crash the primary's write path."""
     replicator = Replicator(["127.0.0.1:9999"], total_cluster_size=2)
+    try:
+        # This should return immediately and not raise
+        await replicator.propagate("SET", b"k", b"v")
 
-    # This should return immediately and not raise
-    await replicator.propagate("SET", b"k", b"v")
+        # Let the background task run and timeout (timeout is 2.0s)
+        await asyncio.sleep(2.2)
 
-    # Let the background task run and timeout (timeout is 2.0s)
-    await asyncio.sleep(2.2)
-
-    # We should have logged a warning about the unreachable replica
-    assert any("Failed to replicate sequence" in record.message for record in caplog.records)
+        # We should have logged a warning about the unreachable replica
+        assert any("Failed to replicate sequence" in record.message for record in caplog.records)
+    finally:
+        await replicator.aclose()
 
 
 @pytest.mark.asyncio
@@ -259,6 +261,7 @@ async def test_slow_replica_timeout_counts_as_non_ack() -> None:
         assert fast_store_2.get(b"timeout-key") == b"timeout-val"
         assert slow_store.get(b"timeout-key") in (None, b"timeout-val")
     finally:
+        await replicator.aclose()
         await asyncio.gather(
             fast_server_1.stop(grace=0),
             fast_server_2.stop(grace=0),
