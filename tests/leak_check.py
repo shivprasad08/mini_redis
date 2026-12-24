@@ -26,6 +26,7 @@ from typing import Any
 import grpc
 
 from miniredis.node import MiniRedisNode
+from tests.grpc_objects import channel_origin, channel_target
 
 _RUNNING: weakref.WeakSet[MiniRedisNode] = weakref.WeakSet()  # started, stop not finished
 
@@ -131,7 +132,8 @@ class Leftovers:
         if self.servers:
             parts.append(f"{len(self.servers)} running gRPC server(s)")
         if self.channels:
-            parts.append(f"{len(self.channels)} open gRPC channel(s)")
+            opened = sorted(f"{channel_target(c)} opened at {channel_origin(c)}" for c in self.channels)
+            parts.append(f"{len(self.channels)} open gRPC channel(s): {opened}")
         if self.sockets:
             parts.append(
                 f"{len(self.sockets)} open socket(s): {sorted(_describe_socket(s) for s in self.sockets)}"
