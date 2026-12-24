@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-24, on `test/per-test-leak-check` (from `main` at 67075aa).
+Last updated: 2026-12-25, on `test/per-test-leak-check` (from `main` at 67075aa).
 
 ## Phases
 
@@ -78,11 +78,21 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 2. Fixed on the same branch (product): gossip opened a peer channel for a PingReq served
    after `Gossip.stop()` (node shutdown stops gossip before the gRPC server), and nothing
    closed it; `_ping` now returns early once stop() has begun.
+   PR CI run 51625021784 follow-up: `test_quorum_write_fails_without_majority` (and eight
+   other replication tests) never closed their Replicator: test fix; `Replicator.aclose()`
+   also closes channels in reconnect backoff. The py3.13 session error ("1 pending call
+   callback held by tuple") was the check itself: since Python 3.13,
+   `gc.get_referrers(*objs)` lists its own argument tuple; nothing was left running.
+   Containers on 17e0aeb, single process with coverage, 3 runs each: 3.11 and 3.13 all
+   1816 passed, 0 leak-check failures (one 3.13 run: 14 xfailed, 1 xpassed, item (r)).
+   `test_new_leader_completes_a_prepared_change_before_its_own` failed once on windows
+   py3.11 (lease expired during the propose, no cascade): flaky row, open, with dead_voter.
 3. Open: one run left 9 gRPC channels after `test_join_refused_without_majority`; not
    reproduced in 19 runs since.
 4. After this branch merges, before P5: root cause of
    `test_dead_voter_fails_locks_and_snapshots_fast_until_removed` (7 of 10 single-process
-   runs fail: `LEAVE node-d` times out), same approach as the cascade.
+   runs fail: `LEAVE node-d` times out), same approach as the cascade; together with
+   `test_new_leader_completes_a_prepared_change_before_its_own` (lease or config-change timing).
 5. P5: Raft log replication (items (a), (j); quorum as the safe default).
 
 ## Ledger fsync off the event loop: behaviour
