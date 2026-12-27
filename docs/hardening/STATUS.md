@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-27, on `fix/config-change-timeouts` (from `main` at 875af69).
+Last updated: 2026-12-27, on `test/election-bound-setup` (from `main` at 9ba1d51).
 
 ## Phases
 
@@ -108,7 +108,13 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    machine stay at 15 ms), starts around the membership tests with dead peers; a 10 ms
    sampler (`EpochMonitor`) adds to it. Not investigated further (grpc.aio's completion
    delivery on Windows).
-4. P5: Raft log replication (items (a), (j); quorum as the safe default).
+4. Merged (PR #27): the configuration-change fix above.
+5. `test/election-bound-setup`: the `tcluster` fixture's first election waits for the
+   derived bound 3 * (T_min + T_max) + 1.5 s (15 s) instead of 10 s. The steering-timeout
+   row stays open: in six python:3.11 full suites at once (all 1820 passed) the slowest of
+   126 setups took 2.95 s, so the earlier 10 s timeouts were a stall, not a slow election.
+6. P5: Raft log replication (items (a), (j); quorum as the safe default). Plan posted,
+   waiting for approval.
 
 ## Ledger fsync off the event loop: behaviour
 

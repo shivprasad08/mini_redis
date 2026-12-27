@@ -537,6 +537,14 @@ async def cluster_factory():
 VOTE_RPCS = {"PreVote", "RequestVote"}
 
 
+def election_bound(cluster: LocalCluster, node_id: str) -> float:
+    """Time for a leader to be elected under Raft, from *node_id*'s config: three election
+    rounds (each at most T_min of stickiness plus a timeout of up to T_max = 2 * T_min) plus
+    1.5 s for stalls and sync: 3 * (T_min + T_max) + 1.5 s (15 s at the default T_min)."""
+    t_min = cluster.config(node_id).raft_election_timeout_ms / 1000
+    return 3 * (t_min + 2 * t_min) + 1.5
+
+
 async def steer_election(
     cluster: LocalCluster, winner: str, timeout: float = 15, followers: list[str] | None = None
 ) -> None:
@@ -871,10 +879,7 @@ async def test_fast_restart_before_failure_detection(cluster_factory, tmp_path: 
                 shutil.rmtree(item) if item.is_dir() else item.unlink()
     await cluster.start("node-a")  # well inside the followers' election timeout
 
-    # Three election rounds (each at most T_min of stickiness plus a timeout of up to
-    # T_max = 2 * T_min) plus 1.5 s for stalls and sync: 3 * (T_min + T_max) + 1.5 s.
-    t_min = cluster.config("node-b").raft_election_timeout_ms / 1000
-    deadline = 3 * (t_min + 2 * t_min) + 1.5
+    deadline = election_bound(cluster, "node-b")
 
     def settled() -> bool:
         leaders = cluster.primaries()

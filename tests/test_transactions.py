@@ -20,7 +20,14 @@ from typing import Any
 import pytest
 
 from miniredis.node import NodeConfig
-from tests.test_leader_recovery import NOT_PRIMARY, RESTEER_LIMIT, _wait_until, resteer, steer_election
+from tests.test_leader_recovery import (
+    NOT_PRIMARY,
+    RESTEER_LIMIT,
+    _wait_until,
+    election_bound,
+    resteer,
+    steer_election,
+)
 from tests.test_membership import ALL, CORE, MemberCluster, _join_d
 
 
@@ -142,7 +149,7 @@ async def tcluster(tmp_path: Path):
         cluster = TxnCluster(tmp_path if persistent else None, **kwargs)
         clusters.append(cluster)
         await cluster.start(*CORE)
-        await steer_election(cluster, "node-a", timeout=10)
+        await steer_election(cluster, "node-a", timeout=election_bound(cluster, "node-a"))
         return cluster
 
     yield make
