@@ -90,14 +90,16 @@ async def test_replicate_set(replica_server: tuple[Store, str]) -> None:
     store, target = replica_server
 
     replicator = Replicator([target], total_cluster_size=2)
+    try:
+        # Fire and forget propagate
+        await replicator.propagate("SET", b"mykey", b"myval", 60)
 
-    # Fire and forget propagate
-    await replicator.propagate("SET", b"mykey", b"myval", 60)
+        # Wait briefly for background network task to reach replica
+        await asyncio.sleep(0.1)
 
-    # Wait briefly for background network task to reach replica
-    await asyncio.sleep(0.1)
-
-    assert store.get(b"mykey") == b"myval"
+        assert store.get(b"mykey") == b"myval"
+    finally:
+        await replicator.aclose()
 
 
 @pytest.mark.asyncio
@@ -106,10 +108,13 @@ async def test_replicate_del(replica_server: tuple[Store, str]) -> None:
     store.set(b"todel", b"val")
 
     replicator = Replicator([target], total_cluster_size=2)
-    await replicator.propagate("DEL", b"todel")
+    try:
+        await replicator.propagate("DEL", b"todel")
 
-    await asyncio.sleep(0.1)
-    assert store.get(b"todel") is None
+        await asyncio.sleep(0.1)
+        assert store.get(b"todel") is None
+    finally:
+        await replicator.aclose()
 
 
 @pytest.mark.asyncio
@@ -118,28 +123,33 @@ async def test_replicate_expire(replica_server: tuple[Store, str]) -> None:
     store.set(b"mykey", b"val")
 
     replicator = Replicator([target], total_cluster_size=2)
-    await replicator.propagate("EXPIRE", b"mykey", ttl_seconds=10)
+    try:
+        await replicator.propagate("EXPIRE", b"mykey", ttl_seconds=10)
 
-    await asyncio.sleep(0.1)
+        await asyncio.sleep(0.1)
 
-    # Access private _expiries just to verify it was set,
-    # since public get() doesn't expose the absolute TTL.
-    assert b"mykey" in store._expiries
+        # Access private _expiries just to verify it was set,
+        # since public get() doesn't expose the absolute TTL.
+        assert b"mykey" in store._expiries
+    finally:
+        await replicator.aclose()
 
 
 @pytest.mark.asyncio
 async def test_unreachable_replica_doesnt_raise(caplog: pytest.LogCaptureFixture) -> None:
     """Test that a dead replica doesn't crash the primary's write path."""
     replicator = Replicator(["127.0.0.1:9999"], total_cluster_size=2)
+    try:
+        # This should return immediately and not raise
+        await replicator.propagate("SET", b"k", b"v")
 
-    # This should return immediately and not raise
-    await replicator.propagate("SET", b"k", b"v")
+        # Let the background task run and timeout (timeout is 2.0s)
+        await asyncio.sleep(2.2)
 
-    # Let the background task run and timeout (timeout is 2.0s)
-    await asyncio.sleep(2.2)
-
-    # We should have logged a warning about the unreachable replica
-    assert any("Failed to replicate sequence" in record.message for record in caplog.records)
+        # We should have logged a warning about the unreachable replica
+        assert any("Failed to replicate sequence" in record.message for record in caplog.records)
+    finally:
+        await replicator.aclose()
 
 
 @pytest.mark.asyncio
@@ -161,6 +171,7 @@ async def test_quorum_write_succeeds_with_majority() -> None:
         await asyncio.sleep(0.05)
 
         assert all(store.get(b"quorum-key") == b"quorum-val" for store in stores)
+        await replicator.aclose()
     finally:
         await asyncio.gather(*(server.stop(grace=0) for server in servers))
 
@@ -188,6 +199,7 @@ async def test_quorum_write_fails_without_majority() -> None:
         assert store.get(b"lost-key") is None
         assert live_store.get(b"lost-key") == b"lost-val"
     finally:
+        await replicator.aclose()
         await live_server.stop(grace=0)
 
 
@@ -221,6 +233,7 @@ async def test_failed_quorum_never_cancels_live_send_or_reuses_sequence() -> Non
             )
             assert replicator.last_sequence() == i, "an applied sequence is never reused"
     finally:
+        await replicator.aclose()
         await live_server.stop(grace=0)
 
 
@@ -233,8 +246,11 @@ async def test_failed_quorum_releases_sequence_only_when_nobody_applied() -> Non
         write_timeout_seconds=0.5,
         rpc_filter=lambda rpc, target: False,
     )
-    assert not await replicator.propagate_quorum("SET", b"k", b"v")
-    assert replicator.last_sequence() == 0, "definitely not applied anywhere: sequence released"
+    try:
+        assert not await replicator.propagate_quorum("SET", b"k", b"v")
+        assert replicator.last_sequence() == 0, "definitely not applied anywhere: sequence released"
+    finally:
+        await replicator.aclose()
 
 
 @pytest.mark.asyncio
@@ -259,6 +275,7 @@ async def test_slow_replica_timeout_counts_as_non_ack() -> None:
         assert fast_store_2.get(b"timeout-key") == b"timeout-val"
         assert slow_store.get(b"timeout-key") in (None, b"timeout-val")
     finally:
+        await replicator.aclose()
         await asyncio.gather(
             fast_server_1.stop(grace=0),
             fast_server_2.stop(grace=0),
@@ -295,6 +312,7 @@ async def test_quorum_mode_waits_while_async_returns_immediately() -> None:
         assert quorum_duration >= 0.12
         assert quorum_store.get(b"quorum-latency-key") == b"quorum-val"
     finally:
+        await asyncio.gather(async_replicator.aclose(), quorum_replicator.aclose())
         await async_server.stop(grace=0)
         await quorum_server.stop(grace=0)
 
@@ -406,6 +424,7 @@ async def test_failed_quorum_recovers_after_connectivity_returns() -> None:
         await asyncio.sleep(0.05)
         values = [store.get(b"recover-key") for store in stores]
         assert values == [b"second-attempt", b"second-attempt"], values
+        await replicator.aclose()
     finally:
         await asyncio.gather(*(server.stop(grace=0) for server in servers))
 

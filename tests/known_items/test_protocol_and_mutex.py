@@ -107,16 +107,22 @@ async def cancelled_request(**_kwargs):
 async def test_g_a_cancelled_peer_request_fails_the_acquisition_cleanly(monkeypatch) -> None:
     manager = ra_manager()
     monkeypatch.setattr(manager, "_send_request_lock", cancelled_request)
-    with pytest.raises(RuntimeError, match="unreachable"):
-        await manager.acquire("res", timeout_seconds=0.5)
-    assert manager.get_status("res")["state"] == LockState.RELEASED.value
+    try:
+        with pytest.raises(RuntimeError, match="unreachable"):
+            await manager.acquire("res", timeout_seconds=0.5)
+        assert manager.get_status("res")["state"] == LockState.RELEASED.value
+    finally:
+        await manager.stop()  # closes its peer channel
 
 
 async def test_g_characterize_type_error_and_stuck_wanted_state(monkeypatch) -> None:
     manager = ra_manager()
     monkeypatch.setattr(manager, "_send_request_lock", cancelled_request)
-    with pytest.raises(TypeError):
-        await manager.acquire("res", timeout_seconds=0.5)
-    assert manager.get_status("res")["state"] == LockState.WANTED.value
-    with pytest.raises(RuntimeError, match="already pending"):
-        await manager.acquire("res", timeout_seconds=0.5)
+    try:
+        with pytest.raises(TypeError):
+            await manager.acquire("res", timeout_seconds=0.5)
+        assert manager.get_status("res")["state"] == LockState.WANTED.value
+        with pytest.raises(RuntimeError, match="already pending"):
+            await manager.acquire("res", timeout_seconds=0.5)
+    finally:
+        await manager.stop()  # closes its peer channel

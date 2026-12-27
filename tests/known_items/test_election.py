@@ -120,9 +120,8 @@ async def _start_like_the_readme() -> str:
                     raise KnownItemSetupError(
                         f"node-b and node-c did not elect a leader within 15 s (primaries: {primaries()})"
                     ) from None
-            node = MiniRedisNode(config)
+            node = nodes[config.node_id] = MiniRedisNode(config)  # stopped below even if start fails
             await node.start()
-            nodes[config.node_id] = node
         await _wait_until(agreed, 15, "all three nodes agree on one primary")
         return primaries()[0]
     finally:
