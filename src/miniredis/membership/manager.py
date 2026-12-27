@@ -13,6 +13,10 @@ concurrent requests):
 5. Adopt and persist locally, then send COMMIT. Members that miss the COMMIT
    learn the higher configuration epoch from gossip and fetch it (GetConfig).
 
+Each broadcast returns once that quorum has answered (membership/quorum.py):
+slow or unreachable members get their message in tracked background tasks,
+and the reply never waits for them. ABORT is only sent in the background.
+
 Safety across leader changes (Paxos/Raft-style):
 
 * A configuration's *version* is ``(term, epoch)``, ``term`` being the
@@ -49,11 +53,17 @@ import grpc
 from miniredis.logical_clock import LamportClock
 from miniredis.membership.config import ConfigMember, VoterConfig, load_promised_term, save_config
 from miniredis.membership.proto import membership_pb2, membership_pb2_grpc
+from miniredis.membership.quorum import Deliveries, majorities, until_quorum
 from miniredis.peer_channel import close_peer_channel, open_peer_channel
 
 logger = logging.getLogger(__name__)
 
 PROMOTE_MAX_LAG = 64  # writes; matches the async link backlog limit
+# Outcomes the LEAVE reply shows as they are, never as "leave refused".
+OUTCOME_UNKNOWN = "configuration change outcome unknown (timeout)"
+LEADERSHIP_LOST = "leadership lost during configuration change"
+SURVEY_TIMEOUT_SECONDS = 0.8  # the reachability survey's probe (LeadershipReconciler)
+LEARNER_PROBE_SECONDS = 1.0  # the learner progress probe before a PROMOTE (node.py)
 
 
 class ConfigManager:
@@ -85,6 +95,12 @@ class ConfigManager:
         self._local_progress = local_progress
         self._rpc_filter = rpc_filter
         self._timeout = rpc_timeout_seconds
+        # A forwarded change waits past the leader's worst case, each step at its own
+        # timeout T: recovery QUERY (T), redo PREPARE and COMMIT (2T), the survey (S),
+        # the learner probe before a PROMOTE (P), PREPARE and COMMIT (2T) = 5T + S + P;
+        # plus T of margin. Later the outcome is unknown: the leader may still commit.
+        self._forward_timeout = 6 * rpc_timeout_seconds + SURVEY_TIMEOUT_SECONDS + LEARNER_PROBE_SECONDS
+        self._deliveries = Deliveries()  # replies nobody waits for (membership/quorum.py)
         self._leader_term = leader_term
         self._change_lock = asyncio.Lock()
         self._pending: VoterConfig | None = None  # prepared, not yet committed
@@ -126,7 +142,8 @@ class ConfigManager:
             sorted(config.voters),
             sorted(config.learners),
         )
-        await self._apply(config)
+        if not self._deliveries.stopping:  # shutting down: persisted, but no component reopens channels
+            await self._apply(config)
         return True
 
     def _promise(self, term: int) -> bool:
@@ -140,14 +157,19 @@ class ConfigManager:
 
     # ── RPC plumbing ─────────────────────────────────────────────────
 
-    async def _call(self, address: str, method: str, request: Any) -> Any:
+    async def stop(self) -> None:
+        """Cancel the background deliveries (node shutdown, step 2)."""
+        await self._deliveries.stop()
+
+    async def _call(self, address: str, method: str, request: Any, wait_s: float | None = None) -> Any:
         if self._rpc_filter is not None and not self._rpc_filter(method, address):
             raise ConnectionError("partitioned")
         channel = open_peer_channel(address)
         try:
             request.lamport_timestamp = await self._lamport.tick()
             reply = await asyncio.wait_for(
-                getattr(membership_pb2_grpc.MembershipServiceStub(channel), method)(request), self._timeout
+                getattr(membership_pb2_grpc.MembershipServiceStub(channel), method)(request),
+                self._timeout if wait_s is None else wait_s,
             )
             await self._lamport.receive(reply.lamport_timestamp)
             return reply
@@ -247,9 +269,24 @@ class ConfigManager:
         merged.pop(self.me.node_id, None)
         return merged
 
-    async def _broadcast(self, members: dict[str, ConfigMember], msg) -> dict[str, membership_pb2.ConfigAck]:
-        replies = await asyncio.gather(*(self._send(m, msg) for m in members.values()))
-        return {nid: r for nid, r in zip(members, replies, strict=False) if r is not None}
+    async def _broadcast(
+        self, members: dict[str, ConfigMember], msg, reached: Callable[[dict[str, Any]], bool] | None = None
+    ) -> dict[str, membership_pb2.ConfigAck]:
+        """Return the replies once ``reached(replies)`` holds (default: once every member
+        answered or failed); the rest are delivered in the background."""
+        calls = {nid: self._send(m, msg) for nid, m in members.items()}
+        return await until_quorum(calls, reached or (lambda _: False), self._deliveries)
+
+    def _abort(self, members: dict[str, ConfigMember], config: VoterConfig, term: int) -> None:
+        self._deliveries.start(
+            [self._send(m, config.to_proto("ABORT", self.me.node_id, term)) for m in members.values()]
+        )
+
+    def _acked(self, *configs: VoterConfig) -> Callable[[dict[str, Any]], bool]:
+        """The quorum a change needs: a majority of the OLD voters AND of the NEW voters
+        acknowledged (this node counts for itself)."""
+        need = majorities(*(config.voters.keys() for config in configs))
+        return lambda replies: need({nid for nid, r in replies.items() if r.ok} | {self.me.node_id})
 
     async def _two_phase(
         self, current: VoterConfig, proposed: VoterConfig, term: int, reason: str
@@ -258,16 +295,20 @@ class ConfigManager:
         if not self._promise(term):
             return False, "a newer leader exists"
         others = self._others(current, proposed)
-        replies = await self._broadcast(others, proposed.to_proto("PREPARE", self.me.node_id, term))
-        acked = {nid for nid, r in replies.items() if r.ok} | {self.me.node_id}
-        old_ok = len(acked & current.voters.keys()) >= current.majority
-        new_ok = len(acked & proposed.voters.keys()) >= proposed.majority
-        newer_leader = any(r.promised_term > term for r in replies.values())
-        if not (old_ok and new_ok) or newer_leader or not self._is_primary() or self._leader_term() != term:
-            await self._broadcast(others, proposed.to_proto("ABORT", self.me.node_id, term))
+        quorum = self._acked(current, proposed)
+        replies = await self._broadcast(others, proposed.to_proto("PREPARE", self.me.node_id, term), quorum)
+        if (
+            any(r.promised_term > term for r in replies.values())
+            or not self._is_primary()
+            or (self._leader_term() != term)
+        ):
+            # No ABORT from a deposed leader: the next leader's recovery completes or aborts it.
+            return False, LEADERSHIP_LOST
+        if not quorum(replies):
+            self._abort(others, proposed, term)
             return False, "configuration change was not acknowledged by a majority"
         await self.adopt(proposed, reason)
-        await self._broadcast(others, proposed.to_proto("COMMIT", self.me.node_id, term))
+        await self._broadcast(others, proposed.to_proto("COMMIT", self.me.node_id, term), quorum)
         return True, ""
 
     async def _recover(self, term: int) -> tuple[bool, str]:
@@ -275,18 +316,15 @@ class ConfigManager:
         if not self._promise(term):
             return False, "a newer leader exists"
         current = self.config
+        majority = majorities(current.voters.keys())  # of the current voters, this node included
         replies = await self._broadcast(
             self._others(current),
-            membership_pb2.ConfigMsg(
-                phase="QUERY",
-                leader_id=self.me.node_id,
-                leader_term=term,
-            ),
+            membership_pb2.ConfigMsg(phase="QUERY", leader_id=self.me.node_id, leader_term=term),
+            lambda answers: majority(set(answers) | {self.me.node_id}),
         )
         if any(not r.ok for r in replies.values()):
             return False, "a newer leader exists"
-        answered = set(replies) | {self.me.node_id}
-        if len(answered & current.voters.keys()) < current.majority:
+        if not majority(set(replies) | {self.me.node_id}):
             return False, "no majority of the current voters answered the configuration query"
         committed = [VoterConfig.from_proto(r.committed) for r in replies.values()]
         best = max(committed, key=lambda c: c.version, default=current)
@@ -300,19 +338,21 @@ class ConfigManager:
             return True, ""
         found = max(candidates, key=lambda c: c.version)
         base = self.config
-        # Clear every stale prepared copy first, whatever happens next.
-        await self._broadcast(self._others(base, found), found.to_proto("ABORT", self.me.node_id, term))
         self._pending = None
-        if found.epoch == base.epoch + 1:
-            redo = VoterConfig(base.epoch + 1, dict(found.voters), dict(found.learners), term)
-            ok, _ = await self._two_phase(base, redo, term, "completed the previous leader's change")
-            logger.info(
-                "config recovery (term %s): previous leader's change %s",
-                term,
-                "completed" if ok else "aborted",
-            )
-        else:
+        if found.epoch != base.epoch + 1:
+            self._abort(self._others(base, found), found, term)
             logger.info("config recovery (term %s): stale prepared configuration aborted", term)
+            return True, ""
+        # Its PREPARE under this term replaces every prepared copy. No ABORT first: if this
+        # leader is deposed midway, the next one must still find the change prepared.
+        redo = VoterConfig(base.epoch + 1, dict(found.voters), dict(found.learners), term)
+        ok, error = await self._two_phase(base, redo, term, "completed the previous leader's change")
+        if error == LEADERSHIP_LOST:
+            logger.warning("config recovery (term %s): leadership lost while completing a change", term)
+            return False, LEADERSHIP_LOST
+        logger.info(
+            "config recovery (term %s): previous leader's change %s", term, "completed" if ok else "aborted"
+        )
         return True, ""
 
     async def _learner_lag(self, member: ConfigMember) -> int | None:
@@ -338,8 +378,11 @@ class ConfigManager:
                         node_id=m.node_id, grpc_address=m.grpc_address, tcp_address=m.tcp_address
                     ),
                 ),
+                wait_s=self._forward_timeout,
             )
-        except (TimeoutError, grpc.aio.AioRpcError, ConnectionError, OSError) as exc:
+        except TimeoutError:
+            return False, OUTCOME_UNKNOWN  # the leader may still commit it
+        except (grpc.aio.AioRpcError, ConnectionError, OSError) as exc:
             return False, f"leader unreachable: {type(exc).__name__}"
         if reply.ok and VoterConfig.from_proto(reply.config).version > self.config.version:
             await self.adopt(VoterConfig.from_proto(reply.config), f"{action} accepted")
@@ -403,45 +446,3 @@ class ConfigManager:
         if leader is None:
             return False, "no known primary"
         return await self.request(leader, "REMOVE")
-
-
-class MembershipServicer(membership_pb2_grpc.MembershipServiceServicer):
-    def __init__(self, gossip: Any, manager: ConfigManager, lamport_clock: LamportClock) -> None:
-        self._gossip = gossip
-        self._manager = manager
-        self._lamport = lamport_clock
-
-    async def Ping(self, request, context):
-        del context
-        return await self._gossip.handle_ping(request)
-
-    async def PingReq(self, request, context):
-        del context
-        return await self._gossip.handle_ping_req(request)
-
-    async def GetConfig(self, request, context):
-        del context
-        await self._lamport.receive(request.lamport_timestamp)
-        reply = self._manager.handle_get_config()
-        reply.lamport_timestamp = await self._lamport.tick()
-        return reply
-
-    async def ProposeChange(self, request, context):
-        del context
-        await self._lamport.receive(request.lamport_timestamp)
-        member = ConfigMember(request.member.node_id, request.member.grpc_address, request.member.tcp_address)
-        ok, error = await self._manager.propose(request.action, member)
-        return membership_pb2.ChangeReply(
-            ok=ok,
-            error=error,
-            config=self._manager.handle_get_config(),
-            leader_hint=self._manager._leader_id() or "",
-            lamport_timestamp=await self._lamport.tick(),
-        )
-
-    async def ApplyConfig(self, request, context):
-        del context
-        await self._lamport.receive(request.lamport_timestamp)
-        reply = await self._manager.handle_apply(request)
-        reply.lamport_timestamp = await self._lamport.tick()
-        return reply

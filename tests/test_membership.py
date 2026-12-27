@@ -11,19 +11,26 @@ configuration, which also survives a restart.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 import grpc
 import pytest
 
+from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.health.proto import health_pb2, health_pb2_grpc
-from miniredis.membership.config import ConfigMember
+from miniredis.logical_clock import LamportClock
+from miniredis.membership.config import ConfigMember, VoterConfig
 from miniredis.membership.gossip import Gossip
+from miniredis.membership.manager import LEADERSHIP_LOST, OUTCOME_UNKNOWN, ConfigManager
 from miniredis.membership.proto import membership_pb2
 from miniredis.node import NodeConfig
 from miniredis.peer_channel import open_peer_channel
+from miniredis.protocol import Command
+from miniredis.pubsub import PubSub
+from miniredis.storage import Store
 from tests.test_leader_recovery import (
     FaultInjector,
     LocalCluster,
@@ -32,6 +39,8 @@ from tests.test_leader_recovery import (
     leader_write,
     steer_election,
 )
+
+logger = logging.getLogger(__name__)
 
 CORE = ("node-a", "node-b", "node-c")
 ALL = (*CORE, "node-d")
@@ -468,9 +477,16 @@ async def test_new_leader_completes_a_prepared_change_before_its_own(mcluster, e
     await _fail_over_to_c(cluster)
 
     c = cluster.nodes["node-c"]
-    ok, error = await c.membership.propose(
-        "ADD_LEARNER", ConfigMember("node-y", "127.0.0.1:3", "127.0.0.1:4")
-    )
+    retried = False
+    for attempt in range(1, 4):  # retried only if node-c loses its leadership midway; at most 3 tries
+        ok, error = await c.membership.propose(
+            "ADD_LEARNER", ConfigMember("node-y", "127.0.0.1:3", "127.0.0.1:4")
+        )
+        if error != LEADERSHIP_LOST:
+            break
+        logger.warning("attempt %d: node-c lost its leadership during the change; steering it back", attempt)
+        retried = True
+        await steer_election(cluster, "node-c")
     assert ok, error
     term_c = c.election.election_epoch
     assert term_c > term_a
@@ -481,10 +497,10 @@ async def test_new_leader_completes_a_prepared_change_before_its_own(mcluster, e
         lambda: cluster.nodes["node-b"].membership.config.version == final.version, 5, "node-b converges"
     )
     assert _membership(cluster.nodes["node-b"].membership.config) == _membership(final)
-    assert [h for h in c.membership.history if h[0] in (1, 2)] == [
-        (1, "completed the previous leader's change"),
-        (2, "ADD_LEARNER node-y"),
-    ]
+    history = [h for h in c.membership.history if h[0] in (1, 2)]
+    assert history[0] == (1, "completed the previous leader's change") and [e for e, _ in history] == [1, 2]
+    # After a retry node-c's own earlier attempt may itself be completed by its recovery.
+    assert history[1][1] == "ADD_LEARNER node-y" or (retried and history[1][1] == history[0][1])
     # epoch 1 may be replaced within one sample, but if seen it is the completed change
     assert monitor.seen.get(1, set()) <= {(frozenset(base.voters), frozenset({"node-x"}))}
     await monitor.stop()
@@ -641,3 +657,155 @@ async def test_a_ping_req_served_after_gossip_stopped_opens_no_channel() -> None
         )
     )
     assert not ack.ok and view._channels == {}
+
+
+# ── configuration changes with a slow dead peer (fix/config-change-timeouts) ──
+
+
+class _NeverAnswers(grpc.GenericRpcHandler):
+    def service(self, handler_call_details):
+        async def never(_request, _context):
+            await asyncio.Event().wait()
+
+        return grpc.unary_unary_rpc_method_handler(never)
+
+
+@pytest.fixture
+async def silent_peer() -> AsyncIterator[Callable[[int], Awaitable[None]]]:
+    """A gRPC server that accepts every call and never answers, so each call to it runs
+    to its own timeout: the worst case of a dead peer (on Windows a call to a stopped
+    peer's port waits instead of being refused)."""
+    servers: list[grpc.aio.Server] = []
+
+    async def serve(port: int) -> None:
+        server = grpc.aio.server()
+        server.add_generic_rpc_handlers((_NeverAnswers(),))
+        server.add_insecure_port(f"127.0.0.1:{port}")
+        await server.start()
+        servers.append(server)
+
+    yield serve
+    for server in servers:
+        await server.stop(grace=0)
+
+
+async def test_removing_a_silent_voter_does_not_wait_for_it(mcluster, silent_peer) -> None:
+    """Survey, PREPARE and COMMIT return once a majority of the old and of the new voters
+    answered; node-d, which never answers, gets its COMMIT in the background. Before:
+    0.8 s survey + 2 s PREPARE + 2 s COMMIT, so node-b's forwarded LEAVE timed out."""
+    cluster = await mcluster()
+    await _join_d(cluster)
+    await cluster.stop("node-d")
+    await silent_peer(cluster.grpc["node-d"])
+    # node-a's COMMIT to node-d would outlive the test unless node-a's stop() cancels it.
+    cluster.nodes["node-a"].membership._timeout = 30.0
+
+    started = time.monotonic()
+    assert await cluster.command("node-b", "LEAVE", "node-d") == b"+OK"
+    assert time.monotonic() - started < 1.5, "the change waited for the silent voter"
+    await _wait_until(lambda: all(cluster.voters(n) == set(CORE) for n in CORE), 5, "node-d removed")
+    deliveries = cluster.nodes["node-a"].membership._deliveries
+    assert deliveries._tasks, "node-d's COMMIT is still being delivered"
+    await cluster.stop("node-a")
+    assert not deliveries._tasks, "stop() cancelled the background deliveries"
+
+
+def _lone_manager(rpc_timeout_seconds: float) -> ConfigManager:
+    me = ConfigMember("node-b", "127.0.0.1:9", "127.0.0.1:8")
+
+    async def nothing(*_args) -> None:
+        return None
+
+    async def majority() -> bool:
+        return True
+
+    return ConfigManager(
+        me=me,
+        initial=VoterConfig(0, {"node-b": me}),
+        data_dir=None,
+        lamport_clock=LamportClock(),
+        is_primary=lambda: False,
+        leader_id=lambda: "node-a",
+        has_majority=majority,
+        apply=nothing,
+        peer_progress=nothing,
+        local_progress=lambda: None,
+        rpc_timeout_seconds=rpc_timeout_seconds,
+    )
+
+
+async def test_a_forwarded_change_that_times_out_has_an_unknown_outcome(silent_peer) -> None:
+    """The forwarder waits past the leader's worst case (5T + survey + learner probe), then
+    reports the outcome as unknown: the leader may still commit the change."""
+    (port,) = _free_ports(1)
+    await silent_peer(port)
+    manager = _lone_manager(rpc_timeout_seconds=0.05)
+    T = 0.05
+    assert manager._forward_timeout > 5 * T + 0.8 + 1.0
+    started = time.monotonic()
+    ok, error = await manager.request(f"127.0.0.1:{port}", "REMOVE", ConfigMember("node-d", "x:1", "x:2"))
+    assert (ok, error) == (False, OUTCOME_UNKNOWN)
+    assert time.monotonic() - started >= manager._forward_timeout - 0.05
+
+    async def unknown(_target: str | None) -> tuple[bool, str]:
+        return False, OUTCOME_UNKNOWN
+
+    dispatcher = Dispatcher(Store(), PubSub(pubsub_message_framer))
+    dispatcher.set_membership(lambda: {}, unknown)
+    reply = await dispatcher.handle_command(Command(name="LEAVE", args=[b"node-d"]), writer=object())
+    assert reply == b"-ERR configuration change outcome unknown (timeout)\r\n"
+
+
+async def test_leadership_lost_while_completing_a_prepared_change_stops_the_proposal(mcluster) -> None:
+    """node-c loses its leadership while completing node-a's prepared change: the proposal
+    stops with its own error, and node-a's change stays prepared for the next leader."""
+    cluster = await mcluster()
+    a = cluster.nodes["node-a"]
+    term_a = a.election.election_epoch
+    base = a.membership.config
+    prepared = base.with_change("ADD_LEARNER", ConfigMember("node-x", "127.0.0.1:1", "127.0.0.1:2"), term_a)
+    replies = await a.membership._broadcast(
+        {n: base.voters[n] for n in ("node-b", "node-c")}, prepared.to_proto("PREPARE", "node-a", term_a)
+    )
+    assert all(r.ok for r in replies.values()) and len(replies) == 2
+    await _fail_over_to_c(cluster)
+
+    m = cluster.nodes["node-c"].membership
+    lost = False
+    real_send, real_is_primary = m._send, m._is_primary
+    prepared_epochs: list[int] = []
+
+    async def send(member, msg):  # leadership ends as the redo's PREPARE goes out
+        nonlocal lost
+        if msg.phase == "PREPARE":
+            lost = True
+            prepared_epochs.append(msg.epoch)
+        return await real_send(member, msg)
+
+    m._send, m._is_primary = send, lambda: real_is_primary() and not lost
+    ok, error = await m.propose("ADD_LEARNER", ConfigMember("node-y", "127.0.0.1:3", "127.0.0.1:4"))
+    assert (ok, error) == (False, LEADERSHIP_LOST)
+    assert m.config.epoch == 0 and set(prepared_epochs) == {1}, "stopped before its own change"
+    pending = cluster.nodes["node-b"].membership._pending
+    assert pending is not None and set(pending.learners) == {"node-x"}, "still prepared for the next leader"
+
+    m._send, m._is_primary = real_send, real_is_primary
+    ok, error = await m.propose("ADD_LEARNER", ConfigMember("node-y", "127.0.0.1:3", "127.0.0.1:4"))
+    assert ok, error
+    assert m.config.epoch == 2 and set(m.config.learners) == {"node-x", "node-y"}
+
+
+async def test_a_configuration_committed_during_shutdown_opens_no_channel(mcluster) -> None:
+    """A COMMIT served after the membership stopped (node shutdown step 2; the gRPC server
+    serves until step 4) is persisted but not applied: the election, links and lock
+    manager close in step 3 and would never close a channel it opened (the election
+    channels left after test_join_refused_without_majority)."""
+    cluster = await mcluster()
+    b = cluster.nodes["node-b"]
+    term = cluster.nodes["node-a"].election.election_epoch
+    x = ConfigMember("node-x", "127.0.0.1:1", "127.0.0.1:2")
+    commit = b.membership.config.with_change("ADD_LEARNER", x, term).to_proto("COMMIT", "node-a", term)
+    await b.membership.stop()
+    ack = await b.membership.handle_apply(commit)
+    assert ack.ok and "node-x" in b.membership.config.learners, "persisted"
+    assert "node-x" not in b.election._channels, "not applied"

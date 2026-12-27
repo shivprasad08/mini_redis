@@ -10,6 +10,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from miniredis.commands.registry import command
+from miniredis.membership.manager import LEADERSHIP_LOST, OUTCOME_UNKNOWN
 from miniredis.protocol import (
     Command,
     encode_bulk_string,
@@ -122,6 +123,8 @@ async def leave(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) -
         return encode_error("ERR membership is not enabled on this node")
     target = command.args[0].decode(errors="replace") if command.args else None
     ok, error = await d.leave_handler(target)
+    if not ok and error in (OUTCOME_UNKNOWN, LEADERSHIP_LOST):  # not a refusal: shown as they are
+        return encode_error(f"ERR {error}")
     return encode_simple_string("OK") if ok else encode_error(f"ERR leave refused: {error}")
 
 

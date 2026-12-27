@@ -50,6 +50,7 @@ async def shutdown(node: MiniRedisNode) -> None:
         cancel_and_wait(node._join_task) if node._join_task is not None else None,
         node.txn.stop(),
         node.gossip.stop(),
+        node.membership.stop(),
         node._reconciler.stop() if node._reconciler is not None else None,
         cancel_and_wait(node._lifecycle_task) if node._lifecycle_task is not None else None,
         node._majority_monitor.stop() if node._majority_monitor is not None else None,

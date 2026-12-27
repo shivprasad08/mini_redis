@@ -50,8 +50,8 @@ from miniredis.links import LinkGuard, LinkManager
 from miniredis.logical_clock import LamportClock, set_lamport_event_logging
 from miniredis.membership.config import ConfigMember, VoterConfig, load_config
 from miniredis.membership.gossip import Gossip
-from miniredis.membership.manager import ConfigManager, MembershipServicer
 from miniredis.membership.proto import membership_pb2_grpc
+from miniredis.membership.servicer import ConfigManager, MembershipServicer
 from miniredis.mutex import CentralizedLockManager, MutexServicer, RicartAgrawalaManager
 from miniredis.mutex.proto import mutex_pb2_grpc
 from miniredis.pubsub import PubSub
@@ -435,7 +435,7 @@ class MiniRedisNode:
     async def _voter_majority_reachable(self) -> bool:
         """A majority of the committed voters answers (works for Bully and Ring)."""
         assert self._reconciler is not None
-        return self._reconciler._has_majority(await self._reconciler.survey())
+        return await self._reconciler.survey_majority()
 
     async def _adopt_membership(self, config: VoterConfig) -> None:
         self._apply_membership(config)
