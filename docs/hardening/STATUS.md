@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-25, on `test/per-test-leak-check` (from `main` at 67075aa).
+Last updated: 2026-12-27, on `fix/config-change-timeouts` (from `main` at 875af69).
 
 ## Phases
 
@@ -67,33 +67,48 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
 
 ## Next steps
 
-1. `test/per-test-leak-check` (test-only so far): a per-test leak check (tests/leak_check.py)
-   and the leaks it found. The single-process lease-expiry cascade seen after PR #25 came
-   from a test, not from the fsync thread: when
-   `test_new_leader_completes_a_prepared_change_before_its_own` failed, its 10 ms
-   `EpochMonitor` sampler kept running into every later test (it failed in all 3 cascading
-   runs and in none of 19 others; left running on purpose, 2 of 3 runs cascaded, 0 of 3
-   controls). With the fixes, 10 single-process Windows py3.11 runs: 0 cascades, 6-8 lease
-   step-downs each. PR #25 stays.
-2. Fixed on the same branch (product): gossip opened a peer channel for a PingReq served
-   after `Gossip.stop()` (node shutdown stops gossip before the gRPC server), and nothing
-   closed it; `_ping` now returns early once stop() has begun.
-   PR CI run 51625021784 follow-up: `test_quorum_write_fails_without_majority` (and eight
-   other replication tests) never closed their Replicator: test fix; `Replicator.aclose()`
-   also closes channels in reconnect backoff. The py3.13 session error ("1 pending call
-   callback held by tuple") was the check itself: since Python 3.13,
-   `gc.get_referrers(*objs)` lists its own argument tuple; nothing was left running.
-   Containers on 17e0aeb, single process with coverage, 3 runs each: 3.11 and 3.13 all
-   1816 passed, 0 leak-check failures (one 3.13 run: 14 xfailed, 1 xpassed, item (r)).
-   `test_new_leader_completes_a_prepared_change_before_its_own` failed once on windows
-   py3.11 (lease expired during the propose, no cascade): flaky row, open, with dead_voter.
-3. Open: one run left 9 gRPC channels after `test_join_refused_without_majority`; not
-   reproduced in 19 runs since.
-4. After this branch merges, before P5: root cause of
-   `test_dead_voter_fails_locks_and_snapshots_fast_until_removed` (7 of 10 single-process
-   runs fail: `LEAVE node-d` times out), same approach as the cascade; together with
-   `test_new_leader_completes_a_prepared_change_before_its_own` (lease or config-change timing).
-5. P5: Raft log replication (items (a), (j); quorum as the safe default).
+1. Merged (PR #26, `test/per-test-leak-check`): the per-test leak check, the leaks it
+   found, and the gossip fix. The single-process cascade came from a test's leaked
+   `EpochMonitor`; PR #25 (fsync off the event loop) stays.
+2. `fix/config-change-timeouts` (product, membership; P8 rebuilds membership changes on
+   the Raft log, so the fix is minimal):
+   - Root cause of `test_dead_voter_fails_locks_and_snapshots_fast_until_removed` and
+     `test_new_leader_completes_a_prepared_change_before_its_own` (Windows only): a call to
+     a stopped peer's port waits instead of being refused, and every configuration
+     broadcast waited for every member. A forwarded `LEAVE` (2 s timeout) timed out behind
+     node-a's 1.9-2.1 s removal, once after the removal had committed; node-c's recovery
+     plus proposal took 6.4-6.7 s, long enough for its lease to lapse.
+   - Fixed: broadcasts (PREPARE, COMMIT, recovery QUERY) and the reachability survey
+     return once a majority of the old and of the new voter set answered
+     (membership/quorum.py); other members get their message in background tasks that
+     `ConfigManager.stop()` cancels; ABORT is only sent in the background. The leader
+     replies without waiting for unreachable members. A forwarded change waits
+     6T + survey + learner probe (past the leader's worst case, 5T + S + P) and a timeout
+     is `-ERR configuration change outcome unknown (timeout)`. Recovery that loses its
+     leadership stops the proposal with `-ERR leadership lost during configuration change`
+     and sends no ABORT, so the change stays prepared for the next leader. The new-leader
+     test retries only after a leadership loss (at most 3).
+   - Fixed: a configuration adopted after `ConfigManager.stop()` (a COMMIT served during
+     shutdown) is persisted but not applied; applying it reopened election channels after
+     the election had closed (the channels left after
+     `test_join_refused_without_majority`; 0 in 20 solo runs, seen in full runs).
+   - Acceptance (Windows py3.11, ba1f292): both tests 30/30 while two single-process
+     full suites ran; those suites 1820 passed each, 6 and 7 lease step-downs (the 6
+     expected ones, plus one in the new-leader test, which passed without a retry).
+   - Containers on a39acce, single process with coverage, leak check on: python:3.13 3 of 3
+     runs 1820 passed; python:3.11 1 of 3 first, then 3 of 3 reruns 1820 passed; the 2
+     failures were `steer_election` setup timeouts in test_transactions.py (flaky row,
+     open); 0 leak-check failures in all 9 runs.
+   - Goldens unchanged (no recorded reply changed; test_golden_replies passes): the two new errors replace `-ERR leave refused: ...` only
+     for those outcomes.
+3. Open: Windows gRPC delivery delay. In some single-process runs, heartbeat round trips
+   between in-process nodes rise from ~15 ms to 100-250 ms (timeout 300 ms) while the event
+   loop shows no lag; the follower's handler takes 0 ms and the delay is in both transport
+   legs, in steps of the 15.6 ms Windows timer tick. Process-local (other processes on the
+   machine stay at 15 ms), starts around the membership tests with dead peers; a 10 ms
+   sampler (`EpochMonitor`) adds to it. Not investigated further (grpc.aio's completion
+   delivery on Windows).
+4. P5: Raft log replication (items (a), (j); quorum as the safe default).
 
 ## Ledger fsync off the event loop: behaviour
 

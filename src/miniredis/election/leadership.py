@@ -60,6 +60,7 @@ import grpc
 
 from miniredis.cluster import majority_count
 from miniredis.logical_clock import LamportClock, log_lamport_event
+from miniredis.membership.quorum import voter_majority_answers
 from miniredis.peer_channel import close_peer_channel, dropped_closes, open_peer_channel
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 
@@ -464,6 +465,10 @@ class LeadershipReconciler:
             self._wake_event.clear()
 
     # ── helpers ──────────────────────────────────────────────────────
+
+    async def survey_majority(self) -> bool:
+        """Whether a majority of the voters answers; returns at the majority (quorum.py)."""
+        return await voter_majority_answers(self)
 
     async def survey(self) -> ClusterView:
         return await survey_cluster(
