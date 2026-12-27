@@ -16,7 +16,7 @@ requires-python = ">=3.11"
 dependencies = [
     "grpcio>=1.86.1",
     # Runtime for the generated *_pb2.py; >= the protobuf bundled with grpcio-tools 1.84.
-    "protobuf>=7.37.0,<8",
+    "protobuf>=7.37.1,<8",
 ]
 
 [project.optional-dependencies]
