@@ -95,6 +95,10 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    - Acceptance (Windows py3.11, ba1f292): both tests 30/30 while two single-process
      full suites ran; those suites 1820 passed each, 6 and 7 lease step-downs (the 6
      expected ones, plus one in the new-leader test, which passed without a retry).
+   - Containers on a39acce, single process with coverage, leak check on: python:3.13 3 of 3
+     runs 1820 passed; python:3.11 1 of 3 first, then 3 of 3 reruns 1820 passed; the 2
+     failures were `steer_election` setup timeouts in test_transactions.py (flaky row,
+     open); 0 leak-check failures in all 9 runs.
    - Goldens unchanged (no recorded reply changed; test_golden_replies passes): the two new errors replace `-ERR leave refused: ...` only
      for those outcomes.
 3. Open: Windows gRPC delivery delay. In some single-process runs, heartbeat round trips
