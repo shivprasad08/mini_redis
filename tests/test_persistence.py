@@ -14,9 +14,12 @@ from pathlib import Path
 
 import pytest
 
-from miniredis.ledger import LedgerCorruptionError, verify_file
+from miniredis.ledger import LedgerCorruptionError, WriteLedger, verify_file
+from miniredis.ledger_replay import replay_log
 from miniredis.node import MiniRedisNode, NodeConfig
+from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2
+from miniredis.storage import Store
 from tests.test_leader_recovery import (
     NODE_IDS,
     LocalCluster,
@@ -77,6 +80,11 @@ async def _single_node(tmp_path: Path, port: int, grpc_port: int, **overrides) -
     node = _solo(tmp_path, port, grpc_port, **overrides)
     await node.start()
     await node.wait_established(10)
+    if node._config.role == "primary":  # Raft log: writes open once the term's NOOP is applied
+        deadline = asyncio.get_running_loop().time() + 5
+        while not node.dispatcher.writes_enabled:
+            assert asyncio.get_running_loop().time() < deadline, "the single node never opened writes"
+            await asyncio.sleep(0.01)
     return node
 
 
@@ -106,10 +114,20 @@ async def test_single_node_restart_replays_writes_deletes_and_ttls(tmp_path: Pat
     assert await _cmd(port, "EXPIRE", "keep", "300") == b":1"
     keep_deadline = node.store._expiries[b"keep"]  # noqa: SLF001
     short_deadline = node.store._expiries[b"short"]  # noqa: SLF001
-    head = node.ledger.head_hash
+    commit = node.ledger._commit  # noqa: SLF001  # the last commit record is not waited for
+    await _wait_until(lambda: commit.durable == commit.written, 5, "every record is fsynced")
+    # Raft log (P5): the term's NOOP and five writes, each followed by a commit record.
     epoch = node.election.election_epoch
+    assert node.election.node_log.last() == (epoch, 6)
+    records = node.ledger.record_count
     digest = node.progress.snapshot().history_digest
     await node.stop()
+    copy = tmp_path / "replayed"  # what the restart replays, without starting a node
+    copy.mkdir()
+    (copy / "ledger.jsonl").write_bytes((tmp_path / "solo" / "ledger.jsonl").read_bytes())
+    replayed = ReplicationProgress("solo", role="replica", epoch=0)
+    assert replay_log(WriteLedger(copy, "always", None).open(), Store(), replayed).position == (epoch, 6)
+    assert replayed.snapshot().history_digest == digest, "replay restores the history fingerprint"
 
     await asyncio.sleep(max(0.0, short_deadline - time.time() + 0.1))  # let "short" expire while down
     node = await _single_node(tmp_path, port, grpc_port)
@@ -118,19 +136,18 @@ async def test_single_node_restart_replays_writes_deletes_and_ttls(tmp_path: Pat
         assert await _cmd(port, "GET", "short") == b"$-1", "TTL must not be extended by a restart"
         assert await _cmd(port, "GET", "doomed") == b"$-1", "deletes survive restart"
         assert node.store._expiries[b"keep"] == keep_deadline  # noqa: SLF001
+        # The restart appended only the new term's NOOP and its commit record (no
+        # replayed write twice); sequences restart at the NOOP of the new epoch.
         report = json.loads(await _cmd(port, "VERIFY"))
-        assert report["ok"] and report["records"] == 5 and report["head_hash"] == head
-        assert report["last_epoch"] == epoch and report["last_sequence"] == 5
-        # Replay restored the history fingerprint; the node then bootstrapped a new
-        # epoch (single node), which keeps the fingerprint and restarts sequences.
+        assert report["ok"] and report["records"] == records + 2
+        assert report["last_epoch"] == node.election.election_epoch > epoch and report["last_sequence"] == 1
         progress = node.progress.snapshot()
-        assert progress.history_digest == digest
-        assert progress.epoch == node.election.election_epoch > epoch and progress.last_applied_sequence == 0
+        assert progress.epoch == node.election.election_epoch and progress.last_applied_sequence == 1
 
-        # Restart did not append duplicates; new writes continue the chain (new epoch).
+        # New writes continue the chain (new epoch).
         assert await _cmd(port, "SET", "after", "x") == b"+OK"
         report = json.loads(await _cmd(port, "VERIFY"))
-        assert report["records"] == 6 and report["last_sequence"] == 1
+        assert report["ok"] and report["last_sequence"] == 2
         assert report["last_epoch"] == node.election.election_epoch > epoch
     finally:
         await node.stop()
@@ -180,11 +197,11 @@ async def test_replicated_writes_build_identical_chains(pcluster) -> None:
         n: [line for line in cluster.ledger_path(n).read_bytes().splitlines() if b'"kind":"op"' in line]
         for n in NODE_IDS
     }
-    assert len(ops["node-a"]) == 12
+    assert len(ops["node-a"]) == 13  # Raft log (P5): the term's NOOP, then the 12 writes
     assert ops["node-a"] == ops["node-b"] == ops["node-c"]
     for n in NODE_IDS:
         report = json.loads(await cluster.command(n, "VERIFY"))
-        assert report["ok"] and report["last_sequence"] == 12
+        assert report["ok"] and report["last_sequence"] == 13
 
 
 async def test_duplicate_replication_message_is_not_logged_twice(pcluster) -> None:
@@ -218,12 +235,13 @@ async def test_concurrent_clients_get_contiguous_logged_sequences(pcluster) -> N
     )
     assert all(r == b"+OK" for r in replies)
     records = [json.loads(line) for line in cluster.ledger_path("node-a").read_bytes().splitlines()]
-    assert [r["seq"] for r in records] == list(range(1, 51))
+    # Raft log (P5): the term's NOOP, then the writes; commit records sit between them
+    assert [r["seq"] for r in records if r["kind"] == "op"] == list(range(1, 52))
     assert not cluster.nodes["node-a"].progress.snapshot().gap_detected
     await _wait_until(
         lambda: cluster.in_sync("node-b", "node-a") and cluster.in_sync("node-c", "node-a"), 10, "sync"
     )
-    assert json.loads(await cluster.command("node-c", "VERIFY"))["last_sequence"] == 50
+    assert json.loads(await cluster.command("node-c", "VERIFY"))["last_sequence"] == 51
 
 
 async def test_failover_rejoin_and_continued_writes_keep_ledgers_consistent(pcluster) -> None:

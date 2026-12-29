@@ -41,7 +41,7 @@ From [docs/chaos/baseline_report.md](../chaos/baseline_report.md), section 3:
 | (g) | Ricart–Agrawala gather returns `CancelledError` | P12 |
 | (h) | FENCED_SET on a replica returns `+OK` after a partition heals (top severity) | **Fixed** in P4 (5b35c46) |
 | (i) | Empty READONLY reason on FENCED_SET quorum failure | P12 |
-| (j) | Key locked after an unpersisted EXEC commit | P5 |
+| (j) | Key locked after an unpersisted EXEC commit | **Fixed** in P5 (`feat/raft-log-replication`) |
 | (k) | One missed probe round closes the write gate; event-loop fsync stalls | Gate part fixed under Raft in P4 (no majority monitor); P7, P12 |
 | (n) | Deeply nested arrays raise `RecursionError` | P12 |
 | (o) | Lenient length parsing | P12 |
@@ -121,11 +121,28 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    mutations caught); AppendEntries and the follower side; the leader side for quorum
    mode (`LogReplicator`: per-follower senders, commit on a voter majority of the current
    term, NOOP before the write gate opens, voting on the last log entry, "not applied" only
-   for an entry never transmitted, else `-ERR write outcome unknown (...)`).
-   Still to do: async mode on the log (option A), 2PC and item (j), replies in the
-   checker, smart client, gateway (504) and test helpers, goldens (ask first), Raft never
-   sending ReplicateWrite, quorum default, nightly recheck removed, acceptance runs.
-   Bully and Ring keep the P4 `Replicator` (lab modes).
+   for an entry never transmitted, else `-ERR write outcome unknown (...)`); async mode on
+   the log (option A: the leader applies at append and replies once durable, followers
+   apply at commit, a deposed leader whose applied entries are truncated re-syncs by
+   snapshot); item (j) fixed (a TXN append that fails leaves no entry, so recovery
+   proposes it again at the same position; on `main` each retry took a new sequence the
+   ledger refused); a re-proposed TXN is applied once (live and on replay); a restart
+   keeps the uncommitted tail in the log (it was dropped in memory by `reset_state`);
+   Chandy-Lamport under the log (A1, approved 2026-12-29): the cut is consistent, not
+   equal across nodes (a follower's state plus channel is a prefix of the leader's
+   history; channels report `opened_after_link_seq` and `marker_link_seq`); re-syncs
+   under the log (B1, approved 2026-12-29): only when the leader requested one or the
+   node's own early-applied entries were truncated, AppendEntries refused meanwhile
+   (no step-down: tested), REPAIR refused on a log node unless a re-sync is pending
+   (dashboard shows "Not run: ..."); Raft no longer sends ReplicateWrite (tests that
+   cut replication block AppendEntries; P4 reconciler and REPAIR coverage kept under
+   Bully).
+   Still to do: replies in the checker, smart client, gateway (504) and test helpers,
+   goldens (ask first), the tcluster setup dump, removing the item (a) xfails, quorum
+   default, nightly recheck removed, acceptance runs. Bully and Ring keep the P4 `Replicator` (lab modes).
+   Known gap: a node that never saw a transaction and installs a snapshot containing it
+   would apply a later duplicate TXN entry for it (the snapshot's transaction states only
+   mark transactions the node already knows).
 
 ## Ledger fsync off the event loop: behaviour
 

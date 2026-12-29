@@ -650,7 +650,9 @@ async def test_fresh_bootstrap_initial_primary(cluster_factory, election_algo: s
         lambda: (
             cluster.in_sync("node-b", "node-a")
             and cluster.in_sync("node-c", "node-a")
-            and cluster.nodes["node-a"].progress.snapshot().last_applied_sequence == 1
+            # the Raft log's term starts with its NOOP (entry 1)
+            and cluster.nodes["node-a"].progress.snapshot().last_applied_sequence
+            == (2 if election_algo == "raft" else 1)
         ),
         timeout=5,
         message="bootstrap write replicated",
@@ -837,7 +839,7 @@ async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
 
     # Replication resumes to the rejoined node. Under the Raft log the term's NOOP is
     # its entry 1, so the two writes of this term are entries 2 and 3.
-    writes = 3 if (election_algo, write_mode) == ("raft", "quorum") else 2
+    writes = 3 if election_algo == "raft" else 2
     assert await leader_write(cluster, "node-c", "SET", "resumed", "yes") == b"+OK"
     await _wait_until(
         lambda: (
@@ -926,9 +928,9 @@ async def test_rejoin_under_rpc_failures_reports_honestly(cluster_factory, tmp_p
     assert report["node-a"]["status"] == "UNREACHABLE"
 
     # Partially heal: node-a can see the leader but cannot fetch its state
-    # (neither a full snapshot nor a Merkle repair).
+    # (neither a full snapshot nor a Merkle repair, nor the Raft log's entries).
     cluster.faults.heal()
-    cluster.faults.isolate("node-a", rpcs={"SyncSnapshot", "MerkleBegin", "ReplicateWrite"})
+    cluster.faults.isolate("node-a", rpcs={"SyncSnapshot", "MerkleBegin", "ReplicateWrite", "AppendEntries"})
     await _wait_until(lambda: cluster.follows("node-a", "node-c"), 10, "node-a follows node-c")
     await asyncio.sleep(0.5)
     report = await cluster.staleness("node-c")
@@ -1018,8 +1020,10 @@ async def test_replica_restart_rejoins_and_catches_up(cluster_factory, tmp_path:
 
 
 async def test_replica_repairs_gap_stalled_lag_and_divergent_digest(cluster_factory) -> None:
-    """Each repair trigger of the reconciler re-syncs the replica from the leader."""
-    cluster = cluster_factory()
+    """Each repair trigger of the P4 reconciler re-syncs the replica from the leader.
+    Bully (lab mode) keeps them; under Raft the log's consistency check replaces them
+    (no gap or digest repair: test_append_entries.py, test_raft_log_cluster.py)."""
+    cluster = cluster_factory(election_algo="bully")
     await _bootstrap(cluster)
     assert await leader_write(cluster, "node-a", "SET", "k1", "v1") == b"+OK"
     await _wait_until(lambda: cluster.in_sync("node-b", "node-a"), 5, "k1 replicated")

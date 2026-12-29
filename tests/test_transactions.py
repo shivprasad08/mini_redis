@@ -541,16 +541,20 @@ async def test_removed_participant_does_not_lock_keys_forever(tcluster) -> None:
 
 
 async def test_snapshot_fallback_past_a_missed_commit_releases_its_keys(tcluster) -> None:
-    """node-b votes YES, then misses the TXN entry and the decision; Merkle repair is
-    unavailable, so it catches up by full snapshot to a sequence past the commit. It must
-    not keep the keys locked forever (that entry is never re-sent)."""
+    """node-b votes YES, then misses the TXN entry and the decision; the leader's log no
+    longer has the entry (compacted past it) and Merkle repair is unavailable, so it
+    catches up by full snapshot to a position past the commit. It must not keep the keys
+    locked forever (that entry is never re-sent)."""
     cluster = await tcluster(persistent=True)
     b = cluster.nodes["node-b"]
-    cluster.faults.block("node-a", "node-b", {"ReplicateWrite", "Decide"})
+    cluster.faults.block("node-a", "node-b", {"AppendEntries", "Decide"})
     cluster.faults.block("node-b", "node-a", {"MerkleBegin"})
     assert await cluster.leader_transaction("node-a", TRANSFER) == ["OK", "OK"]
     txid = cluster.last_txid()
     assert cluster.state("node-b", txid) == "PREPARED" and _locked(await cluster.get("node-b", "acct:a"))
+    leader_log = cluster.nodes["node-a"].election.node_log
+    await _wait_until(lambda: leader_log.applied == leader_log.last(), 5, "the TXN entry is applied")
+    leader_log.log.compact(0)  # as after KEEP_ENTRIES more writes: node-b needs a snapshot
 
     before = len(b.repairs)
     cluster.faults.heal()  # replication back, decision still lost, Merkle still unavailable

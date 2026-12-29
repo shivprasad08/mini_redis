@@ -3,16 +3,21 @@ leader replicates through its log (AppendEntries) instead of ReplicateWrite."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+
+import pytest
 
 from miniredis.ledger_log import NOOP
 from miniredis.replication.log_replicator import LogReplicator
 from tests.test_leader_recovery import (  # noqa: F401
     NODE_IDS,
+    _free_ports,
     _wait_until,
     cluster_factory,
 )
+from tests.test_persistence import _cmd, _single_node
 from tests.test_raft import raft_cluster, wait_for_leader  # noqa: F401, F811
 
 
@@ -82,3 +87,79 @@ async def test_a_restarted_follower_keeps_its_log_and_catches_up(raft_cluster) -
     await cluster.start(follower)
     await _wait_until(lambda: cluster.nodes[follower].store.get(b"b") == b"2", 10, "follower catches up")
     assert cluster.nodes[follower].store.get(b"a") == b"1"
+
+
+@pytest.mark.parametrize("write_mode", ["quorum", "async"])
+async def test_a_restart_keeps_the_uncommitted_tail_in_the_log(tmp_path: Path, write_mode: str) -> None:
+    """A crash after an entry is durable but before its commit record: the restarted
+    node keeps the entry in its log (it votes with it, and may have acknowledged it)
+    and the next term's NOOP commits it."""
+    port, grpc_port = _free_ports(2)
+    node = await _single_node(tmp_path, port, grpc_port, write_mode=write_mode)
+    try:
+        assert await _cmd(port, "SET", "k", "v") == b"+OK"
+        position = node.election.node_log.last()
+    finally:
+        await node.stop()
+    path = tmp_path / "solo" / "ledger.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    entry = next(i for i, line in enumerate(lines) if json.loads(line).get("op") == "SET")
+    path.write_bytes(b"".join(lines[: entry + 1]))  # its commit record never reached the disk
+
+    port, grpc_port = _free_ports(2)
+    node = await _single_node(tmp_path, port, grpc_port, write_mode=write_mode)
+    try:
+        assert node.election.node_log.commit > position, "a new term's NOOP committed it"
+        assert await _cmd(port, "GET", "k") == b"v"
+    finally:
+        await node.stop()
+
+
+async def test_async_mode_answers_at_append_and_followers_apply_at_commit(raft_cluster) -> None:  # noqa: F811
+    """Async mode on the log (option A): the leader applies and answers once its own copy
+    is durable, without a quorum; followers apply the entry when it commits."""
+    cluster = raft_cluster(write_mode="async")
+    await cluster.start(*NODE_IDS)
+    leader = await wait_for_leader(cluster)
+    log = cluster.nodes[leader].election.node_log
+    followers = [n for n in NODE_IDS if n != leader]
+    for f in followers:
+        cluster.faults.block(leader, f, {"AppendEntries"})
+    assert await cluster.command(leader, "SET", "k", "v") == b"+OK", "no quorum needed"
+    assert cluster.nodes[leader].store.get(b"k") == b"v"
+    assert log.ahead == log.last() > log.commit, "applied ahead of the commit"
+    assert all(cluster.nodes[f].store.get(b"k") is None for f in followers)
+    for f in followers:
+        cluster.faults.unblock(leader, f, {"AppendEntries"})
+    for f in followers:
+        await _wait_until(lambda f=f: cluster.nodes[f].store.get(b"k") == b"v", 5, f"{f} applied it")
+    await _wait_until(lambda: log.commit == log.last(), 5, "committed")
+
+
+async def test_a_follower_refusing_entries_while_it_resyncs_causes_no_step_down(raft_cluster) -> None:  # noqa: F811
+    """B1: while a re-sync is pending a follower refuses AppendEntries (its log is about
+    to be replaced). Refusals are not term changes: the leader keeps its lease and term,
+    no node campaigns, and writes still commit with the other follower."""
+    cluster = raft_cluster(write_mode="quorum")
+    await cluster.start(*NODE_IDS)
+    leader = await wait_for_leader(cluster)
+    lead = cluster.nodes[leader]
+    follower, other = (n for n in NODE_IDS if n != leader)
+    term = lead.election.election_epoch
+    cluster.faults.block(follower, leader, {"MerkleBegin", "SyncSnapshot"})  # the re-sync cannot finish
+    cluster.nodes[follower].progress.record_history_mismatch()
+    before = cluster.nodes[follower].store.get(b"k")
+    for i in range(15):  # 3 s: past the 1 s lease and the 1.5 s election timeout
+        assert await cluster.command(leader, "SET", "k", str(i)) == b"+OK"
+        await asyncio.sleep(0.2)
+    assert cluster.nodes[follower].store.get(b"k") == before, "the re-syncing follower applied nothing"
+    assert cluster.nodes[follower].progress.snapshot().history_mismatch
+    assert cluster.primaries() == [leader]
+    assert {cluster.nodes[n].election.election_epoch for n in NODE_IDS} == {term}, "no new election"
+    assert cluster.nodes[other].store.get(b"k") == b"14"
+    cluster.faults.heal()
+    await _wait_until(
+        lambda: cluster.nodes[follower].store.get(b"k") == b"14", 10, "re-synced, then caught up"
+    )
+    assert not cluster.nodes[follower].progress.snapshot().history_mismatch
+    assert lead.election.election_epoch == term

@@ -56,7 +56,7 @@ from miniredis.mutex import CentralizedLockManager, MutexServicer, RicartAgrawal
 from miniredis.mutex.proto import mutex_pb2_grpc
 from miniredis.pubsub import PubSub
 from miniredis.replication.adoption import Leadership
-from miniredis.replication.log_wiring import attach_node_log, recover
+from miniredis.replication.log_wiring import attach_node_log, guarded_repair, recover
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2_grpc
 from miniredis.replication.replica_servicer import ReplicaServicer
@@ -277,7 +277,7 @@ class MiniRedisNode:
             timeout_ms=config.txn_timeout_ms,
         )
         self.dispatcher.set_txn_manager(self.txn)
-        self.dispatcher.set_repair(self.merkle_report, self.repair_now, config.enable_debug_commands)
+        self.dispatcher.set_repair(self.merkle_report, guarded_repair(self), config.enable_debug_commands)
         attach_node_log(self)  # and the transaction manager
         self.dispatcher.set_status_provider(self._role_status)
 
@@ -610,7 +610,7 @@ class MiniRedisNode:
             # Recover before serving anything: peers and clients must only ever
             # see the replayed state. Corruption raises and aborts the start.
             epoch, seq = recover(self, records := self.ledger.open())  # store, txn table and Raft log
-            self.replica_servicer.reset_state(epoch, seq)
+            self.replica_servicer.reset_state(epoch, seq, log=False)  # keep the uncommitted tail
             await self.ledger.start()
             if isinstance(self.election, RaftElection):  # terms count up from the stored epochs
                 self.election.raise_term_floor(max(epoch, self.membership.config.term))

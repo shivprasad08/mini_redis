@@ -4,8 +4,21 @@ Chandy–Lamport global snapshot (M17).
 Processes are the cluster nodes; channels are the directed FIFO links between
 every ordered pair of nodes (``miniredis.links``). The only inter-node
 messages that change the captured state — key/value contents, epoch and
-replication progress — are ``ReplicateWrite`` messages, which travel on those
-links; markers travel on the same links, so FIFO holds per channel.
+replication progress — are the leader's ``AppendEntries`` (Raft log, P5; the
+entries a message's commit lets a follower apply are its recorded content) or
+``ReplicateWrite`` (Bully, Ring); markers travel on the same links, so FIFO
+holds per channel.
+
+What the cut guarantees (consistent, not equal across nodes)
+─────────────────────────────────────────────────────────────
+Under the Raft log the leader applies an entry before any follower can (at
+commit; in async mode at append), and a follower learns the commit in a later
+message, possibly one sent after the marker. So a follower's recorded state
+plus its channel state is a *prefix* of the leader's history, in order and
+never ahead of it, not necessarily all of it. Each channel's state is exactly
+the messages received after the receiver recorded (``opened_after_link_seq``)
+and sent before the sender's marker (``marker_link_seq``), and no node records
+a message its sender had not sent.
 
 Algorithm (per node, per snapshot id):
 
@@ -49,7 +62,6 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import Any
 
 import grpc
@@ -57,6 +69,7 @@ import grpc
 from miniredis.logical_clock import LamportClock
 from miniredis.peer_channel import close_peer_channel, open_peer_channel
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
+from miniredis.snapshot_state import _Channel, _LocalSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -77,34 +90,6 @@ def valid_snapshot_id(snapshot_id: str) -> bool:
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
-
-
-@dataclass
-class _Channel:
-    """Incoming channel sender -> this node."""
-
-    recording: bool = False
-    marker_received: bool = False
-    messages: list[dict[str, Any]] = field(default_factory=list)
-    duplicate_markers: int = 0
-
-
-@dataclass
-class _LocalSnapshot:
-    snapshot_id: str
-    initiator: str
-    created_monotonic: float
-    channels: dict[str, _Channel]
-    recorded: asyncio.Event = field(default_factory=asyncio.Event)
-    done: asyncio.Event = field(default_factory=asyncio.Event)
-    state: dict[str, Any] | None = None
-    recorded_epoch: int | None = None
-    recorded_at_ms: int = 0
-    errors: list[str] = field(default_factory=list)
-
-    def check_done(self) -> None:
-        if self.state is not None and all(ch.marker_received for ch in self.channels.values()):
-            self.done.set()
 
 
 class SnapshotManager:
@@ -136,6 +121,7 @@ class SnapshotManager:
         self._snapshots: dict[str, _LocalSnapshot] = {}
         self._tombstones: OrderedDict[str, float] = OrderedDict()
         self._results: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._last_link_seq: dict[str, int] = {}  # sender -> highest link_seq delivered here
 
     def update_peers(self, peers: dict[str, Any]) -> None:
         """Adopt a membership change; snapshots already running keep their participants."""
@@ -155,14 +141,21 @@ class SnapshotManager:
 
     # ── message hooks ────────────────────────────────────────────────
 
+    def on_channel_delivery(self, sender_id: str, link_seq: int) -> None:
+        """Any message delivered on channel sender -> this node (its link position)."""
+        self._last_link_seq[sender_id] = max(self._last_link_seq.get(sender_id, 0), link_seq)
+
     def on_channel_message(self, sender_id: str, message: dict[str, Any]) -> None:
         """Record an application message delivered on channel sender -> this node."""
+        self.on_channel_delivery(sender_id, int(message.get("link_seq", 0)))
         for snap in self._snapshots.values():
             channel = snap.channels.get(sender_id)
             if channel is not None and channel.recording:
                 channel.messages.append(message)
 
-    async def handle_marker(self, snapshot_id: str, initiator_id: str, sender_id: str) -> str:
+    async def handle_marker(
+        self, snapshot_id: str, initiator_id: str, sender_id: str, link_seq: int = 0
+    ) -> str:
         if not valid_snapshot_id(snapshot_id):
             return "invalid_id"
         if sender_id not in self._peers:
@@ -178,6 +171,7 @@ class SnapshotManager:
             snap = self._new_snapshot(snapshot_id, initiator_id)
             # The first marker's channel is closed with an empty state.
             snap.channels[sender_id].marker_received = True
+            snap.channels[sender_id].marker_link_seq = link_seq
             await self._record(snap)
             return "recorded"
 
@@ -187,6 +181,7 @@ class SnapshotManager:
             channel.duplicate_markers += 1
             return "duplicate"
         channel.marker_received = True
+        channel.marker_link_seq = link_seq
         channel.recording = False
         snap.check_done()
         return "closed"
@@ -217,7 +212,8 @@ class SnapshotManager:
         snap.state = self._capture_state()
         snap.recorded_epoch = self._epoch_provider()
         snap.recorded_at_ms = _now_ms()
-        for channel in snap.channels.values():
+        for sender, channel in snap.channels.items():
+            channel.opened_after_link_seq = self._last_link_seq.get(sender, 0)
             if not channel.marker_received:
                 channel.recording = True
         for peer_id in self._peers:
@@ -298,6 +294,8 @@ class SnapshotManager:
                     "marker_received": ch.marker_received,
                     "messages": list(ch.messages),
                     "duplicate_markers": ch.duplicate_markers,
+                    "opened_after_link_seq": ch.opened_after_link_seq,
+                    "marker_link_seq": ch.marker_link_seq,
                 }
                 for sender, ch in snap.channels.items()
             },
@@ -470,6 +468,8 @@ class SnapshotManager:
                         "in_flight": len(ch["messages"]) if ch else 0,
                         "messages": ch["messages"] if ch else [],
                         "duplicate_markers": ch.get("duplicate_markers", 0) if ch else 0,
+                        "opened_after_link_seq": ch.get("opened_after_link_seq", 0) if ch else 0,
+                        "marker_link_seq": ch.get("marker_link_seq", 0) if ch else 0,
                     }
                 )
         if len(epochs) > 1:

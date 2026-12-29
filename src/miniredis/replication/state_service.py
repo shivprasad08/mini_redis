@@ -245,7 +245,7 @@ class ReplicaStateService:
             status = "unsupported"
         else:
             status = await self._snapshot_manager.handle_marker(
-                request.snapshot_id, request.initiator_id, request.sender_id
+                request.snapshot_id, request.initiator_id, request.sender_id, request.link_seq
             )
         return replication_pb2.SnapshotMarkerAck(
             status=status, lamport_timestamp=await self._lamport_clock.tick()

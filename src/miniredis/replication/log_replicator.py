@@ -9,7 +9,9 @@ queries, membership updates) and replaces the write path:
   new leader serves writes only after it has caught up);
 * ``propose`` appends a client write to the leader's log (persisted first) and
   wakes the senders; ``outcome`` waits until it is committed and applied, or
-  for the deadline;
+  for the deadline. In async mode (``speculative``) the leader applies the write
+  as it appends it and the caller replies once it is durable here (option A:
+  followers apply at commit; a failover can lose it, item (e));
 * one sender per follower, one request in flight: it sends the entries after
   the follower's ``next`` position with the leader's commit, follows the
   follower's hint (its commit position) after a refusal, asks for a snapshot
@@ -55,7 +57,7 @@ class LogReplicator(Replicator):
         self._next: dict[str, Position] = {}  # target address -> entries are sent after this
         self._match: dict[str, Position] = {}  # node id -> highest position known replicated
         self._sent: dict[str, Position] = {}  # target -> highest position surely transmitted
-        self._inflight: dict[str, Position] = {}  # target -> last position of the request in flight
+        self._inflight: dict[str, tuple[Position, asyncio.Future[Any]]] = {}  # target -> last entry, call
         self._commit_sent: dict[str, Position] = {}
         self._wake: dict[str, asyncio.Event] = {}
         self._senders: dict[str, asyncio.Task[None]] = {}
@@ -71,6 +73,11 @@ class LogReplicator(Replicator):
     def ready(self) -> bool:
         return self._ready
 
+    @property
+    def speculative(self) -> bool:
+        """Async mode: client writes are applied when appended, not when committed."""
+        return self._write_mode == "async"
+
     def start(self) -> None:
         """Begin the term: append its NOOP and start the senders."""
         for target in self._targets:
@@ -85,12 +92,14 @@ class LogReplicator(Replicator):
         if self._on_ready is not None:
             self._on_ready()
 
-    def propose(self, write: Write, apply: Callable[[Entry], Any]) -> tuple[Entry, asyncio.Future[Any], Any]:
+    def propose(
+        self, write: Write, apply: Callable[[Entry], Any], speculative: bool = False
+    ) -> tuple[Entry, asyncio.Future[Any], Any]:
         """Append the leader's next entry (raises LedgerWriteError) and send it; the
-        future gets *apply*'s result once the entry is committed and applied. Also
-        returns the entry's ledger record (None without a ledger)."""
-        entry, record = self.node_log.append(self._epoch, write, apply)
-        future = self.node_log.result(entry.position)
+        future gets *apply*'s result once the entry is committed and applied (with
+        *speculative*, at once). Also returns the entry's ledger record (None without
+        a ledger)."""
+        entry, record, future = self.node_log.append(self._epoch, write, apply, speculative)
         if record is None or self.node_log.ledger is None:
             self._durable = entry.position
             self._advance()
@@ -113,10 +122,12 @@ class LogReplicator(Replicator):
         return self._match.get(node_id, ORIGIN)
 
     def transmitted(self, position: Position) -> bool:
-        """Whether the entry at *position* may have reached a peer."""
-        return any(p >= position for p in self._sent.values()) or any(
-            p >= position for p in self._inflight.values()
-        )
+        """Whether the entry at *position* may have reached a peer. A request in flight
+        counts unless its link already refused it before sending (the sender has not
+        resumed yet to see the ConnectionError)."""
+        if any(p >= position for p in self._sent.values()):
+            return True
+        return any(p >= position and not _refused(call) for p, call in self._inflight.values())
 
     def drop_unsent(self, position: Position) -> bool:
         """Drop the never-transmitted entry at *position* (and any later one)."""
@@ -211,23 +222,24 @@ class LogReplicator(Replicator):
             install_snapshot=install,
             lamport_timestamp=await self._lamport_clock.tick(),
         )
-        last = entries[-1].position if entries else prev
+        carried = entries[-1].position if entries else ORIGIN  # the last entry it transmits
         if install:  # the follower drops its uncommitted entries when it installs the snapshot
             node = self._target_to_node_id.get(target, target)
             self._match[node] = min(self._match.get(node, ORIGIN), prev)
-        self._inflight[target] = last
+        call = self._call(target, request)
+        self._inflight[target] = (carried, call)
         try:
-            reply = await self._call(target, request)
+            reply = await call
         except ConnectionError as exc:  # refused before sending (partitioned, link closed or full)
             logger.debug("AppendEntries to %s not sent: %s", target, exc)
             return False
         except Exception as exc:
-            self._sent[target] = max(self._sent.get(target, ORIGIN), last)  # it may have arrived
+            self._sent[target] = max(self._sent.get(target, ORIGIN), carried)  # it may have arrived
             logger.warning("AppendEntries to %s failed: %s", target, _describe_error(exc))
             return False
         finally:
             self._inflight.pop(target, None)
-        self._sent[target] = max(self._sent.get(target, ORIGIN), last)
+        self._sent[target] = max(self._sent.get(target, ORIGIN), carried)
         await self._lamport_clock.receive(reply.lamport_timestamp)
         if reply.term > self._epoch:
             if self._on_higher_epoch is not None:
@@ -248,17 +260,24 @@ class LogReplicator(Replicator):
         self._next[target] = hint
         return hint != prev  # the same answer again (e.g. still re-synchronizing): pause first
 
-    async def _call(self, target: str, request: replication_pb2.AppendEntriesRequest) -> Any:
+    def _call(self, target: str, request: replication_pb2.AppendEntriesRequest) -> asyncio.Future[Any]:
+        """Send *request*; the returned future fails with ConnectionError when it was
+        refused before being sent."""
         link = self._links.get(target)
         if link is not None:
-            return await link.submit(
+            return link.submit(
                 "AppendEntries",
                 request,
                 timeout_seconds=self._write_timeout_seconds,
                 delay_seconds=self._simulate_latency_seconds,
             )
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         if self._rpc_filter is not None and not self._rpc_filter("AppendEntries", target):
-            raise ConnectionError("partitioned")
+            future.set_exception(ConnectionError("partitioned"))
+            return future
+        return asyncio.ensure_future(self._call_stub(target, request))
+
+    async def _call_stub(self, target: str, request: replication_pb2.AppendEntriesRequest) -> Any:
         stub = self._stubs[self._targets.index(target)]
         if self._simulate_latency_seconds > 0:
             await asyncio.sleep(self._simulate_latency_seconds)
@@ -278,6 +297,10 @@ class LogReplicator(Replicator):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await super().aclose()
+
+
+def _refused(call: asyncio.Future[Any]) -> bool:
+    return call.done() and not call.cancelled() and isinstance(call.exception(), ConnectionError)
 
 
 __all__ = ["BATCH", "LogReplicator", "OutcomeUnknown"]

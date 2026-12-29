@@ -1,8 +1,8 @@
-"""Items (a), (e), (h), (i), (j): what a client can observe after a write."""
+"""Items (a), (e), (h), (i), (j): what a client can observe after a write (item (j) is
+fixed in P5)."""
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,7 +25,7 @@ from miniredis.testing.history import HistoryRecorder, RecordingClient
 from miniredis.testing.linearizability import Operation, check, load_jsonl
 from tests.known_items._setup import known_item_setup, require
 from tests.test_leader_recovery import LocalCluster, _bootstrap, _free_ports, _wait_until, steer_election
-from tests.test_transactions import TRANSFER, _locked
+from tests.test_transactions import TRANSFER
 
 TOKEN = str(FencingToken(epoch=1, lamport_ts=1, counter=1, node_id="client")).encode()
 
@@ -169,7 +169,7 @@ async def test_e_async_mode_loses_an_acknowledged_write_on_failover(cluster_fact
             "first write replicated",
         )
         for replica in ("node-b", "node-c"):
-            cluster.faults.block("node-a", replica, {"ReplicateWrite"})
+            cluster.faults.block("node-a", replica, {"ReplicateWrite", "AppendEntries"})
         assert (await writer.set("k", "lost"))["result"] == "ok", "async mode acknowledges at once"
         await writer.close()
         await cluster.stop("node-a")
@@ -182,29 +182,22 @@ async def test_e_async_mode_loses_an_acknowledged_write_on_failover(cluster_fact
     assert [o.value for o in verdict.violations[0].window if o.op == "set"][-1] == "lost"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="item (j): if the coordinator's ledger refuses the committed TXN entry "
-    "(write_path.py:218), the transaction stays COMMITTED but unapplied on the coordinator, "
-    "so its keys stay locked there until a restart or snapshot install (P5)",
-)
-async def test_j_keys_are_released_after_an_unpersisted_commit(tcluster) -> None:
+@pytest.mark.parametrize("write_mode", ["async", "quorum"])
+async def test_j_keys_are_released_after_an_unpersisted_commit(tcluster, write_mode: str) -> None:
+    """Item (j), fixed in P5: the TXN entry that failed to persist never entered the
+    coordinator's log (the ledger write comes first), so transaction recovery proposes
+    it again at the same position; it commits once and the keys are released."""
     with known_item_setup("item (j): commit with one ledger failure"):
-        cluster = await tcluster(persistent=True)
+        cluster = await tcluster(persistent=True, write_mode=write_mode)
         a = await _commit_with_one_ledger_failure(cluster)
-    await asyncio.sleep(3)  # several reconcile rounds: time for any recovery to run
-    assert not _locked(await cluster.get("node-a", "acct:a")), "acct:a still locked on node-a"
+    await _wait_until(lambda: not a.txn.lock_holder(b"acct:a"), 5, "recovery applied the commit on node-a")
+    assert await cluster.get("node-a", "acct:a") == b"50"
     assert a.ledger is not None and a.ledger.failed is None
-
-
-async def test_j_characterize_keys_stay_locked_on_the_coordinator(tcluster) -> None:
-    cluster = await tcluster(persistent=True)
-    await _commit_with_one_ledger_failure(cluster)
-    await asyncio.sleep(1)
-    assert _locked(await cluster.get("node-a", "acct:a"))
-    assert await cluster.get("node-b", "acct:a") == b"50", "replicas applied the TXN entry"
+    for n in ("node-b", "node-c"):
+        await _wait_until(lambda n=n: cluster.nodes[n].store.get(b"acct:a") == b"50", 5, f"{n} applied it")
     assert await cluster.get("node-a", "other") is None, "other keys and the ledger still work"
+    txns = [line for line in a.ledger.path.read_bytes().splitlines() if b'"op":"TXN"' in line]
+    assert len(txns) == 1, "one TXN entry: the failed append left nothing behind"
 
 
 async def _commit_with_one_ledger_failure(cluster):

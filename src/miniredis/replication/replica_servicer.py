@@ -61,11 +61,13 @@ class ReplicaServicer(
     def attach_txn_manager(self, manager: Any | None) -> None:
         self._txn_manager = manager
 
-    def reset_state(self, epoch: int, sequence: int) -> None:
-        """Reset servicer epoch and sequence after catching up state."""
+    def reset_state(self, epoch: int, sequence: int, log: bool = True) -> None:
+        """Reset servicer epoch and sequence after catching up state; with *log* (a
+        snapshot install, P5) the Raft log restarts after the installed state. Startup
+        passes False: the log was just loaded, with its uncommitted tail."""
         self._current_epoch = epoch
         self._applied_sequence = sequence
-        if self._node_log is not None:  # Raft (P5): the log restarts after the installed state
+        if log and self._node_log is not None:
             self._node_log.reset((epoch, sequence))
 
     def _fence_epoch(self) -> int:

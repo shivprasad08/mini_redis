@@ -15,6 +15,8 @@ import asyncio
 import time
 from pathlib import Path
 
+import pytest
+
 from miniredis import ledger as ledger_module
 from miniredis.ledger import verify_file
 from tests.test_leader_recovery import _free_ports, _wait_until, leader_write
@@ -119,22 +121,43 @@ async def test_single_node_a_read_can_see_a_write_an_os_crash_would_lose(tmp_pat
         await after_crash.stop()
 
 
-async def test_a_failed_fsync_halts_the_leader_until_a_restart(pcluster) -> None:  # noqa: F811
+@pytest.mark.parametrize("case", ["committed_first", "never_sent"])
+async def test_a_failed_fsync_halts_the_leader_until_a_restart(pcluster, case: str) -> None:  # noqa: F811
+    """Raft log (P5), one exact reply per case:
+
+    * committed_first: the followers fsync and acknowledge the entry, so it commits and is
+      applied, then the leader's own fsync fails: "write applied but not durable".
+    * never_sent: AppendEntries cannot leave the leader, then its fsync fails and it steps
+      down: "write outcome unknown". Not "not applied": the failed fsync may still have
+      left the entry on the leader's disk, and a restarted node-a holding it could win an
+      election and commit it, so "never applied" is not provable."""
     cluster = await pcluster(write_mode="quorum")
     assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
     leader = cluster.nodes["node-a"]
     commit = leader.ledger._commit  # the Raft log's commit record is not waited for: let it settle
     await _wait_until(lambda: commit.durable == commit.written, 5, "every record so far is fsynced")
     records, durable = leader.ledger.record_count, leader.ledger.durable_offset
+    followers = ("node-b", "node-c")
     fsync = _gate(leader)
-    fsync.error = OSError(5, "I/O error")
-    fsync.gate.set()
-
-    reply = await cluster.command("node-a", "SET", "lost", "x")
-    # Raft log (P5): the leader halts and steps down while the entry may be on its
-    # followers, so the outcome is unknown; if it was committed first, only the
-    # leader's own copy failed.
-    assert reply.startswith((b"-ERR write outcome unknown", b"-ERR write applied but not durable")), reply
+    if case == "never_sent":
+        for f in followers:
+            cluster.faults.block("node-a", f, {"AppendEntries"})
+        fsync.error = OSError(5, "I/O error")
+        fsync.gate.set()
+        reply = await cluster.command("node-a", "SET", "lost", "x")
+        assert reply == b"-ERR write outcome unknown (the leader stepped down)", reply
+        for f in followers:
+            cluster.faults.unblock("node-a", f, {"AppendEntries"})
+    else:
+        write = asyncio.ensure_future(cluster.command("node-a", "SET", "lost", "x", timeout=10))
+        await _wait_until(fsync.entered.is_set, 5, "the leader's fsync of SET lost starts")
+        position = leader.election.node_log.last()
+        await _wait_until(lambda: leader.election.node_log.applied >= position, 5, "committed and applied")
+        assert not write.done(), "no reply before the leader's own fsync returns"
+        fsync.error = OSError(5, "I/O error")
+        fsync.gate.set()
+        reply = await asyncio.wait_for(write, 10)
+        assert reply.startswith(b"-ERR write applied but not durable"), reply
     assert (await cluster.command("node-a", "GET", "before")).startswith(HALTED), "reads are refused"
     assert (await cluster.command("node-a", "SET", "after", "y")).startswith(HALTED), "writes are refused"
     assert leader.election.role == "replica", "the leader stepped down"
@@ -167,6 +190,6 @@ async def test_a_failed_fsync_halts_the_leader_until_a_restart(pcluster) -> None
     assert [restarted.store.get(k) for k in (b"before", b"after")] == [b"1", b"y"], (
         "caught up from the leader"
     )
-    # The write its own failed fsync left uncertain: committed by the new leader if it
-    # reached a follower first, else gone; node-a agrees with the leader either way.
-    assert restarted.store.get(b"lost") == cluster.nodes[other_leader() or "node-b"].store.get(b"lost")
+    expected = b"x" if case == "committed_first" else None  # committed on the followers, or never sent
+    assert restarted.store.get(b"lost") == expected
+    assert cluster.nodes[other_leader() or "node-b"].store.get(b"lost") == expected

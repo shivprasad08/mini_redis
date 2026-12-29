@@ -248,7 +248,7 @@ class WritePath:
                     return result
 
                 try:
-                    _, future, record = log.propose(_as_write(intent), apply_logged)
+                    _, future, record = log.propose(_as_write(intent), apply_logged, log.speculative)
                 except LedgerWriteError as exc:
                     raise uncertain(f"commit not persisted: {exc}") from None
                 try:
@@ -282,12 +282,15 @@ class WritePath:
         """Raft (P5), under the commit lock: append, then reply once the entry is
         committed and applied. A write that missed its deadline is "not applied"
         only if it never left this node (it is dropped first); else its outcome
-        is unknown."""
+        is unknown. Async mode applies at append: the reply waits only for this
+        node's durable copy."""
         try:
-            entry, future, record = log.propose(_as_write(intent), lambda _entry: apply(intent))
+            entry, future, record = log.propose(
+                _as_write(intent), lambda _entry: apply(intent), log.speculative
+            )
         except LedgerWriteError as exc:
             return encode_error(f"ERR write not persisted: {exc}")
-        try:
+        try:  # async mode: already applied, replied to once durable here
             applied: Applied = await log.outcome(future, log.write_timeout_s)
         except WriteRejected as exc:
             return exc.reply

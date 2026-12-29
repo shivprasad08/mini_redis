@@ -9,7 +9,12 @@
   progress tracker (its position is the last applied entry, whatever the current
   term) and the transaction table. A leader applies its own client writes with the
   command's ``apply`` (its reply is the client's), every other entry generically, as
-  replay does;
+  replay does. A TXN entry is applied once per transaction: a re-proposed one (2PC
+  recovery after an unknown outcome) is skipped;
+* async mode (option A): the leader applies its own writes when it appends them
+  (``speculative``), ahead of the commit; they are skipped when they commit. If such
+  an entry is later truncated (the leader was deposed), the store holds a write the
+  log no longer has: the node flags a history mismatch and re-syncs by snapshot;
 * restart: ``load`` takes the ledger's replay result: the applied position becomes
   the log's base and the uncommitted tail its entries.
 
@@ -74,6 +79,7 @@ class NodeLog:
         self.txn_manager: Any = None
         self.on_applied: Callable[[Entry], None] | None = None  # e.g. snapshot channel recording
         self._own: dict[Position, tuple[ApplyFn, asyncio.Future[Any]]] = {}  # leader: client writes
+        self.ahead: Position = ORIGIN  # async leader: applied at append up to here, maybe uncommitted
 
     # ── state ────────────────────────────────────────────────────────
 
@@ -95,20 +101,21 @@ class NodeLog:
     # ── leader ───────────────────────────────────────────────────────
 
     def append(
-        self, term: int, write: Write, apply: ApplyFn | None = None
-    ) -> tuple[Entry, LedgerRecord | None]:
+        self, term: int, write: Write, apply: ApplyFn | None = None, speculative: bool = False
+    ) -> tuple[Entry, LedgerRecord | None, asyncio.Future[Any]]:
         """Append the leader's next entry (raises LedgerWriteError, leaving the log as it
-        was). With *apply*, the entry is applied with it once committed: ``result(position)``."""
+        was). The future gets *apply*'s result once the entry is committed and applied;
+        *speculative* (async mode) applies it now if every earlier entry is applied."""
         entry = Entry(*self.log.next_position(term), write)
         record = self._persist(entry)
         self.log.append(entry)
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         if apply is not None:
-            self._own[entry.position] = (apply, asyncio.get_running_loop().create_future())
-        return entry, record
-
-    def result(self, position: Position) -> asyncio.Future[Any]:
-        """The leader's own write at *position*: its ``apply`` result once applied."""
-        return self._own[position][1]
+            self._own[entry.position] = (apply, future)
+            if speculative and self.log.before(entry.position) <= max(self.applied, self.ahead):
+                self.ahead = entry.position
+                self._apply_own(entry)
+        return entry, record, future
 
     def drop_unsent(self, position: Position) -> list[Entry]:
         """The leader drops its entry at *position* and every later one (none was sent to
@@ -141,6 +148,17 @@ class NodeLog:
         # A ledger failure below leaves memory ahead of the disk; it also halts the node
         # (fail-stop) before anything is acknowledged, and a restart replays the disk.
         result = self.log.accept(prev, entries, leader_commit)
+        if result.truncated_to is not None and result.truncated_to < self.ahead:
+            # Entries this node applied as an async leader are gone from the log, not
+            # from the store: only a snapshot of the leader's state repairs that.
+            logger.warning(
+                "Node %s: entries after %s it applied as leader were truncated; re-syncing",
+                self.node_id,
+                result.truncated_to,
+            )
+            self.ahead = result.truncated_to
+            if self.progress is not None:
+                self.progress.record_history_mismatch()
         record = None
         if self.ledger is not None:
             if result.truncated_to is not None:
@@ -154,6 +172,7 @@ class NodeLog:
         """A snapshot taken at *base* was installed."""
         self.abandon(OutcomeUnknown(f"a snapshot at {base} replaced the log"))
         self.log.reset(base)
+        self.ahead = ORIGIN
 
     # ── the state machine ────────────────────────────────────────────
 
@@ -166,28 +185,44 @@ class NodeLog:
         """Apply every committed entry not applied yet, then record the commit."""
         applied = self.log.take_committed()
         for entry in applied:
-            own = self._own.pop(entry.position, None)
-            if own is None:
+            if entry.position <= self.ahead:
+                continue  # applied when it was appended (async leader)
+            if entry.position in self._own:
+                self._apply_own(entry)
+            else:
                 self._apply(entry)
-                continue
-            fn, future = own
-            outcome: Any = None
-            error: Exception | None = None
-            try:
-                outcome = fn(entry)
-            except Exception as exc:  # WriteRejected and the like: the client's reply
-                error = exc
-            self._record(entry)
-            if not future.done():
-                if error is not None:
-                    future.set_exception(error)
-                else:
-                    future.set_result(outcome)
         if applied:
             if self.ledger is not None and self.ledger.failed is None:
                 self.ledger.append_commit(self.log.commit)
             self.log.compact(KEEP_ENTRIES)
         return applied
+
+    def _apply_own(self, entry: Entry) -> None:
+        """Apply the leader's own write with its command's apply; the result (or the
+        exception, e.g. WriteRejected: the client's reply) goes to its future."""
+        fn, future = self._own.pop(entry.position)
+        outcome: Any = None
+        error: Exception | None = None
+        if self._txn_applied(entry):
+            self._record(entry)  # a re-proposed transaction: applied once already
+        else:
+            try:
+                outcome = fn(entry)
+            except Exception as exc:
+                error = exc
+            self._record(entry)
+        if not future.done():
+            if error is not None:
+                future.set_exception(error)
+            else:
+                future.set_result(outcome)
+
+    def _txn_applied(self, entry: Entry) -> bool:
+        write: Write = entry.data
+        if write.op != "TXN" or self.txn_manager is None:
+            return False
+        txn = self.txn_manager.get(write.key.decode())
+        return txn is not None and txn.applied
 
     def _apply(self, entry: Entry) -> None:
         """Apply an entry generically (a follower, replay, a previous leader's entry)."""
@@ -212,14 +247,14 @@ class NodeLog:
                 store.expire_at(write.key, expires_at)
             else:
                 store.expire(write.key, write.ttl_seconds)
-        elif write.op == "TXN":
+        elif write.op == "TXN" and not self._txn_applied(entry):
             from miniredis.txn.ops import decode_ops
 
             ops = decode_ops(write.value)
             store.apply_ops(ops)
             if self.txn_manager is not None:
                 self.txn_manager.on_applied(write.key.decode(), ops)
-        elif write.op != NOOP:
+        elif write.op not in (NOOP, "TXN"):
             logger.error("Entry %s has an unknown operation %r; skipped", entry.position, write.op)
         self._record(entry)
 

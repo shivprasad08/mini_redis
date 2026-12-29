@@ -3,11 +3,15 @@
 ``attach_node_log`` gives a Raft node its ``NodeLog`` (the follower's AppendEntries
 servicer and the leader's ``LogReplicator`` share it); ``recover`` replays the
 ledger at startup: committed entries into the store, the uncommitted tail into
-the log, and only committed records to the transaction manager.
+the log, and only committed records to the transaction manager; ``guarded_repair``
+is REPAIR under the log: a re-sync replaces the log, so only a pending one runs
+(the leader asked for it, or this node's own early-applied entries were truncated);
+any other would drop entries this node acknowledged and the leader may count.
 """
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from miniredis.election.raft import RaftElection
@@ -24,6 +28,22 @@ def attach_node_log(node: Any) -> None:
     log.txn_manager = node.txn
     node.replica_servicer.attach_node_log(log)
     node.election.node_log = log
+
+
+REPAIR_NOT_PENDING = (
+    "the Raft log keeps this replica in sync; a re-sync runs only when the leader requests one "
+    "(none is pending)"
+)
+
+
+def guarded_repair(node: Any) -> Callable[[], Awaitable[tuple[bool, dict[str, Any]]]]:
+    async def repair() -> tuple[bool, dict[str, Any]]:
+        log_node = getattr(node.election, "node_log", None) is not None
+        if log_node and node.election.role != "primary" and not node.progress.snapshot().history_mismatch:
+            return False, {"error": REPAIR_NOT_PENDING}
+        return await node.repair_now()
+
+    return repair
 
 
 def recover(node: Any, records: list[LedgerRecord]) -> tuple[int, int]:

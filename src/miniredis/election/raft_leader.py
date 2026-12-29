@@ -1,10 +1,10 @@
 """What a Raft leader replicates with (P5): moved out of ``raft.py``.
 
-With a ``NodeLog`` attached (``RaftElection.node_log``) and quorum writes, the
-leader replicates through its log (``LogReplicator``): two-phase leadership,
-the write gate opens once the term's NOOP is applied. Otherwise (async writes,
-until they move onto the log) it keeps the P4 ``Replicator``, and the gate opens
-at once.
+With a ``NodeLog`` attached (``RaftElection.node_log``, every Raft node), the
+leader replicates through its log (``LogReplicator``), in quorum and in async
+mode: two-phase leadership, the write gate opens once the term's NOOP is
+applied. Without one (elections built without a node) it keeps the P4
+``Replicator``, and the gate opens at once.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ logger = logging.getLogger("miniredis.election.raft")
 
 
 def uses_log(election: RaftElection) -> bool:
-    return election.node_log is not None and election._write_mode == "quorum"
+    return election.node_log is not None
 
 
 def last_log_position(election: RaftElection) -> tuple[int, int]:

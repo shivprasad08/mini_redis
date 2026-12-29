@@ -208,8 +208,12 @@ async function repairNode(id) {
   try {
     const r = await call("POST", "/repair/" + encodeURIComponent(id));
     const d = r.data;
+    // 409: REPAIR refused, e.g. under the Raft log when no re-sync is pending (the log
+    // keeps the replica in sync; the leader requests a re-sync when one is needed).
     repairOut[id] = r.status === 200
       ? `<p class="ok">✔ ${esc(d.buckets_differing)}/256 buckets differed · ${esc(d.keys_transferred)} key(s), ${esc(d.bytes_transferred)} bytes transferred (full snapshot ≈ ${esc(d.full_snapshot_estimate_bytes)} bytes) · ${esc(d.changed)} key(s) changed · ${esc(d.duration_ms)} ms</p>`
+      : r.status === 409
+      ? `<p class="muted">Not run: ${esc(String(d.error ?? "").replace(/^ERR REPAIR refused: /, ""))}</p>`
       : `<p class="bad">HTTP ${r.status}: ${esc(d.error ?? JSON.stringify(d))}</p>`;
   } catch (e) { repairOut[id] = '<p class="bad">Gateway unreachable.</p>'; }
   const el = $("repair-" + id); if (el) el.innerHTML = repairOut[id];

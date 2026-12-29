@@ -133,12 +133,16 @@ class AppendEntriesService:
             if self._progress is not None:
                 self._progress.record_history_mismatch()
             return await self._append_reply(False, hint=hint)
+        if self._progress is not None and self._progress.snapshot().history_mismatch:
+            # Re-syncing (P5): the snapshot will replace this log, and the store must stay
+            # still while it is compared. Refused, not a term change: the leader retries.
+            return await self._append_reply(False, hint=hint)
 
         prev = (request.prev_term, request.prev_seq)
         entries = [entry_from_proto(e) for e in request.entries]
         try:
             result, record = node_log.accept(prev, entries, (request.commit_term, request.commit_seq))
-            node_log.apply_committed()
+            applied = node_log.apply_committed()
         except LogSafetyError:
             logger.exception("Node %s refusing AppendEntries from %s", self._node_id, request.leader_id)
             return await self._append_reply(False, hint=node_log.commit)
@@ -147,16 +151,26 @@ class AppendEntriesService:
                 "Node %s could not persist entries from %s: %s", self._node_id, request.leader_id, exc
             )
             return await self._append_reply(False, hint=node_log.commit)
-        if self._snapshot_manager is not None and entries:
-            self._snapshot_manager.on_channel_message(
-                request.sender_id or "unknown",
-                {
-                    "type": "AppendEntries",
-                    "link_seq": request.link_seq,
-                    "prev": list(prev),
-                    "entries": len(entries),
-                },
-            )
+        if self._snapshot_manager is not None:
+            # M17: the entries this message caused to be applied (its commit), recorded
+            # in the same synchronous step as the apply: the state change it delivered.
+            self._snapshot_manager.on_channel_delivery(request.sender_id or "unknown", request.link_seq)
+            for entry in applied:
+                write = entry.data
+                self._snapshot_manager.on_channel_message(
+                    request.sender_id or "unknown",
+                    {
+                        "type": "AppendEntries",
+                        "link_seq": request.link_seq,
+                        "epoch": entry.term,
+                        "sequence": entry.seq,
+                        "op": write.op,
+                        "key": write.key.decode("utf-8", errors="replace"),
+                        "value": write.value.decode("utf-8", errors="replace"),
+                        "deadline_ms": write.expiry_deadline_ms,
+                        "fencing_token": write.fencing_token,
+                    },
+                )
         if not result.success:
             return await self._append_reply(False, hint=result.hint)
         ledger = getattr(self, "_ledger", None)

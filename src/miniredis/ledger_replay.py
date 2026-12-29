@@ -4,7 +4,8 @@ Version 1 records (``ledger.py``) are applied in log order. Version 2 entries (t
 log, ``ledger_log.py``) are applied only once a ``commit`` record covers them; a
 ``truncate`` record drops the uncommitted entries after its position. Entries after the
 last ``commit`` record stay unapplied: they are returned as the log's uncommitted tail,
-which the leader of the next term either commits or truncates.
+which the leader of the next term either commits or truncates. A transaction's TXN entry
+is applied once: a re-proposed one (2PC recovery) is skipped, as the live node skips it.
 """
 
 from __future__ import annotations
@@ -38,15 +39,26 @@ def replay_log(records: list[LedgerRecord], store: Any, progress: Any = None) ->
     is already expired after replay."""
     result = Replayed()
     pending: list[LedgerRecord] = []
+    applied_txns: set[str] = set()
     for record in records:
         p = record.payload
         kind = p["kind"]
         if kind == "txn":
             result.committed.append(record)  # 2PC bookkeeping: rebuilt by the transaction manager
+            if p["phase"] == "APPLIED":
+                applied_txns.add(p["txid"])
         elif kind == "commit":
             target = (int(p["epoch"]), int(p["seq"]))
             while pending and _position(pending[0]) <= target:
                 entry = pending.pop(0)
+                if entry.payload["op"] == "TXN":
+                    txid = unb64(entry.payload["key"]).decode()
+                    if txid in applied_txns:
+                        _skip(entry.payload, progress)
+                        result.committed.append(entry)
+                        result.position = _position(entry)
+                        continue
+                    applied_txns.add(txid)
                 apply_entry(entry.payload, store, progress)
                 result.committed.append(entry)
                 result.position = _position(entry)
@@ -57,11 +69,27 @@ def replay_log(records: list[LedgerRecord], store: Any, progress: Any = None) ->
         elif kind == "op" and p["v"] == LOG_VERSION:
             pending.append(record)
         else:  # a version 1 op, checkpoint or repair: applied as written
+            if kind == "op" and p["op"] == "TXN":
+                applied_txns.add(unb64(p["key"]).decode())
             apply_entry(p, store, progress)
             result.committed.append(record)
             result.position = _position(record)
     result.uncommitted = pending
     return result
+
+
+def _skip(p: dict[str, Any], progress: Any) -> None:
+    """A duplicate TXN entry: recorded as applied, the store untouched."""
+    if progress is not None:
+        progress.record_applied(
+            epoch=int(p["epoch"]),
+            sequence=int(p["seq"]),
+            op_type=p["op"],
+            key=unb64(p["key"]).decode("utf-8", errors="replace"),
+            value=unb64(p["value"]),
+            ttl_seconds=int(p["ttl"]),
+            expiry_deadline_ms=int(p["deadline_ms"]),
+        )
 
 
 def replay(records: list[LedgerRecord], store: Any, progress: Any = None) -> tuple[int, int]:
