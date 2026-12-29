@@ -319,7 +319,8 @@ the Raft log:
   commit. An entry counts as sent once its request is handed to the link, whatever
   happens to it after (timeout, error, cancellation); a leader that steps down drops
   nothing, and outside AppendEntries a node truncates its log only as the leader of the
-  entry's term (anything else halts it: `-ERR node halted: log safety check failed`). Clients must not
+  entry's term; anything else, or an AppendEntries conflict at or below the commit
+  (divergent committed histories), halts it: `-ERR node halted: log safety check failed`. Clients must not
   resend an outcome-unknown write: the smart client raises `UncertainWriteError`, and the
   gateway answers 504 with outcome `unknown`.
 - **`async`:** the leader applies the entry when it appends it and replies after its own

@@ -21,7 +21,8 @@
   conflict (``accept``), or by the leader of the entry's term dropping entries it
   never sent (``drop_unsent``, while ``leader_term`` is that term). A truncate from
   any other path, e.g. after a step-down, is refused and halts the node
-  (``on_safety_violation``, fail-stop).
+  (``on_safety_violation``, fail-stop); so does an AppendEntries conflict at or below
+  the commit position (divergent committed histories), with nothing truncated.
 
 The leader driver (``log_replicator.py``) and the follower's ``AppendEntries``
 servicer (``append_service.py``) are the callers; both run on the event loop, and
@@ -40,7 +41,7 @@ from typing import Any
 from miniredis.ledger import LedgerRecord, unb64
 from miniredis.ledger_log import NOOP
 from miniredis.mutex.protocol import FencingWatermarkError
-from miniredis.replication.raft_log import ORIGIN, Accepted, Entry, Position, RaftLog
+from miniredis.replication.raft_log import ORIGIN, Accepted, Entry, LogSafetyError, Position, RaftLog
 
 logger = logging.getLogger(__name__)
 
@@ -130,10 +131,7 @@ class NodeLog:
         Only the leader of the entry's term may: otherwise nothing is dropped and the
         node halts (the truncate invariant)."""
         if self.leader_term is None or position[0] != self.leader_term:
-            reason = f"truncate at {position} outside AppendEntries while not leading its term"
-            logger.error("Node %s: log safety invariant broken: %s", self.node_id, reason)
-            if self.on_safety_violation is not None:
-                self.on_safety_violation(reason)
+            self._safety_violation(f"truncate at {position} outside AppendEntries while not leading its term")
             return []
         dropped = self.log.truncate_after(self.log.before(position))
         if dropped and self.ledger is not None:
@@ -141,6 +139,11 @@ class NodeLog:
         for entry in dropped:
             self._fail(entry.position, Dropped(entry.position))
         return dropped
+
+    def _safety_violation(self, reason: str) -> None:
+        logger.error("Node %s: log safety invariant broken: %s", self.node_id, reason)
+        if self.on_safety_violation is not None:
+            self.on_safety_violation(reason)
 
     def abandon(self, exc: BaseException) -> None:
         """Leadership ended: pending client writes get *exc* (their outcome is unknown)."""
@@ -162,7 +165,11 @@ class NodeLog:
         (the caller waits for the returned record's durability before acknowledging)."""
         # A ledger failure below leaves memory ahead of the disk; it also halts the node
         # (fail-stop) before anything is acknowledged, and a restart replays the disk.
-        result = self.log.accept(prev, entries, leader_commit)
+        try:
+            result = self.log.accept(prev, entries, leader_commit)
+        except LogSafetyError as exc:  # raised before anything changed: nothing is truncated
+            self._safety_violation(f"AppendEntries conflict at or below the commit: {exc}")
+            raise
         if result.truncated_to is not None and result.truncated_to < self.ahead:
             # Entries this node applied as an async leader are gone from the log, not
             # from the store: only a snapshot of the leader's state repairs that.

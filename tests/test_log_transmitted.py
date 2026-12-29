@@ -11,6 +11,9 @@ committed it. Two rules close that, each tested here on its own:
 * fix 2: a leader that stepped down never drops an entry, and outside AppendEntries
   a log is truncated only by the leader of the entry's term (the truncate invariant:
   anything else halts the node).
+
+An AppendEntries conflict at or below the commit (divergent committed histories)
+halts the node too, with nothing truncated.
 """
 
 from __future__ import annotations
@@ -19,9 +22,11 @@ import asyncio
 
 import pytest
 
+from miniredis.ledger_log import NOOP
 from miniredis.links import NotSent
 from miniredis.replication.log_replicator import LogReplicator
 from miniredis.replication.node_log import NodeLog, OutcomeUnknown, Write
+from miniredis.replication.raft_log import Entry, LogSafetyError
 from miniredis.storage import Store
 
 PEERS = ["127.0.0.1:1", "127.0.0.1:2"]
@@ -137,3 +142,15 @@ async def test_the_leader_of_the_entrys_term_may_drop_it() -> None:
     entry, _, _ = node_log.append(3, Write("SET", b"k", b"v"), lambda e: None)
     assert [e.position for e in node_log.drop_unsent(entry.position)] == [entry.position]
     assert halts == []
+
+
+async def test_an_append_entries_conflict_below_the_commit_halts_and_truncates_nothing() -> None:
+    node_log, halts = _node_log()
+    first, _, _ = node_log.append(3, Write("SET", b"a", b"1"), lambda e: None)
+    second, _, _ = node_log.append(3, Write("SET", b"b", b"2"), lambda e: None)
+    node_log.advance_commit(second.position)
+    before = list(node_log.log.entries)
+    with pytest.raises(LogSafetyError):
+        node_log.accept(first.position, [Entry(4, 1, Write(NOOP))], (4, 1))
+    assert node_log.log.entries == before and node_log.commit == second.position, "nothing truncated"
+    assert len(halts) == 1 and "conflict at or below the commit" in halts[0]

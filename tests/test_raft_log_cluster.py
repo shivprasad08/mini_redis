@@ -10,7 +10,11 @@ from pathlib import Path
 import pytest
 
 from miniredis.ledger_log import NOOP
+from miniredis.replication.append_service import entry_to_proto
 from miniredis.replication.log_replicator import LogReplicator
+from miniredis.replication.node_log import Write
+from miniredis.replication.proto import replication_pb2
+from miniredis.replication.raft_log import Entry
 from tests.test_durability import _gate
 from tests.test_leader_recovery import (  # noqa: F401
     NODE_IDS,
@@ -215,3 +219,30 @@ async def test_a_truncate_outside_append_entries_halts_the_node(pcluster, who: s
     assert log.last() == position and node.ledger.record_count == records, "nothing was truncated"
     reply = await cluster.command(name, "GET", "k")
     assert reply.startswith(b"-ERR node halted: log safety check failed (truncate at"), reply
+
+
+async def test_an_append_entries_conflict_below_the_commit_halts_the_follower(pcluster) -> None:  # noqa: F811
+    """A leader's AppendEntries that would truncate a committed entry means divergent
+    committed histories: the follower refuses it, truncates nothing and halts (fail-stop)."""
+    cluster = await pcluster(write_mode="quorum")
+    assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
+    follower = cluster.nodes["node-b"]
+    log = follower.election.node_log
+    await _wait_until(lambda: log.commit == log.last() and log.applied == log.last(), 5, "node-b committed")
+    committed, entries, records = log.commit, list(log.log.entries), follower.ledger.record_count
+    term = follower.election.election_epoch
+    request = replication_pb2.AppendEntriesRequest(
+        term=term,
+        leader_id="node-a",
+        prev_term=log.log.before(committed)[0],
+        prev_seq=log.log.before(committed)[1],
+        entries=[entry_to_proto(Entry(term + 1, 1, Write(NOOP)))],  # replaces the committed entry
+        commit_term=committed[0],
+        commit_seq=committed[1],
+    )
+    reply = await follower.replica_servicer.AppendEntries(request, None)
+    assert not reply.success
+    assert log.commit == committed and list(log.log.entries) == entries, "nothing truncated"
+    assert follower.ledger.record_count == records
+    halted = await cluster.command("node-b", "GET", "k")
+    assert halted.startswith(b"-ERR node halted: log safety check failed (AppendEntries conflict"), halted

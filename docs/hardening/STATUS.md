@@ -19,7 +19,7 @@ Last updated: 2026-12-29, on `feat/raft-log-replication` (from `main` at 9ba1d51
 | P8 | Not defined yet | — |
 | P9 | Throughput: the commit lock held across the quorum round trip (f) | Planned |
 | P10 | Not defined yet | — |
-| P11 | Not defined yet | — |
+| P11 | Client request IDs with server-side deduplication (Raft §8): a write carries a client id and sequence number, the state machine answers a repeat with the first result, so a client can safely retry an outcome-unknown write (today it must not) | Planned (proposed 2026-12-29) |
 | P12 | Limits and hardening: parser limits (c, n, o), RA gather (g), FENCED_SET quorum reason (i), fsync off the event loop (k) | Planned |
 | P13–P17 | Not defined yet | — |
 
@@ -163,7 +163,11 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    (step-down with the entry in flight: exactly "outcome unknown"; fails on the old code),
    simulator scenario `run_step_down_in_flight` (each fix removed: caught 20/20 seeds;
    both checks off: the seed 1 symptom 20/20). Random seeds now give 0 "not applied"
-   (every drop came from step-downs).
+   (every drop came from step-downs). An AppendEntries conflict at or below the commit
+   (divergent committed histories) now halts the node too (fail-stop, nothing truncated;
+   it used to log and refuse), approved 2026-12-29. "Not applied" is now rare outside
+   tests that block AppendEntries: most failed quorum writes are "outcome unknown"
+   (client-side safe retry needs P11).
    Still to do: acceptance runs. Bully and Ring keep the P4 `Replicator` (lab modes).
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
