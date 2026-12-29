@@ -1,16 +1,18 @@
 """The follower side of Raft log replication (P5): the ``AppendEntries`` RPC.
 
 A request carries the leader's term, the position its entries follow (``prev``),
-the entries and the leader's commit position. The follower:
+the entries and the leader's commit position. A halted follower (fail-stop) refuses
+it at once, as a crashed one would not answer. Otherwise the follower:
 
 1. applies the term rule: a lower term is refused with this node's term (the
    sender steps down), a higher one is adopted (``on_newer_epoch``);
 2. refuses while it is itself primary (two leaders: whichever is stale is fenced);
 3. runs the consistency check and log repair (``NodeLog.accept``): if ``prev`` is
    not in its log the reply carries a hint (its commit position) for the leader's
-   next try, otherwise a conflicting suffix is truncated, the new entries are
-   written to the ledger, the commit moves to min(leader commit, last entry
-   matched) and newly committed entries are applied, all in one synchronous step;
+   next try, otherwise the truncation of a conflicting suffix and the new entries are
+   written to the ledger first, and only then does the log change: the commit moves
+   to min(leader commit, last entry matched) and newly committed entries are
+   applied, all in one synchronous step;
 4. acknowledges only once its new entries are durable, with the position matched.
 
 ``install_snapshot`` says the leader no longer holds the entries this follower
@@ -107,6 +109,10 @@ class AppendEntriesService:
         if node_log is None:
             return await self._append_reply(False)  # not replicating through the log
         hint = node_log.commit
+        if node_log.halted:
+            # Fail-stop: behaves as crashed. Its log may be ahead of its disk, so it
+            # must not match (or count toward) anything until a restart replays the disk.
+            return await self._append_reply(False, hint=hint)
         if self._link_guard is not None and not self._link_guard.accept(
             request.sender_id, request.link_incarnation, request.link_seq
         ):

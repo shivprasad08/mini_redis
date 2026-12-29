@@ -8,7 +8,10 @@ serving at once instead of guessing:
   (the node's state may include writes that will not survive), ROLE excepted;
 * writes are disabled and the write path refuses before replicating anything;
 * a leader steps down, and under Raft the node never campaigns again, so another
-  node takes over; it still votes and answers heartbeats. (Bully and Ring, the lab
+  node takes over. Until the restart it behaves as crashed for Raft: it refuses
+  AppendEntries (before touching its log), votes, pre-votes and heartbeats, so it
+  never counts toward a commit or an election on state it may not have made
+  durable; the other nodes elect and commit without it. (Bully and Ring, the lab
   modes, step down but may elect the node again.)
 
 Recovery is only by restart: the node replays its ledger (what is on disk) and
@@ -42,6 +45,9 @@ def halt(node: Any, reason: str, cause: str = "ledger failed") -> None:
     node.dispatcher.halt(f"ERR node halted: {cause} ({reason}); restart required")
     node.dispatcher.set_writes_enabled(False)
     election = node.election
+    node_log = getattr(election, "node_log", None)
+    if node_log is not None:
+        node_log.halted = f"{cause}: {reason}"  # Raft: AppendEntries is refused from now on
     core = getattr(election, "core", None)
     if core is not None and hasattr(core, "halt"):
         core.halt(time.monotonic(), f"{cause}: {reason}")  # Raft: never campaign again

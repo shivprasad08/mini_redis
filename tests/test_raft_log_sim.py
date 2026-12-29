@@ -1,6 +1,6 @@
 """P5: log replication safety in 1,000 seeded simulations (miniredis.testing.raft_log_sim),
-the scripted Figure 8 and stale-voter scenarios, and one mutation test per rule: each
-breaks a rule of the log or the voting rule and checks that the simulation catches it,
+the scripted Figure 8, stale-voter, step-down and disk-failure scenarios, and one
+mutation test per rule: each breaks a rule of the log or the voting rule and checks that the simulation catches it,
 so a passing run is not a vacuous one."""
 
 from __future__ import annotations
@@ -9,7 +9,12 @@ import pytest
 
 from miniredis.replication import raft_log
 from miniredis.replication.raft_log import ORIGIN, Accepted, RaftLog
-from miniredis.testing.raft_log_scenarios import run_figure_8, run_stale_voter, run_step_down_in_flight
+from miniredis.testing.raft_log_scenarios import (
+    run_disk_failure,
+    run_figure_8,
+    run_stale_voter,
+    run_step_down_in_flight,
+)
 from miniredis.testing.raft_log_sim import LogSimConfig, Violation, run_seeds
 
 
@@ -34,6 +39,9 @@ def test_the_scripted_scenarios_keep_committed_entries(seed: int) -> None:
     assert run_figure_8(seed)["n4_reelected"] == 0, "n4 cannot win once X is committed"
     assert run_stale_voter(seed)["n3_elected"] == 0, "n1 and n2 refuse a candidate without X"
     assert run_step_down_in_flight(seed)["x_applied"] == 1, "the next leader commits X, answered unknown"
+    disk = run_disk_failure(seed)
+    assert disk["x_committed"] == 0, "n2 halted with X unwritten: n0 cannot count it"
+    assert disk["n3_elected"] == 1, "the others elect a leader without the halted node"
 
 
 def _commit_by_counting(log, term, own, matches, voters, leader):
@@ -105,3 +113,12 @@ def test_the_step_down_scenario_catches_each_fix_removed(mutation, message) -> N
     for seed in range(1, 21):
         with pytest.raises(Violation, match=message):
             run_step_down_in_flight(seed, **mutation)
+
+
+def test_the_disk_failure_scenario_catches_memory_before_disk() -> None:
+    """A follower that takes entries into memory although its disk write failed, and goes
+    on answering, acknowledges X without holding it on disk: X is committed, the
+    follower loses it at its restart, and a leader is elected without X."""
+    for seed in range(1, 21):
+        with pytest.raises(Violation, match="without committed entry"):
+            run_disk_failure(seed, memory_before_disk=True)

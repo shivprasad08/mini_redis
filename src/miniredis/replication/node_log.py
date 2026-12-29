@@ -88,6 +88,7 @@ class NodeLog:
         self.ahead: Position = ORIGIN  # async leader: applied at append up to here, maybe uncommitted
         self.leader_term: int | None = None  # the term this node leads (set by its LogReplicator)
         self.on_safety_violation: Callable[[str], None] | None = None  # halts the node
+        self.halted = ""  # fail-stop (fail_stop.halt): refuse AppendEntries until restart
 
     # ── state ────────────────────────────────────────────────────────
 
@@ -162,14 +163,26 @@ class NodeLog:
         self, prev: Position, entries: list[Entry], leader_commit: Position
     ) -> tuple[Accepted, LedgerRecord | None]:
         """The consistency check and log repair; the new entries are written to the ledger
-        (the caller waits for the returned record's durability before acknowledging)."""
-        # A ledger failure below leaves memory ahead of the disk; it also halts the node
-        # (fail-stop) before anything is acknowledged, and a restart replays the disk.
+        (the caller waits for the returned record's durability before acknowledging).
+
+        Disk before memory: a node never acknowledges or acts on state it has not made
+        durable. The truncation and the entries are written first; only then do the log
+        and its commit point change. A failed write (``LedgerWriteError``, which also
+        halts the node) leaves memory exactly as it was, and the caller refuses."""
         try:
-            result = self.log.accept(prev, entries, leader_commit)
+            result = self.log.plan_accept(prev, entries, leader_commit)
         except LogSafetyError as exc:  # raised before anything changed: nothing is truncated
             self._safety_violation(f"AppendEntries conflict at or below the commit: {exc}")
             raise
+        if not result.success:
+            return result, None
+        record = None
+        if self.ledger is not None:
+            if result.truncated_to is not None:
+                self.ledger.append_truncate(result.truncated_to)
+            for entry in result.appended:
+                record = self._persist(entry)
+        self.log.apply_accept(result)
         if result.truncated_to is not None and result.truncated_to < self.ahead:
             # Entries this node applied as an async leader are gone from the log, not
             # from the store: only a snapshot of the leader's state repairs that.
@@ -181,13 +194,6 @@ class NodeLog:
             self.ahead = result.truncated_to
             if self.progress is not None:
                 self.progress.record_history_mismatch()
-        record = None
-        if self.ledger is not None:
-            if result.truncated_to is not None:
-                # Entries after truncated_to were dropped in memory; the ledger follows.
-                self.ledger.append_truncate(result.truncated_to)
-            for entry in result.appended:
-                record = self._persist(entry)
         return result, record
 
     def reset(self, base: Position) -> None:
