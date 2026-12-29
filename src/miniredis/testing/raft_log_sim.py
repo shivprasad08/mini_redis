@@ -13,8 +13,9 @@ marker), so a restart applies the log up to its marker and keeps the rest uncomm
 
 A client write that is not committed within 2 s is answered "not applied" only if it
 was never sent to any peer (the peers were down, so every send was refused) and the
-leader drops it from its log; otherwise its outcome is unknown. A leader that steps
-down answers its pending writes the same way.
+leader drops it from its log; otherwise its outcome is unknown. An entry counts as sent
+from the moment its request is sent, whatever happens to it. A leader that steps down
+answers its pending writes "outcome unknown" and drops nothing.
 
 Checked at every step (``Violation`` names the first one broken), besides the
 election simulator's checks:
@@ -24,16 +25,17 @@ election simulator's checks:
 * state machine safety: every node applies the same entry as its k-th;
 * no committed entry is ever dropped (``LogSafetyError``);
 * a write answered "not applied" is never applied anywhere;
+* the leader's record of what it sent is sound: an entry that reached a peer is never
+  counted as never sent (checked at every decision and at step-down);
+* the truncate invariant: outside AppendEntries, only the leader of an entry's term
+  truncates it;
 * a follower's repair hint (its commit position) is in the leader's log.
 
 Liveness, at the end of every run (after the election simulator's check): with no new
 writes, every node applies the stable leader's whole log within ``CONVERGE_S``.
 
-Two scripted scenarios build the windows that random faults almost never open
-(a commit notice goes out in the step that commits): ``run_figure_8`` (Raft paper,
-Figure 8: a leader must not commit an entry of an older term by counting replicas)
-and ``run_stale_voter`` (a voter that holds a committed entry it has not applied yet
-must still refuse a candidate without it).
+Scripted scenarios (``raft_log_scenarios``) build the windows that random faults almost
+never open: Figure 8, the stale voter, and a step-down with a request in flight.
 
 ``python -m miniredis.testing.raft_log_sim --runs 1000`` runs the seeds 1..runs.
 """
@@ -61,6 +63,10 @@ NOOP = "noop"
 class LogSimConfig(SimConfig):
     batch: int = BATCH  # entries per AppendEntries
     vote_on_applied: bool = False  # mutation: the voting rule compares the applied position
+    # mutation (fix 1 removed): an entry counts as sent only once a request carrying it is
+    # answered; a step-down (the senders cancelled) forgets the requests in flight
+    forget_cancelled_sends: bool = False
+    drop_after_step_down: bool = False  # mutation (fix 2 removed): a deposed leader drops never-sent entries
 
 
 class LogNode(SimNode):
@@ -79,6 +85,8 @@ class LogNode(SimNode):
         self.next: dict[str, Position] = {}  # leader: where each follower's next request starts
         self.match: dict[str, Position] = {}
         self.sent: dict[str, Position] = {}  # leader: the last entry each peer may have received
+        self.carried: dict[str, Position] = {}  # leader, fix 1 removed: in flight, not yet counted
+        self.handed: dict[str, Position] = {}  # the truth: the last entry actually sent to each peer
         self.commit_sent: dict[str, Position] = {}
         self.inflight: dict[str, float] = {}  # leader: one request per follower, until its reply or timeout
         self.pending: dict[Position, float] = {}  # leader: client writes and their deadlines
@@ -135,22 +143,39 @@ class LogSimulation(Simulation):
         node.leading, node.ready, node.pending = node.core.term, False, {}
         node.next = {p: node.log.last() for p in self.ids if p != node.id}
         node.match, node.sent, node.commit_sent, node.inflight = {}, {}, {}, {}
+        node.carried, node.handed = {}, {}
         self.append(node, Entry(*node.log.next_position(node.core.term), data=NOOP))
         self.advance(node)
 
     def stop_leading(self, node: LogNode) -> None:
+        node.carried = {}  # the senders are cancelled
+        node.leading, node.ready = 0, False
         for position in sorted(node.pending):
-            self.decide(node, position)
-        node.leading, node.ready, node.pending = 0, False, {}
+            self.check_sent(node, position)
+            if getattr(self.config, "drop_after_step_down", False):
+                self.decide(node, position)
+            else:
+                self.stats["unknown"] += 1
+        node.pending = {}
+
+    def transmitted(self, node: LogNode, position: Position) -> bool:
+        return any(p >= position for p in [*node.sent.values(), *node.carried.values()])
+
+    def check_sent(self, node: LogNode, position: Position) -> None:
+        if not self.transmitted(node, position) and any(p >= position for p in node.handed.values()):
+            raise Violation(f"{node.id} counts {position} as never sent, but it was sent")
 
     def decide(self, node: LogNode, position: Position) -> None:
-        """A pending write that missed its deadline, or whose leader stepped down."""
+        """A pending write that missed its deadline (or, mutated, whose leader stepped down)."""
         node.pending.pop(position, None)
         if position <= node.log.commit or not node.log.contains(position):
             return
-        if any(sent >= position for sent in node.sent.values()):
+        self.check_sent(node, position)
+        if self.transmitted(node, position):
             self.stats["unknown"] += 1
             return
+        if node.leading != position[0]:
+            raise Violation(f"{node.id} truncates at {position} outside AppendEntries, not leading its term")
         for entry in node.log.truncate_after(node.log.before(position)):
             self.refused.add(entry.position)
             node.pending.pop(entry.position, None)
@@ -220,10 +245,25 @@ class LogSimulation(Simulation):
             if not self.nodes[peer].up:
                 continue  # refused at once: nothing was sent
             if entries:
-                node.sent[peer] = max(node.sent.get(peer, ORIGIN), entries[-1].position)
+                last = entries[-1].position
+                node.handed[peer] = max(node.handed.get(peer, ORIGIN), last)
+                if getattr(self.config, "forget_cancelled_sends", False):
+                    node.carried[peer] = max(node.carried.get(peer, ORIGIN), last)
+                else:
+                    node.sent[peer] = max(node.sent.get(peer, ORIGIN), last)
             node.commit_sent[peer] = node.log.commit
             node.inflight[peer] = self.t + REQUEST_TIMEOUT_S
             self.send(node.id, peer, ("ae", node.core.term, prev, tuple(entries), node.log.commit))
+
+    @staticmethod
+    def _count(node: LogNode, peer: str, match: Position | None) -> None:
+        """Fix 1 removed: a reply counts what its request carried (up to its match)."""
+        carried = node.carried.get(peer)
+        if carried is not None:
+            answered = carried if match is None else min(carried, match)
+            node.sent[peer] = max(node.sent.get(peer, ORIGIN), answered)
+            if answered >= carried:
+                del node.carried[peer]
 
     # ── messages ─────────────────────────────────────────────────────
 
@@ -279,6 +319,7 @@ class LogSimulation(Simulation):
         if core.observe_term(term, node.now(self.t)) or core.role != LEADER or term != core.term:
             return
         node.inflight.pop(source, None)
+        self._count(node, source, match if success else None)
         if success:
             node.match[source] = max(node.match.get(source, ORIGIN), match)
             node.next[source] = max(node.next.get(source, ORIGIN), match)
@@ -340,74 +381,6 @@ class LogSimulation(Simulation):
         super()._on_restart(node_id)
         node = self.node(node_id)
         self.apply(node)  # replay: the log up to the commit marker
-
-
-def _scenario(seed: int, batch: int = BATCH, **config: Any) -> LogSimulation:
-    """5 nodes, no random faults, no loss, no client writes but the scenario's; n0 leads."""
-    sim = LogSimulation(seed, LogSimConfig(nodes=5, faults=False, loss=0.0, batch=batch, **config))
-    sim.quiet_until = math.inf
-    for node_id in sim.ids:
-        sim.at(sim.rng.uniform(0, sim.config.tick_s), "tick", node_id)
-    sim.campaigners = {"n0"}
-    sim.await_leader(0.0)
-    if not sim.run_until(
-        sim.t + 3, lambda: all(sim.node(n).log.applied == (sim.node("n0").log.last()) for n in sim.ids)
-    ):
-        raise Violation("the first leader's NOOP was not applied everywhere")
-    return sim
-
-
-def _elect(sim: LogSimulation, winner: str, within_s: float = 8.0) -> bool:
-    sim.campaigners = {winner}
-    return sim.run_until(sim.t + within_s, lambda: sim.node(winner).leading != 0)
-
-
-def run_figure_8(seed: int, **config: Any) -> dict[str, int]:
-    """Raft paper, Figure 8, with one entry per request: n0 (leader) sends entry X to n1
-    only and crashes; n4 is elected and appends its NOOP alone; n0 restarts, is elected
-    and sends X to n2 one request before its own NOOP. If n0 commits X by counting
-    replicas (X is from an older term) and crashes, n4 can be elected without X: the
-    commit rule must wait for n0's NOOP. Ends with a Violation only if a rule is broken."""
-    sim = _scenario(seed, batch=1, **config)
-    n0, n4 = sim.node("n0"), sim.node("n4")
-    sim.groups = {"n0": 0, "n1": 0, "n2": 1, "n3": 1, "n4": 1}
-    sim.client_write(n0)
-    x = n0.log.last()
-    sim.run_until(sim.t + 0.2)
-    n0.up = False
-    if not _elect(sim, "n4"):
-        raise Violation("n4 was not elected while n0 was down")
-    sim.groups = {"n0": 0, "n1": 0, "n2": 0, "n3": 2, "n4": 1}  # n4's NOOP reaches no one
-    n4.up = False
-    sim._on_restart("n0")
-    if not _elect(sim, "n0"):
-        raise Violation("n0 was not re-elected")
-    sim.run_until(sim.t + 3, lambda: n0.log.commit >= x)
-    n0.up = False  # with X committed (by its NOOP, or wrongly by counting)
-    sim._on_restart("n4")
-    sim.groups = {"n0": 0, "n1": 0, "n2": 1, "n3": 1, "n4": 1}
-    _elect(sim, "n4")  # possible only while n2 lacks n0's NOOP: then X must not be committed
-    return {**sim.stats, "n4_reelected": int(n4.leading != 0)}
-
-
-def run_stale_voter(seed: int, **config: Any) -> dict[str, int]:
-    """n0 commits X with n1 and n2 (n3 and n4 cannot hear it), and its commit notices are
-    lost: n1 and n2 hold X but have not applied it. n0 crashes and n3 campaigns. n1 and
-    n2 must refuse it (its log ends before X): only the last log entry counts, never
-    the applied position."""
-    sim = _scenario(seed, **config)
-    n0 = sim.node("n0")
-    sim.cut |= {frozenset({"n0", "n3"}), frozenset({"n0", "n4"})}
-    sim.client_write(n0)
-    x = n0.log.last()
-    if not sim.run_until(sim.t + 2, lambda: n0.log.commit >= x):
-        raise Violation("n0 did not commit with n1 and n2")
-    sim.groups = {"n0": 1, "n1": 0, "n2": 0, "n3": 0, "n4": 0}  # its notices in flight are lost
-    sim.run_until(sim.t + 0.1)
-    n0.up = False
-    sim.cut.clear()
-    won = _elect(sim, "n3", within_s=6.0)
-    return {**sim.stats, "n3_elected": int(won)}
 
 
 def run_seeds(seeds: range, config: LogSimConfig | None = None) -> dict[str, int]:

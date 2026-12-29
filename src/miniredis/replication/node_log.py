@@ -16,7 +16,12 @@
   an entry is later truncated (the leader was deposed), the store holds a write the
   log no longer has: the node flags a history mismatch and re-syncs by snapshot;
 * restart: ``load`` takes the ledger's replay result: the applied position becomes
-  the log's base and the uncommitted tail its entries.
+  the log's base and the uncommitted tail its entries;
+* the truncate invariant: a log is truncated only by a leader's AppendEntries
+  conflict (``accept``), or by the leader of the entry's term dropping entries it
+  never sent (``drop_unsent``, while ``leader_term`` is that term). A truncate from
+  any other path, e.g. after a step-down, is refused and halts the node
+  (``on_safety_violation``, fail-stop).
 
 The leader driver (``log_replicator.py``) and the follower's ``AppendEntries``
 servicer (``append_service.py``) are the callers; both run on the event loop, and
@@ -80,6 +85,8 @@ class NodeLog:
         self.on_applied: Callable[[Entry], None] | None = None  # e.g. snapshot channel recording
         self._own: dict[Position, tuple[ApplyFn, asyncio.Future[Any]]] = {}  # leader: client writes
         self.ahead: Position = ORIGIN  # async leader: applied at append up to here, maybe uncommitted
+        self.leader_term: int | None = None  # the term this node leads (set by its LogReplicator)
+        self.on_safety_violation: Callable[[str], None] | None = None  # halts the node
 
     # ── state ────────────────────────────────────────────────────────
 
@@ -119,7 +126,15 @@ class NodeLog:
 
     def drop_unsent(self, position: Position) -> list[Entry]:
         """The leader drops its entry at *position* and every later one (none was sent to
-        any peer): they can never be committed. Their results fail with ``Dropped``."""
+        any peer): they can never be committed. Their results fail with ``Dropped``.
+        Only the leader of the entry's term may: otherwise nothing is dropped and the
+        node halts (the truncate invariant)."""
+        if self.leader_term is None or position[0] != self.leader_term:
+            reason = f"truncate at {position} outside AppendEntries while not leading its term"
+            logger.error("Node %s: log safety invariant broken: %s", self.node_id, reason)
+            if self.on_safety_violation is not None:
+                self.on_safety_violation(reason)
+            return []
         dropped = self.log.truncate_after(self.log.before(position))
         if dropped and self.ledger is not None:
             self.ledger.append_truncate(self.log.last())

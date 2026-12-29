@@ -38,6 +38,12 @@ logger = logging.getLogger(__name__)
 
 RpcFilter = Callable[[str, str], bool]
 
+
+class NotSent(ConnectionError):
+    """A request refused before any byte of it was sent (link closed, backlog full, or
+    partitioned by the test filter): its receiver cannot have it."""
+
+
 # Bounded backlog per link; beyond it submissions fail immediately (a peer that
 # is down for long recovers through snapshot re-sync, not through replay).
 MAX_LINK_BACKLOG = 10_000
@@ -118,12 +124,12 @@ class PeerLink:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
         if self._closed:
-            future.set_exception(ConnectionError(f"link to {self.peer_id} is closed"))
+            future.set_exception(NotSent(f"link to {self.peer_id} is closed"))
             return future
         try:
             self._queue.put_nowait(_Outbound(rpc_name, request, timeout_seconds, delay_seconds, future))
         except asyncio.QueueFull:
-            future.set_exception(ConnectionError(f"link to {self.peer_id} backlog is full"))
+            future.set_exception(NotSent(f"link to {self.peer_id} backlog is full"))
             return future
         if self._task is None:
             self._task = loop.create_task(self._run())
@@ -134,7 +140,7 @@ class PeerLink:
             item = await self._queue.get()
             if item is None or self._closed:
                 if item is not None and not item.future.done():
-                    item.future.set_exception(ConnectionError(f"link to {self.peer_id} closed"))
+                    item.future.set_exception(NotSent(f"link to {self.peer_id} closed"))
                 return
             if item.future.cancelled():
                 continue
@@ -156,7 +162,7 @@ class PeerLink:
 
     async def _send(self, item: _Outbound) -> Any:
         if self._rpc_filter is not None and not self._rpc_filter(item.rpc_name, self.address):
-            raise ConnectionError("partitioned")
+            raise NotSent("partitioned")
         if item.delay_seconds > 0:
             await asyncio.sleep(item.delay_seconds)
         self._next_seq += 1
@@ -193,7 +199,7 @@ class PeerLink:
         while not self._queue.empty():
             item = self._queue.get_nowait()
             if item is not None and not item.future.done():
-                item.future.set_exception(ConnectionError(f"link to {self.peer_id} closed"))
+                item.future.set_exception(NotSent(f"link to {self.peer_id} closed"))
         await close_peer_channel(self._channel)
 
 

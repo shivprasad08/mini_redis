@@ -151,6 +151,19 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    single node a quorum write commits at the node's own fsync, so no read sees it before
    it is durable (tested; the read-before-durable characterization now runs in async).
    Nightly: the item (a) recheck is removed; every quorum violation fails the job.
+   Acceptance, item (a) stress on 12692e0: 30/30 linearizable (main: 27/30 item (a)).
+   Item (p) stress on 12692e0: 27/30 "item (a) only" (`artifacts/stress/20261229-145919`):
+   a leader whose lease expired with an AppendEntries in flight forgot the send (the
+   cancelled sender left `_inflight` without counting it), dropped the entry and answered
+   "not applied"; the followers held it and the next leader committed it. Fix (approved
+   2026-12-29): entries count as transmitted once handed to the link (only `NotSent`, a
+   refusal before sending, takes it back); a stepped-down leader never drops; the truncate
+   invariant (outside AppendEntries only the leader of the entry's term truncates; else
+   fail-stop, "log safety check failed"). Tests: unit (each fix alone), in-process
+   (step-down with the entry in flight: exactly "outcome unknown"; fails on the old code),
+   simulator scenario `run_step_down_in_flight` (each fix removed: caught 20/20 seeds;
+   both checks off: the seed 1 symptom 20/20). Random seeds now give 0 "not applied"
+   (every drop came from step-downs).
    Still to do: acceptance runs. Bully and Ring keep the P4 `Replicator` (lab modes).
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only

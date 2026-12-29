@@ -9,7 +9,8 @@ import pytest
 
 from miniredis.replication import raft_log
 from miniredis.replication.raft_log import ORIGIN, Accepted, RaftLog
-from miniredis.testing.raft_log_sim import LogSimConfig, Violation, run_figure_8, run_seeds, run_stale_voter
+from miniredis.testing.raft_log_scenarios import run_figure_8, run_stale_voter, run_step_down_in_flight
+from miniredis.testing.raft_log_sim import LogSimConfig, Violation, run_seeds
 
 
 @pytest.mark.parametrize("batch", range(10))
@@ -19,7 +20,11 @@ def test_a_thousand_seeded_runs_keep_every_log_invariant(batch: int) -> None:
     assert totals["elections"] >= 100, "every run elects a leader"
     assert totals["committed"] > 5_000, "writes are committed"
     assert totals["unknown"] > 0, "some writes time out after they were sent"
-    assert totals["not_applied"] > 0, "leaders answered 'not applied' for writes no peer received"
+    # A leader drops a never-sent write only while it still leads its term (fix 2), and a
+    # leader keeps its lease only with a majority up, whose sends are never refused: in
+    # this fault model no write is provably unsent (the drop path is covered in-process,
+    # with AppendEntries blocked: test_raft_log_cluster.py).
+    assert totals["not_applied"] == 0
     assert totals["repairs"] > 0 and totals["truncations"] > 0, "followers' logs are repaired"
     assert 0 < totals["settle_ms"] <= LogSimConfig().liveness_bound_s * 1000
 
@@ -28,6 +33,7 @@ def test_a_thousand_seeded_runs_keep_every_log_invariant(batch: int) -> None:
 def test_the_scripted_scenarios_keep_committed_entries(seed: int) -> None:
     assert run_figure_8(seed)["n4_reelected"] == 0, "n4 cannot win once X is committed"
     assert run_stale_voter(seed)["n3_elected"] == 0, "n1 and n2 refuse a candidate without X"
+    assert run_step_down_in_flight(seed)["x_applied"] == 1, "the next leader commits X, answered unknown"
 
 
 def _commit_by_counting(log, term, own, matches, voters, leader):
@@ -83,3 +89,19 @@ def test_the_stale_voter_scenario_catches_voting_on_the_applied_position() -> No
     with pytest.raises(Violation, match="without committed entry"):
         for seed in range(1, 21):
             run_stale_voter(seed, vote_on_applied=True)
+
+
+@pytest.mark.parametrize(
+    "mutation,message",
+    [
+        ({"forget_cancelled_sends": True}, "counts .* as never sent, but it was sent"),
+        ({"drop_after_step_down": True}, "outside AppendEntries, not leading its term"),
+    ],
+    ids=["fix_1_removed", "fix_2_removed"],
+)
+def test_the_step_down_scenario_catches_each_fix_removed(mutation, message) -> None:
+    """Item (p) stress, seed 1: with fix 1 removed the leader forgets the request in
+    flight at its step-down; with fix 2 removed it truncates its log after it."""
+    for seed in range(1, 21):
+        with pytest.raises(Violation, match=message):
+            run_step_down_in_flight(seed, **mutation)

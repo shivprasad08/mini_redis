@@ -314,8 +314,12 @@ the Raft log:
   applies the entry once a majority has it durably (the entry is committed) and replies
   `+OK` after its own fsync. When it cannot commit in time it replies
   `-ERR quorum not reached, write not applied` only when that is provable (the entry was
-  never sent to any peer and the leader dropped it before replying); otherwise
-  `-ERR write outcome unknown (...)`, because the entry may still commit. Clients must not
+  never sent to any peer and the leader, still leading its term, dropped it before
+  replying); otherwise `-ERR write outcome unknown (...)`, because the entry may still
+  commit. An entry counts as sent once its request is handed to the link, whatever
+  happens to it after (timeout, error, cancellation); a leader that steps down drops
+  nothing, and outside AppendEntries a node truncates its log only as the leader of the
+  entry's term (anything else halts it: `-ERR node halted: log safety check failed`). Clients must not
   resend an outcome-unknown write: the smart client raises `UncertainWriteError`, and the
   gateway answers 504 with outcome `unknown`.
 - **`async`:** the leader applies the entry when it appends it and replies after its own

@@ -20,7 +20,12 @@ queries, membership updates) and replaces the write path:
   entries only (``raft_log.commit_position``), counting the leader's own
   entries once they are durable;
 * ``transmitted`` tells whether an entry may have reached any peer: one that
-  surely did not can be dropped and answered "not applied".
+  surely did not can be dropped and answered "not applied". A request's entries
+  count as transmitted from the moment it is handed to the link, whatever happens
+  after (timeout, error, cancellation at step-down); only a ``NotSent`` refusal
+  (the link refused it before sending) takes that back. Once the leader steps
+  down it never drops anything: its pending writes' outcome is unknown, and only
+  a leader's AppendEntries may truncate its log (``NodeLog.drop_unsent``).
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ from typing import Any
 
 from miniredis.ledger import LedgerWriteError
 from miniredis.ledger_log import NOOP
+from miniredis.links import NotSent
 from miniredis.replication.append_service import entry_to_proto
 from miniredis.replication.node_log import NodeLog, OutcomeUnknown, Write
 from miniredis.replication.proto import replication_pb2
@@ -56,8 +62,8 @@ class LogReplicator(Replicator):
         self._durable: Position = node_log.last()
         self._next: dict[str, Position] = {}  # target address -> entries are sent after this
         self._match: dict[str, Position] = {}  # node id -> highest position known replicated
-        self._sent: dict[str, Position] = {}  # target -> highest position surely transmitted
-        self._inflight: dict[str, tuple[Position, asyncio.Future[Any]]] = {}  # target -> last entry, call
+        self._sent: dict[str, Position] = {}  # target -> highest position possibly transmitted
+        self._inflight: dict[str, tuple[Position, asyncio.Future[Any]]] = {}  # target -> sent before, call
         self._commit_sent: dict[str, Position] = {}
         self._wake: dict[str, asyncio.Event] = {}
         self._senders: dict[str, asyncio.Task[None]] = {}
@@ -80,6 +86,7 @@ class LogReplicator(Replicator):
 
     def start(self) -> None:
         """Begin the term: append its NOOP and start the senders."""
+        self.node_log.leader_term = self._epoch
         for target in self._targets:
             self._start_sender(target)
         self.propose(Write(NOOP), self._noop_applied)
@@ -124,21 +131,27 @@ class LogReplicator(Replicator):
     def transmitted(self, position: Position) -> bool:
         """Whether the entry at *position* may have reached a peer. A request in flight
         counts unless its link already refused it before sending (the sender has not
-        resumed yet to see the ConnectionError)."""
-        if any(p >= position for p in self._sent.values()):
-            return True
-        return any(p >= position and not _refused(call) for p, call in self._inflight.values())
+        resumed yet to see the NotSent)."""
+        for target, sent in self._sent.items():
+            inflight = self._inflight.get(target)
+            if inflight is not None and _refused(inflight[1]):
+                sent = inflight[0]  # only what earlier requests carried
+            if sent >= position:
+                return True
+        return False
 
     def drop_unsent(self, position: Position) -> bool:
-        """Drop the never-transmitted entry at *position* (and any later one)."""
-        if self.transmitted(position) or position <= self.node_log.commit:
+        """Drop the never-transmitted entry at *position* (and any later one); never
+        after stepping down (the outcome stays unknown)."""
+        if self._closed or self.transmitted(position) or position <= self.node_log.commit:
             return False
         ledger = self.node_log.ledger
         if ledger is not None and ledger.failed is not None:
             return False  # the truncate cannot be written: the entry stays, outcome unknown
         if not self.node_log.log.contains(position):
             return False
-        self.node_log.drop_unsent(position)
+        if not self.node_log.drop_unsent(position):
+            return False
         self._durable = min(self._durable, self.node_log.last())
         return True
 
@@ -226,20 +239,21 @@ class LogReplicator(Replicator):
         if install:  # the follower drops its uncommitted entries when it installs the snapshot
             node = self._target_to_node_id.get(target, target)
             self._match[node] = min(self._match.get(node, ORIGIN), prev)
+        before = self._sent.get(target, ORIGIN)
+        self._sent[target] = max(before, carried)  # possibly transmitted from here on, whatever happens
         call = self._call(target, request)
-        self._inflight[target] = (carried, call)
+        self._inflight[target] = (before, call)
         try:
             reply = await call
-        except ConnectionError as exc:  # refused before sending (partitioned, link closed or full)
+        except NotSent as exc:  # refused before sending (partitioned, link closed or full)
+            self._sent[target] = before
             logger.debug("AppendEntries to %s not sent: %s", target, exc)
             return False
-        except Exception as exc:
-            self._sent[target] = max(self._sent.get(target, ORIGIN), carried)  # it may have arrived
+        except Exception as exc:  # it may have arrived
             logger.warning("AppendEntries to %s failed: %s", target, _describe_error(exc))
             return False
         finally:
             self._inflight.pop(target, None)
-        self._sent[target] = max(self._sent.get(target, ORIGIN), carried)
         await self._lamport_clock.receive(reply.lamport_timestamp)
         if reply.term > self._epoch:
             if self._on_higher_epoch is not None:
@@ -261,8 +275,8 @@ class LogReplicator(Replicator):
         return hint != prev  # the same answer again (e.g. still re-synchronizing): pause first
 
     def _call(self, target: str, request: replication_pb2.AppendEntriesRequest) -> asyncio.Future[Any]:
-        """Send *request*; the returned future fails with ConnectionError when it was
-        refused before being sent."""
+        """Send *request*; the returned future fails with NotSent when it was refused
+        before being sent."""
         link = self._links.get(target)
         if link is not None:
             return link.submit(
@@ -273,7 +287,7 @@ class LogReplicator(Replicator):
             )
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         if self._rpc_filter is not None and not self._rpc_filter("AppendEntries", target):
-            future.set_exception(ConnectionError("partitioned"))
+            future.set_exception(NotSent("partitioned"))
             return future
         return asyncio.ensure_future(self._call_stub(target, request))
 
@@ -290,6 +304,8 @@ class LogReplicator(Replicator):
 
     async def aclose(self) -> None:
         self._closed = True
+        if self.node_log.leader_term == self._epoch:
+            self.node_log.leader_term = None  # from here only a leader's AppendEntries truncates
         self.node_log.abandon(OutcomeUnknown("the leader stepped down"))
         tasks = [*self._senders.values(), *self._tasks]
         self._senders.clear()
@@ -300,7 +316,7 @@ class LogReplicator(Replicator):
 
 
 def _refused(call: asyncio.Future[Any]) -> bool:
-    return call.done() and not call.cancelled() and isinstance(call.exception(), ConnectionError)
+    return call.done() and not call.cancelled() and isinstance(call.exception(), NotSent)
 
 
 __all__ = ["BATCH", "LogReplicator", "OutcomeUnknown"]

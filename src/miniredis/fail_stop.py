@@ -1,4 +1,4 @@
-"""Fail-stop on a ledger failure: the node halts until it is restarted.
+"""Fail-stop on a ledger failure (or a broken log safety invariant): the node halts until restarted.
 
 Once the ledger cannot make a write durable (a failed fsync or write), what is on
 disk is uncertain: the OS may have dropped the unsynced pages. So the node stops
@@ -33,18 +33,17 @@ def install(node: Any) -> None:
         node.ledger.set_failure_listener(lambda reason: halt(node, reason))
 
 
-def halt(node: Any, reason: str) -> None:
-    """Synchronous: no command is served and nothing is replicated after this returns."""
+def halt(node: Any, reason: str, cause: str = "ledger failed") -> None:
+    """Synchronous: no command is served and nothing is replicated after this returns.
+    *cause* is a ledger failure, or a broken log safety invariant (``NodeLog``)."""
     if node.dispatcher.halted is not None:
         return
-    logger.error("Node %s halting until restart: ledger failed: %s", node.node_id, reason)
-    node.dispatcher.halt(HALTED.format(reason=reason))
+    logger.error("Node %s halting until restart: %s: %s", node.node_id, cause, reason)
+    node.dispatcher.halt(f"ERR node halted: {cause} ({reason}); restart required")
     node.dispatcher.set_writes_enabled(False)
     election = node.election
     core = getattr(election, "core", None)
     if core is not None and hasattr(core, "halt"):
-        core.halt(time.monotonic(), f"ledger failed: {reason}")  # Raft: never campaign again
+        core.halt(time.monotonic(), f"{cause}: {reason}")  # Raft: never campaign again
     # The rest of stepping down (closing the replicator, following the new leader) awaits.
-    node.fail_stop_task = asyncio.get_running_loop().create_task(
-        election.step_down(f"ledger failed: {reason}")
-    )
+    node.fail_stop_task = asyncio.get_running_loop().create_task(election.step_down(f"{cause}: {reason}"))

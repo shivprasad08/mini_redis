@@ -11,13 +11,15 @@ import pytest
 
 from miniredis.ledger_log import NOOP
 from miniredis.replication.log_replicator import LogReplicator
+from tests.test_durability import _gate
 from tests.test_leader_recovery import (  # noqa: F401
     NODE_IDS,
     _free_ports,
     _wait_until,
     cluster_factory,
+    leader_write,
 )
-from tests.test_persistence import _cmd, _single_node
+from tests.test_persistence import _cmd, _single_node, pcluster  # noqa: F401
 from tests.test_raft import raft_cluster, wait_for_leader  # noqa: F401, F811
 
 
@@ -163,3 +165,53 @@ async def test_a_follower_refusing_entries_while_it_resyncs_causes_no_step_down(
     )
     assert not cluster.nodes[follower].progress.snapshot().history_mismatch
     assert lead.election.election_epoch == term
+
+
+async def test_a_leader_that_steps_down_with_an_entry_in_flight_answers_outcome_unknown(
+    pcluster,  # noqa: F811
+) -> None:
+    """Item (p) stress, seed 1 (P5): the leader's lease expired while its AppendEntries
+    carrying a write was in flight. Cancelling the send made it forget the entry had
+    left, so it dropped it and answered "not applied"; the followers held it and the
+    next leader committed it. Here the followers hold the entry (their fsync, and so
+    their reply, is held back) when node-a steps down: the reply is exactly "outcome
+    unknown", node-a keeps the entry, and every node ends with the write."""
+    cluster = await pcluster(write_mode="quorum")
+    assert await leader_write(cluster, "node-a", "SET", "k", "old") == b"+OK"
+    followers = ("node-b", "node-c")
+    for f in followers:
+        commit = cluster.nodes[f].ledger._commit
+        await _wait_until(lambda c=commit: c.durable == c.written, 5, f"{f} fsynced everything so far")
+    gates = {f: _gate(cluster.nodes[f]) for f in followers}
+    leader = cluster.nodes["node-a"]
+    write = asyncio.ensure_future(cluster.command("node-a", "SET", "k", "new", timeout=10))
+    await _wait_until(lambda: all(g.entered.is_set() for g in gates.values()), 5, "both followers hold it")
+    position = leader.election.node_log.last()
+    await leader.election.step_down("test: the lease expired with a request in flight")
+    try:
+        assert await asyncio.wait_for(write, 5) == b"-ERR write outcome unknown (the leader stepped down)"
+        assert leader.election.node_log.log.contains(position), "node-a did not drop it"
+    finally:
+        for g in gates.values():
+            g.gate.set()
+    for n in NODE_IDS:
+        await _wait_until(lambda n=n: cluster.nodes[n].store.get(b"k") == b"new", 15, f"{n} has the write")
+
+
+@pytest.mark.parametrize("who", ["follower", "deposed_leader"])
+async def test_a_truncate_outside_append_entries_halts_the_node(pcluster, who: str) -> None:  # noqa: F811
+    """The truncate invariant (P5): outside a leader's AppendEntries, only the leader of
+    an entry's term may drop it. Anything else is refused and halts the node (fail-stop)."""
+    cluster = await pcluster(write_mode="quorum")
+    assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
+    name = "node-b" if who == "follower" else "node-a"
+    node = cluster.nodes[name]
+    if who == "deposed_leader":
+        await node.election.step_down("test")
+    log = node.election.node_log
+    position = log.last()
+    records = node.ledger.record_count
+    assert log.drop_unsent(position) == []
+    assert log.last() == position and node.ledger.record_count == records, "nothing was truncated"
+    reply = await cluster.command(name, "GET", "k")
+    assert reply.startswith(b"-ERR node halted: log safety check failed (truncate at"), reply

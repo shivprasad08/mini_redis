@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from miniredis import fail_stop
 from miniredis.election.raft import RaftElection
 from miniredis.ledger import LedgerRecord
 from miniredis.ledger_replay import replay_log
@@ -26,6 +27,7 @@ def attach_node_log(node: Any) -> None:
         return  # Bully and Ring keep the P4 Replicator
     log = NodeLog(node.store, node.progress, node.ledger, node.node_id)
     log.txn_manager = node.txn
+    log.on_safety_violation = lambda reason: fail_stop.halt(node, reason, cause="log safety check failed")
     node.replica_servicer.attach_node_log(log)
     node.election.node_log = log
 

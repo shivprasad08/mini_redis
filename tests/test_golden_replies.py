@@ -170,8 +170,10 @@ def never_sending_log(store: Store, progress: ReplicationProgress | None) -> Log
     """P5: the Raft log's provable "never sent" case. Both peers refuse every send
     before transmitting, so a write that misses its deadline is dropped and answered
     "not applied" (the same bytes as P4's quorum failure)."""
+    node_log = NodeLog(store, progress)
+    node_log.leader_term = 3  # it leads term 3 (start() is not called: no NOOP in these cases)
     return LogReplicator(
-        NodeLog(store, progress),
+        node_log,
         ["127.0.0.1:1", "127.0.0.1:2"],
         total_cluster_size=3,
         write_mode="quorum",

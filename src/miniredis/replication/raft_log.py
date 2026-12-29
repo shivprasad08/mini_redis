@@ -4,7 +4,7 @@ Raft paper §5.3 (log replication, the consistency check, repairing a follower's
 and §5.4 (safety: committing entries from the current term only, Figure 8). The
 driver (``replication.log_replicator`` on the leader, the ``AppendEntries`` servicer on
 a follower) persists what this module decides; the simulator
-(``testing.raft_log_sim``) runs it under faults.
+(``testing.raft_log_sim``, scenarios in ``testing.raft_log_scenarios``) runs it under faults.
 
 Positions
 ─────────
