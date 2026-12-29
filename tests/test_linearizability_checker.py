@@ -307,3 +307,15 @@ def test_jsonl_cli_and_porcupine_export(tmp_path: Path) -> None:
     assert [e["Return"] for e in exported] == [5, 9, None]
     assert exported[1]["Output"]["value"] is None and exported[0]["Input"]["value"] == "1"
     assert to_porcupine([op("get", "x", 0, None, result="unknown")]) == []
+
+
+def test_an_outcome_unknown_write_is_unknown_even_when_recorded_as_failed() -> None:
+    """P5: "-ERR write outcome unknown" may still be committed. Reading its value later
+    is linearizable (it took effect), and so is never reading it."""
+    error = "ERR write outcome unknown (not committed within 2s)"
+    lost = op("set", "x", 0, 1, result="fail", error=error)
+    assert check([lost, op("get", "x", 2, 3)]).status == "linearizable"
+    assert check([lost, op("get", None, 2, 3)]).status == "linearizable"
+    assert prepare([lost])[0].result == "unknown"
+    refused = op("set", "x", 0, 1, result="fail", error="ERR quorum not reached, write not applied")
+    assert check([refused, op("get", "x", 2, 3)]).status == "violation", "'not applied' stays a failure"

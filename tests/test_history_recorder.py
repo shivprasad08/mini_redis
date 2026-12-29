@@ -119,3 +119,8 @@ def test_error_classification() -> None:
     assert classify_error("READONLY quorum write failed: minority") == "fail"
     assert classify_error("ERR write not persisted: EIO") == "unknown"
     assert classify_error("UNCERTAIN coordinator lost") == "unknown"
+
+
+def test_outcome_unknown_replies_are_recorded_as_unknown() -> None:
+    assert classify_error("ERR write outcome unknown (the leader stepped down)") == "unknown"
+    assert classify_error("ERR quorum not reached, write not applied") == "fail"

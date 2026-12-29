@@ -137,8 +137,14 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    (dashboard shows "Not run: ..."); Raft no longer sends ReplicateWrite (tests that
    cut replication block AppendEntries; P4 reconciler and REPAIR coverage kept under
    Bully).
-   Still to do: replies in the checker, smart client, gateway (504) and test helpers,
-   goldens (ask first), the tcluster setup dump, removing the item (a) xfails, quorum
+   Replies: "-ERR write outcome unknown (...)" is surfaced, never resent, by the smart
+   client (`UncertainWriteError`), the gateway (504, outcome "unknown") and the
+   leader_write/leader_transaction helpers, and the checker and history recorder treat it
+   as unknown; a timed-out tcluster election wait dumps each node's term, role, vote, last
+   log position, applied position and write gate; the no-quorum goldens run on a real
+   `LogReplicator` that never sends (the provable "not applied" case, replies.json
+   unchanged). The outcome-unknown golden case is not recorded (waiting for approval).
+   Still to do: removing the item (a) xfails, quorum
    default, nightly recheck removed, acceptance runs. Bully and Ring keep the P4 `Replicator` (lab modes).
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only

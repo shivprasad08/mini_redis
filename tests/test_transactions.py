@@ -602,3 +602,32 @@ async def test_undecided_transaction_survives_a_full_snapshot_install(tcluster) 
     await _wait_until(lambda: cluster.state("node-b", txid) == "COMMITTED", 10, "decided on node-b")
     await _wait_until(lambda: cluster.in_sync("node-b", "node-a"), 10, "node-b in sync")
     assert await cluster.get("node-b", "acct:a") == b"50"
+
+
+async def test_leader_transaction_surfaces_an_unknown_outcome_and_never_resends() -> None:
+    """P5: EXEC is retried only after "not primary" (refused before 2PC began); an
+    UNCERTAIN / outcome-unknown reply may still commit, so it is returned after one try."""
+    from contextlib import asynccontextmanager
+
+    class Scripted:
+        def __init__(self, reply: RespError) -> None:
+            self.reply, self.execs = reply, 0
+
+        @asynccontextmanager
+        async def session(self, node_id: str):
+            outer = self
+
+            class Session:
+                async def transaction(self, ops):
+                    outer.execs += 1
+                    return outer.reply
+
+            yield Session()
+
+    for reply in (
+        RespError("UNCERTAIN transaction 3-1 committed but not applied here: commit outcome unknown: ..."),
+        RespError("ERR write outcome unknown (the leader stepped down)"),
+    ):
+        cluster = Scripted(reply)
+        assert await TxnCluster.leader_transaction(cluster, "node-a", TRANSFER) == reply  # type: ignore[arg-type]
+        assert cluster.execs == 1

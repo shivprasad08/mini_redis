@@ -559,7 +559,8 @@ async def steer_election(
     for source, target in losers:
         cluster.faults.block(source, target, VOTE_RPCS)
     try:
-        await _wait_until(
+        await _wait_until_or_dump(
+            cluster,
             lambda: (
                 cluster.primaries() == [winner]
                 and cluster.nodes[winner].dispatcher.writes_enabled  # Raft log: its NOOP is applied
@@ -584,6 +585,33 @@ async def steer_election(
 # timeouts (item (a): maybe applied), is returned to the test as it is.
 NOT_PRIMARY = b"-ERR node is not primary"
 RESTEER_LIMIT = 3  # more than this in one test is leadership churn: fail, do not retry
+
+
+def election_state(cluster: LocalCluster) -> str:
+    """Each running node's term, role, vote, last log position, applied position and
+    whether it serves writes: what a timed-out election wait needs to be diagnosed."""
+    lines = []
+    for node_id, node in sorted(cluster.nodes.items()):
+        election = node.election
+        core = getattr(election, "core", None)
+        log = getattr(election, "node_log", None)
+        lines.append(
+            f"  {node_id}: term={getattr(core, 'term', election.election_epoch)} role={election.role} "
+            f"voted_for={getattr(core, 'voted_for', None)} leader={election.current_primary_id} "
+            f"last_log={log.last() if log is not None else None} "
+            f"applied={log.applied if log is not None else None} "
+            f"writes_enabled={node.dispatcher.writes_enabled}"
+        )
+    return "\n".join(lines)
+
+
+async def _wait_until_or_dump(
+    cluster: LocalCluster, predicate: Callable[[], bool], timeout: float, message: str
+) -> None:
+    try:
+        await _wait_until(predicate, timeout, message)
+    except AssertionError as exc:
+        raise AssertionError(f"{exc}\n{election_state(cluster)}") from None
 
 
 async def resteer(cluster: LocalCluster, node: str, reason: str, followers: list[str] | None = None) -> None:
@@ -736,6 +764,20 @@ async def test_leader_write_resteers_on_not_primary_and_fails_on_churn(monkeypat
     with pytest.raises(AssertionError, match="leadership churn: 4 re-steers"):
         for _ in range(3):
             await leader_write(churn, "node-a", "SET", "k", str(_))
+
+
+async def test_leader_write_surfaces_an_outcome_unknown_reply_and_never_resends(monkeypatch) -> None:
+    """P5: only "not primary" (nothing applied) is retried; "write outcome unknown" may
+    still be committed, so the helper returns it after one send."""
+
+    async def steer(cluster, node, **kwargs) -> None:
+        raise AssertionError("no re-steer for an outcome-unknown reply")
+
+    monkeypatch.setattr(sys.modules[__name__], "steer_election", steer)
+    unknown = b"-ERR write outcome unknown (not committed within 2s)"
+    cluster = _ScriptedCluster([unknown, b"+OK"])
+    assert await leader_write(cluster, "node-a", "SET", "k", "v") == unknown
+    assert cluster.sent == 1
 
 
 async def test_leader_write_steers_a_stepped_down_leader_back_in(cluster_factory) -> None:
@@ -1184,3 +1226,18 @@ async def test_ring_concurrent_circuits_never_lower_the_epoch() -> None:
         if replicator is not None:
             await replicator.aclose()
         await election.aclose()
+
+
+async def test_a_timed_out_election_wait_dumps_each_nodes_election_state(cluster_factory) -> None:
+    """Addition 3 (P5): a setup election wait that times out names, per node, its term,
+    role, vote and last log position, so a steering timeout can be diagnosed."""
+    cluster = cluster_factory()
+    await cluster.start("node-a", "node-b")
+    with pytest.raises(AssertionError) as failure:
+        await steer_election(cluster, "node-a", timeout=0.2, followers=["node-b", "node-c-missing"])
+    text = str(failure.value)
+    assert "timed out after 0.2s" in text
+    for node_id in ("node-a", "node-b"):
+        line = next(line for line in text.splitlines() if line.strip().startswith(f"{node_id}:"))
+        for field in ("term=", "role=", "voted_for=", "last_log=", "applied=", "writes_enabled="):
+            assert field in line, (field, line)

@@ -28,6 +28,8 @@ from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.ledger import LedgerWriteError, VerifyReport
 from miniredis.protocol import Command
 from miniredis.pubsub import PubSub
+from miniredis.replication.log_replicator import LogReplicator
+from miniredis.replication.node_log import NodeLog
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.storage import Store
 from miniredis.txn.manager import TxnManager
@@ -161,6 +163,23 @@ class Env:
     store: Store
     txn: TxnManager | None = None
     writers: dict[str, FakeWriter] = field(default_factory=dict)
+    replicator: Any = None  # a LogReplicator to close
+
+
+def never_sending_log(store: Store, progress: ReplicationProgress | None) -> LogReplicator:
+    """P5: the Raft log's provable "never sent" case. Both peers refuse every send
+    before transmitting, so a write that misses its deadline is dropped and answered
+    "not applied" (the same bytes as P4's quorum failure)."""
+    return LogReplicator(
+        NodeLog(store, progress),
+        ["127.0.0.1:1", "127.0.0.1:2"],
+        total_cluster_size=3,
+        write_mode="quorum",
+        write_timeout_seconds=0.05,
+        epoch=3,
+        node_id="n1",
+        rpc_filter=lambda rpc, target: False,
+    )
 
 
 def build(
@@ -181,14 +200,16 @@ def build(
     gate = WriteAdmissionGate()
     if kind == "minority":
         gate.block_writes("cannot reach a majority of the cluster (1/3)")
+    tracker = ReplicationProgress(node_id="n1", role="primary", epoch=1) if progress else None
+    log = never_sending_log(store, tracker) if replicator == "no_quorum" else None
     dispatcher = Dispatcher(
         store,
         PubSub(message_framer=pubsub_message_framer),
-        replicator=FakeReplicator(quorum_ok=replicator == "ok") if replicator else None,  # type: ignore[arg-type]
+        replicator=log or (FakeReplicator(quorum_ok=True) if replicator else None),  # type: ignore[arg-type]
         writes_enabled=kind != "replica",
         write_gate=gate,
         clock=lambda: NOW,
-        progress=ReplicationProgress(node_id="n1", role="primary", epoch=1) if progress else None,
+        progress=tracker,
         lock_manager=FakeLocks(fail=locks == "fail") if locks else None,
     )
     if ledger:
@@ -233,7 +254,7 @@ def build(
             members=lambda: {"n1": Member()},
         )
         dispatcher.set_txn_manager(manager)
-    return Env(dispatcher, store, manager)
+    return Env(dispatcher, store, manager, replicator=log)
 
 
 async def lock_key_by_prepared_txn(env: Env) -> None:
@@ -559,16 +580,20 @@ def _text(data: bytes) -> str:
 
 async def run_case(case: Case) -> list[dict[str, Any]]:
     env = build(**case.env)
-    if case.setup is not None:
-        await case.setup(env)
     transcript: list[dict[str, Any]] = []
-    for step in case.steps:
-        conn, args = ("a", step) if isinstance(step, list) else (step[1], step[2])
-        writer = env.writers.setdefault(conn, FakeWriter(50000 + len(env.writers)))
-        command = Command(name=args[0].upper(), args=[a.encode("latin-1") for a in args[1:]])
-        reply = await env.dispatcher.handle_command(command, writer)  # type: ignore[arg-type]
-        entry: dict[str, Any] = {"conn": conn, "command": args, "reply": _text(reply)}
-        transcript.append(entry)
+    try:
+        if case.setup is not None:
+            await case.setup(env)
+        for step in case.steps:
+            conn, args = ("a", step) if isinstance(step, list) else (step[1], step[2])
+            writer = env.writers.setdefault(conn, FakeWriter(50000 + len(env.writers)))
+            command = Command(name=args[0].upper(), args=[a.encode("latin-1") for a in args[1:]])
+            reply = await env.dispatcher.handle_command(command, writer)  # type: ignore[arg-type]
+            entry: dict[str, Any] = {"conn": conn, "command": args, "reply": _text(reply)}
+            transcript.append(entry)
+    finally:
+        if env.replicator is not None:
+            await env.replicator.aclose()
     frames = {name: [_text(f) for f in w.frames] for name, w in env.writers.items() if w.frames}
     if frames:
         transcript.append({"subscriber_frames": frames})
