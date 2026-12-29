@@ -13,6 +13,7 @@ an intended, approved change:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -184,6 +185,17 @@ def never_sending_log(store: Store, progress: ReplicationProgress | None) -> Log
     )
 
 
+def unanswered_log(store: Store, progress: ReplicationProgress | None) -> LogReplicator:
+    """P5: every AppendEntries is sent and never answered. The first write rides the first
+    request (with the NOOP), so when it misses its deadline it may be on a follower: it
+    stays in the log, outcome unknown. Each follower has one request in flight at a time,
+    so later writes provably never leave the node: dropped, "not applied"."""
+    log = never_sending_log(store, progress)
+    log._call = lambda target, request: asyncio.get_running_loop().create_future()  # type: ignore[method-assign]
+    log.start()  # its senders run; the term's NOOP goes out with the first write
+    return log
+
+
 def build(
     kind: str = "primary",
     replicator: str | None = None,
@@ -203,7 +215,8 @@ def build(
     if kind == "minority":
         gate.block_writes("cannot reach a majority of the cluster (1/3)")
     tracker = ReplicationProgress(node_id="n1", role="primary", epoch=1) if progress else None
-    log = never_sending_log(store, tracker) if replicator == "no_quorum" else None
+    logs = {"no_quorum": never_sending_log, "outcome_unknown": unanswered_log}
+    log = logs[replicator](store, tracker) if replicator in logs else None
     dispatcher = Dispatcher(
         store,
         PubSub(message_framer=pubsub_message_framer),
@@ -326,6 +339,11 @@ CASES: dict[str, Case] = {
     "set_with_replicator": Case({"replicator": "ok"}, [["SET", "k", "v"], ["DEL", "k"], ["DEL", "k"]]),
     "writes_without_quorum": Case(
         {"replicator": "no_quorum"},
+        [["SET", "k", "v"], ["DEL", "k"], ["EXPIRE", "k", "5"], ["GET", "k"]],
+        setup=seed((b"k", b"seeded")),
+    ),
+    "writes_outcome_unknown": Case(
+        {"replicator": "outcome_unknown"},
         [["SET", "k", "v"], ["DEL", "k"], ["EXPIRE", "k", "5"], ["GET", "k"]],
         setup=seed((b"k", b"seeded")),
     ),

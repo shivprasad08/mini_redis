@@ -143,7 +143,8 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    as unknown; a timed-out tcluster election wait dumps each node's term, role, vote, last
    log position, applied position and write gate; the no-quorum goldens run on a real
    `LogReplicator` that never sends (the provable "not applied" case, replies.json
-   unchanged). The outcome-unknown golden case is not recorded (waiting for approval).
+   unchanged). The outcome-unknown golden case `writes_outcome_unknown` is recorded
+   (approved 2026-12-29; 63 cases, the 62 existing byte-identical).
    Item (a): the strict xfail is replaced by a passing test (a refused quorum write is not
    visible on any node, before or after failover); the characterization test stays for
    Bully/Ring.
@@ -197,10 +198,18 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    main 174-240 ops/s in the same session, and main itself gave 411 ops/s at 50 clients in
    an earlier run, so run-to-run noise exceeds any difference. The script assumes node-a
    leads, which Raft does not guarantee: in-memory runs often time out (on main too).
+   Stress on caca167 (frozen 30-seed schedules): item-a 30/30 linearizable (24, plus seeds
+   4, 6, 26, 28-30 rerun alone after Docker port-allocation errors at startup;
+   `artifacts/stress/20261229-171142`, reruns `20261229-173923`..`20261229-175217`; main: 27
+   "item (a) only"); p 30/30 linearizable, 0 "item (a) only" (`20261229-172540`).
+   Follow-up, separate branch (not P5): `bench_quorum.py` benchmarks the elected leader,
+   runs more rounds and reports the variance.
    After the merge: CI run 52517185381 (macos-latest / py3.12) failed
    `test_a_leader_failure_elects_a_new_leader_in_a_higher_term` on the primaries sampler's
    observation race (the gate opens only after the NOOP); fixed test-only on
    `test/primaries-sampler-race` (`assert_one_primary_observed`, see flaky_tests.md).
+   The same branch carries the golden case and stress notes above, committed after PR #28
+   was pushed and so left out of it.
    Bully and Ring keep the P4 `Replicator` (lab modes).
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
