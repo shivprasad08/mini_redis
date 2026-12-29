@@ -1,5 +1,5 @@
-"""Items (a), (e), (h), (i), (j): what a client can observe after a write (item (j) is
-fixed in P5)."""
+"""Items (a), (e), (h), (i), (j): what a client can observe after a write (items (a)
+and (j) are fixed in P5 under Raft)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,14 @@ from miniredis.storage import Store
 from miniredis.testing.history import HistoryRecorder, RecordingClient
 from miniredis.testing.linearizability import Operation, check, load_jsonl
 from tests.known_items._setup import known_item_setup, require
-from tests.test_leader_recovery import LocalCluster, _bootstrap, _free_ports, _wait_until, steer_election
+from tests.test_leader_recovery import (
+    LocalCluster,
+    _bootstrap,
+    _free_ports,
+    _wait_until,
+    leader_write,
+    steer_election,
+)
 from tests.test_transactions import TRANSFER
 
 TOKEN = str(FencingToken(epoch=1, lamport_ts=1, counter=1, node_id="client")).encode()
@@ -73,7 +80,8 @@ def op(kind: str, value: str | None, start: int, end: int, result: str = "ok", e
 
 
 async def test_a_characterize_failed_quorum_write_is_applied_on_the_replica_that_acked(one_of_five) -> None:
-    """Item (a), the mechanism: the replica applies before the quorum is known."""
+    """Item (a), the mechanism, kept by the P4 Replicator (Bully and Ring, lab modes):
+    the replica applies before the quorum is known. Fixed under Raft in P5 (below)."""
     reply = await one_of_five.dispatcher.handle_command(Command("SET", [b"k", b"v"]), object())
     assert reply == b"-ERR quorum not reached, write not applied\r\n"
     assert one_of_five.dispatcher.store.get(b"k") is None, "the primary did not apply it"
@@ -85,17 +93,24 @@ async def test_a_characterize_failed_quorum_write_is_applied_on_the_replica_that
     assert check(history, quorum_error_as="unknown").status == "linearizable"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="item (a): replicas apply a write before the quorum is known, so a write reported "
-    "'not applied' is readable on a replica and is adopted if that replica becomes primary "
-    "(P5: commit only after a quorum, then apply)",
-)
-async def test_a_failed_quorum_write_is_not_visible_anywhere(one_of_five) -> None:
-    reply = await one_of_five.dispatcher.handle_command(Command("SET", [b"k", b"v"]), object())
+async def test_a_failed_quorum_write_is_not_visible_anywhere(cluster_factory) -> None:
+    """Item (a), fixed in P5 under Raft: followers apply only committed entries, and
+    "not applied" is answered only for an entry no peer received (dropped first). A
+    write that may have reached one is answered "outcome unknown" instead."""
+    cluster: LocalCluster = cluster_factory(write_mode="quorum")
+    await _bootstrap(cluster)
+    for f in ("node-b", "node-c"):
+        cluster.faults.block("node-a", f, {"AppendEntries"})
+    reply = await cluster.command("node-a", "SET", "k", "v")
     require(reply.startswith(b"-ERR quorum not reached"), f"the write did not fail its quorum: {reply!r}")
-    assert one_of_five.replica_store.get(b"k") is None
+    cluster.faults.heal()
+    assert await cluster.command("node-a", "GET", "k") == b"$-1"
+    await cluster.stop("node-a")
+    await steer_election(cluster, "node-b", followers=["node-c"])
+    assert await leader_write(cluster, "node-b", "SET", "after", "1") == b"+OK"
+    for n in ("node-b", "node-c"):
+        await _wait_until(lambda n=n: cluster.nodes[n].store.get(b"after") == b"1", 5, f"{n} applied 'after'")
+        assert cluster.nodes[n].store.get(b"k") is None, f"{n} has the write answered 'not applied'"
 
 
 @pytest.mark.xfail(

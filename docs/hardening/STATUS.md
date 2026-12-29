@@ -32,7 +32,7 @@ From [docs/chaos/baseline_report.md](../chaos/baseline_report.md), section 3:
 
 | Item | Summary | Fix in |
 |---|---|---|
-| (a) | A refused quorum write stays on the replicas that acked it | P5 |
+| (a) | A refused quorum write stays on the replicas that acked it | **Fixed** in P5 (`feat/raft-log-replication`) |
 | (b) | Ring election epochs come from the wall clock | **Fixed** in P4 (8746447) |
 | (c) | Unbounded parser buffer | P12 |
 | (d) | README "Three-Node Demonstration" elects node-c | P6 |
@@ -144,7 +144,10 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    log position, applied position and write gate; the no-quorum goldens run on a real
    `LogReplicator` that never sends (the provable "not applied" case, replies.json
    unchanged). The outcome-unknown golden case is not recorded (waiting for approval).
-   Still to do: removing the item (a) xfails, quorum
+   Item (a): the strict xfail is replaced by a passing test (a refused quorum write is not
+   visible on any node, before or after failover); the characterization test stays for
+   Bully/Ring.
+   Still to do: quorum
    default, nightly recheck removed, acceptance runs. Bully and Ring keep the P4 `Replicator` (lab modes).
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
