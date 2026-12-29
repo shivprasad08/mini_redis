@@ -1,0 +1,266 @@
+"""One node's Raft log with its storage and its state machine (P5).
+
+``NodeLog`` wraps the pure ``RaftLog`` (``raft_log.py``) with what the node adds:
+
+* storage: every entry is a version 2 ledger record, written before it is
+  acknowledged (``ledger_log.py``); a follower's conflicting suffix becomes a
+  ``truncate`` record; applying writes a ``commit`` record;
+* the state machine: committed entries are applied in order to the store, the
+  progress tracker (its position is the last applied entry, whatever the current
+  term) and the transaction table. A leader applies its own client writes with the
+  command's ``apply`` (its reply is the client's), every other entry generically, as
+  replay does;
+* restart: ``load`` takes the ledger's replay result: the applied position becomes
+  the log's base and the uncommitted tail its entries.
+
+The leader driver (``log_replicator.py``) and the follower's ``AppendEntries``
+servicer (``append_service.py``) are the callers; both run on the event loop, and
+every method here is synchronous, so an append and the state change it implies are
+never separated by an await.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any
+
+from miniredis.ledger import LedgerRecord, unb64
+from miniredis.ledger_log import NOOP
+from miniredis.mutex.protocol import FencingWatermarkError
+from miniredis.replication.raft_log import ORIGIN, Accepted, Entry, Position, RaftLog
+
+logger = logging.getLogger(__name__)
+
+KEEP_ENTRIES = 10_000  # applied entries kept in memory to repair followers; older ones need a snapshot
+
+
+@dataclass(frozen=True)
+class Write:
+    """What an entry does: one write, a committed transaction (TXN) or nothing (NOOP)."""
+
+    op: str
+    key: bytes = b""
+    value: bytes = b""
+    ttl_seconds: int = 0
+    expiry_deadline_ms: int = 0
+    fencing_token: str = ""
+
+
+def entry_from_record(payload: dict[str, Any]) -> Entry:
+    write = Write(
+        payload["op"],
+        unb64(payload["key"]),
+        unb64(payload["value"]),
+        int(payload["ttl"]),
+        int(payload["deadline_ms"]),
+        payload["token"],
+    )
+    return Entry(int(payload["epoch"]), int(payload["seq"]), write)
+
+
+ApplyFn = Callable[[Entry], Any]
+
+
+class NodeLog:
+    def __init__(self, store: Any, progress: Any = None, ledger: Any = None, node_id: str = "") -> None:
+        self.log = RaftLog()
+        self.store = store
+        self.progress = progress
+        self.ledger = ledger
+        self.node_id = node_id
+        self.txn_manager: Any = None
+        self.on_applied: Callable[[Entry], None] | None = None  # e.g. snapshot channel recording
+        self._own: dict[Position, tuple[ApplyFn, asyncio.Future[Any]]] = {}  # leader: client writes
+
+    # ── state ────────────────────────────────────────────────────────
+
+    def last(self) -> Position:
+        return self.log.last()
+
+    @property
+    def commit(self) -> Position:
+        return self.log.commit
+
+    @property
+    def applied(self) -> Position:
+        return self.log.applied
+
+    def load(self, position: Position, uncommitted: Iterable[LedgerRecord]) -> None:
+        """After replay: entries up to *position* are applied; the rest wait for a leader."""
+        self.log = RaftLog(base=position, entries=[entry_from_record(r.payload) for r in uncommitted])
+
+    # ── leader ───────────────────────────────────────────────────────
+
+    def append(
+        self, term: int, write: Write, apply: ApplyFn | None = None
+    ) -> tuple[Entry, LedgerRecord | None]:
+        """Append the leader's next entry (raises LedgerWriteError, leaving the log as it
+        was). With *apply*, the entry is applied with it once committed: ``result(position)``."""
+        entry = Entry(*self.log.next_position(term), write)
+        record = self._persist(entry)
+        self.log.append(entry)
+        if apply is not None:
+            self._own[entry.position] = (apply, asyncio.get_running_loop().create_future())
+        return entry, record
+
+    def result(self, position: Position) -> asyncio.Future[Any]:
+        """The leader's own write at *position*: its ``apply`` result once applied."""
+        return self._own[position][1]
+
+    def drop_unsent(self, position: Position) -> list[Entry]:
+        """The leader drops its entry at *position* and every later one (none was sent to
+        any peer): they can never be committed. Their results fail with ``Dropped``."""
+        dropped = self.log.truncate_after(self.log.before(position))
+        if dropped and self.ledger is not None:
+            self.ledger.append_truncate(self.log.last())
+        for entry in dropped:
+            self._fail(entry.position, Dropped(entry.position))
+        return dropped
+
+    def abandon(self, exc: BaseException) -> None:
+        """Leadership ended: pending client writes get *exc* (their outcome is unknown)."""
+        for position in list(self._own):
+            self._fail(position, exc)
+
+    def _fail(self, position: Position, exc: BaseException) -> None:
+        own = self._own.pop(position, None)
+        if own is not None and not own[1].done():
+            own[1].set_exception(exc)
+            own[1].exception()  # retrieved here: a write nobody awaits any more logs nothing
+
+    # ── follower ─────────────────────────────────────────────────────
+
+    def accept(
+        self, prev: Position, entries: list[Entry], leader_commit: Position
+    ) -> tuple[Accepted, LedgerRecord | None]:
+        """The consistency check and log repair; the new entries are written to the ledger
+        (the caller waits for the returned record's durability before acknowledging)."""
+        # A ledger failure below leaves memory ahead of the disk; it also halts the node
+        # (fail-stop) before anything is acknowledged, and a restart replays the disk.
+        result = self.log.accept(prev, entries, leader_commit)
+        record = None
+        if self.ledger is not None:
+            if result.truncated_to is not None:
+                # Entries after truncated_to were dropped in memory; the ledger follows.
+                self.ledger.append_truncate(result.truncated_to)
+            for entry in result.appended:
+                record = self._persist(entry)
+        return result, record
+
+    def reset(self, base: Position) -> None:
+        """A snapshot taken at *base* was installed."""
+        self.abandon(Dropped(base))
+        self.log.reset(base)
+
+    # ── the state machine ────────────────────────────────────────────
+
+    def advance_commit(self, position: Position) -> None:
+        """The leader's commit moved (``raft_log.commit_position``)."""
+        if self.log.advance_commit(position):
+            self.apply_committed()
+
+    def apply_committed(self) -> list[Entry]:
+        """Apply every committed entry not applied yet, then record the commit."""
+        applied = self.log.take_committed()
+        for entry in applied:
+            own = self._own.pop(entry.position, None)
+            if own is None:
+                self._apply(entry)
+                continue
+            fn, future = own
+            outcome: Any = None
+            error: Exception | None = None
+            try:
+                outcome = fn(entry)
+            except Exception as exc:  # WriteRejected and the like: the client's reply
+                error = exc
+            self._record(entry)
+            if not future.done():
+                if error is not None:
+                    future.set_exception(error)
+                else:
+                    future.set_result(outcome)
+        if applied:
+            if self.ledger is not None and self.ledger.failed is None:
+                self.ledger.append_commit(self.log.commit)
+            self.log.compact(KEEP_ENTRIES)
+        return applied
+
+    def _apply(self, entry: Entry) -> None:
+        """Apply an entry generically (a follower, replay, a previous leader's entry)."""
+        write: Write = entry.data
+        store = self.store
+        expires_at = write.expiry_deadline_ms / 1000.0 if write.expiry_deadline_ms > 0 else None
+        if write.op == "SET":
+            ttl = write.ttl_seconds if write.ttl_seconds > 0 else None
+            if write.fencing_token:
+                try:
+                    store.fenced_set(
+                        write.key, write.value, write.fencing_token, ttl_seconds=ttl, expires_at=expires_at
+                    )
+                except (FencingWatermarkError, ValueError) as exc:
+                    logger.warning("Entry %s refused by the fencing watermark: %s", entry.position, exc)
+            else:
+                store.set(write.key, write.value, ttl_seconds=ttl, expires_at=expires_at)
+        elif write.op == "DEL":
+            store.delete(write.key)
+        elif write.op == "EXPIRE":
+            if expires_at is not None:
+                store.expire_at(write.key, expires_at)
+            else:
+                store.expire(write.key, write.ttl_seconds)
+        elif write.op == "TXN":
+            from miniredis.txn.ops import decode_ops
+
+            ops = decode_ops(write.value)
+            store.apply_ops(ops)
+            if self.txn_manager is not None:
+                self.txn_manager.on_applied(write.key.decode(), ops)
+        elif write.op != NOOP:
+            logger.error("Entry %s has an unknown operation %r; skipped", entry.position, write.op)
+        self._record(entry)
+
+    def _record(self, entry: Entry) -> None:
+        write: Write = entry.data
+        if self.progress is not None:
+            self.progress.record_applied(
+                epoch=entry.term,
+                sequence=entry.seq,
+                op_type=write.op,
+                key=write.key.decode("utf-8", errors="replace"),
+                value=write.value,
+                ttl_seconds=write.ttl_seconds,
+                expiry_deadline_ms=write.expiry_deadline_ms,
+            )
+        if self.on_applied is not None:
+            self.on_applied(entry)
+
+    def _persist(self, entry: Entry) -> LedgerRecord | None:
+        if self.ledger is None:
+            return None
+        write: Write = entry.data
+        return self.ledger.append_op(
+            epoch=entry.term,
+            seq=entry.seq,
+            op=write.op,
+            key=write.key,
+            value=write.value,
+            ttl_seconds=write.ttl_seconds,
+            deadline_ms=write.expiry_deadline_ms,
+            token=write.fencing_token,
+            entry=True,
+        )
+
+
+class Dropped(Exception):
+    """The leader dropped this entry before sending it anywhere: it is not applied."""
+
+    def __init__(self, position: Position) -> None:
+        super().__init__(f"entry {position} dropped before it was sent")
+        self.position = position
+
+
+__all__ = ["ORIGIN", "Dropped", "NodeLog", "Write", "entry_from_record"]

@@ -1,0 +1,174 @@
+"""The follower side of Raft log replication (P5): the ``AppendEntries`` RPC.
+
+A request carries the leader's term, the position its entries follow (``prev``),
+the entries and the leader's commit position. The follower:
+
+1. applies the term rule: a lower term is refused with this node's term (the
+   sender steps down), a higher one is adopted (``on_newer_epoch``);
+2. refuses while it is itself primary (two leaders: whichever is stale is fenced);
+3. runs the consistency check and log repair (``NodeLog.accept``): if ``prev`` is
+   not in its log the reply carries a hint (its commit position) for the leader's
+   next try, otherwise a conflicting suffix is truncated, the new entries are
+   written to the ledger, the commit moves to min(leader commit, last entry
+   matched) and newly committed entries are applied, all in one synchronous step;
+4. acknowledges only once its new entries are durable, with the position matched.
+
+``install_snapshot`` says the leader no longer holds the entries this follower
+lacks: the follower re-synchronizes from a snapshot (the reconciler does, on the
+history-mismatch flag). Heartbeats (``election/raft.py``) stay separate: an empty
+AppendEntries only carries a commit advance.
+
+Mixed into ``ReplicaServicer``; uses its clock, link guard, role and term hooks.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import grpc
+
+from miniredis.ledger import LedgerWriteError
+from miniredis.replication.node_log import NodeLog, Write
+from miniredis.replication.proto import replication_pb2
+from miniredis.replication.raft_log import Entry, LogSafetyError, Position
+
+logger = logging.getLogger(__name__)
+
+
+def entry_to_proto(entry: Entry) -> replication_pb2.LogEntry:
+    write: Write = entry.data
+    return replication_pb2.LogEntry(
+        term=entry.term,
+        seq=entry.seq,
+        op_type=write.op,
+        key=write.key,
+        value=write.value,
+        ttl_seconds=write.ttl_seconds,
+        expiry_deadline_ms=write.expiry_deadline_ms,
+        fencing_token=write.fencing_token,
+    )
+
+
+def entry_from_proto(message: replication_pb2.LogEntry) -> Entry:
+    write = Write(
+        message.op_type,
+        bytes(message.key),
+        bytes(message.value),
+        message.ttl_seconds,
+        message.expiry_deadline_ms,
+        message.fencing_token,
+    )
+    return Entry(message.term, message.seq, write)
+
+
+class AppendEntriesService:
+    """The ``AppendEntries`` handler; needs ``attach_node_log`` (Raft mode only)."""
+
+    _node_log: NodeLog | None = None
+    # Provided by ReplicaServicer:
+    _lamport_clock: Any
+    _link_guard: Any
+    _role_provider: Any
+    _progress: Any
+    _snapshot_manager: Any
+    _node_id: str
+
+    def attach_node_log(self, node_log: NodeLog | None) -> None:
+        self._node_log = node_log
+
+    def _fence_epoch(self) -> int:  # pragma: no cover - ReplicaServicer's
+        raise NotImplementedError
+
+    def _notify_newer_epoch(self, epoch: int) -> None:  # pragma: no cover - ReplicaServicer's
+        raise NotImplementedError
+
+    async def _append_reply(
+        self, success: bool, match: Position = (0, 0), hint: Position = (0, 0)
+    ) -> replication_pb2.AppendEntriesReply:
+        return replication_pb2.AppendEntriesReply(
+            term=self._fence_epoch(),
+            success=success,
+            match_term=match[0],
+            match_seq=match[1],
+            hint_term=hint[0],
+            hint_seq=hint[1],
+            lamport_timestamp=await self._lamport_clock.tick(),
+        )
+
+    async def AppendEntries(
+        self,
+        request: replication_pb2.AppendEntriesRequest,
+        context: grpc.aio.ServicerContext,
+    ) -> replication_pb2.AppendEntriesReply:
+        del context
+        await self._lamport_clock.receive(request.lamport_timestamp)
+        node_log = self._node_log
+        if node_log is None:
+            return await self._append_reply(False)  # not replicating through the log
+        hint = node_log.commit
+        if self._link_guard is not None and not self._link_guard.accept(
+            request.sender_id, request.link_incarnation, request.link_seq
+        ):
+            return await self._append_reply(False, hint=hint)  # a late delivery its sender gave up on
+        if request.term < self._fence_epoch():
+            return await self._append_reply(False, hint=hint)  # a deposed leader: it sees our term
+        if request.term > self._fence_epoch():
+            self._notify_newer_epoch(request.term)
+        if self._role_provider is not None and self._role_provider() == "primary":
+            logger.warning(
+                "Primary %s refusing AppendEntries from %s (term %s)",
+                self._node_id,
+                request.leader_id,
+                request.term,
+            )
+            self._notify_newer_epoch(request.term)
+            return await self._append_reply(False, hint=hint)
+        if request.install_snapshot:
+            logger.warning(
+                "Node %s lags behind %s's log: re-synchronizing from a snapshot",
+                self._node_id,
+                request.leader_id,
+            )
+            if self._progress is not None:
+                self._progress.record_history_mismatch()
+            return await self._append_reply(False, hint=hint)
+
+        prev = (request.prev_term, request.prev_seq)
+        entries = [entry_from_proto(e) for e in request.entries]
+        try:
+            result, record = node_log.accept(prev, entries, (request.commit_term, request.commit_seq))
+            node_log.apply_committed()
+        except LogSafetyError:
+            logger.exception("Node %s refusing AppendEntries from %s", self._node_id, request.leader_id)
+            return await self._append_reply(False, hint=node_log.commit)
+        except LedgerWriteError as exc:
+            logger.error(
+                "Node %s could not persist entries from %s: %s", self._node_id, request.leader_id, exc
+            )
+            return await self._append_reply(False, hint=node_log.commit)
+        if self._snapshot_manager is not None and entries:
+            self._snapshot_manager.on_channel_message(
+                request.sender_id or "unknown",
+                {
+                    "type": "AppendEntries",
+                    "link_seq": request.link_seq,
+                    "prev": list(prev),
+                    "entries": len(entries),
+                },
+            )
+        if not result.success:
+            return await self._append_reply(False, hint=result.hint)
+        ledger = getattr(self, "_ledger", None)
+        if record is not None and ledger is not None:
+            try:
+                await ledger.wait_durable(record)  # acknowledged entries survive a crash
+            except LedgerWriteError as exc:
+                logger.error(
+                    "Node %s: entries from %s not durable: %s", self._node_id, request.leader_id, exc
+                )
+                return await self._append_reply(False, hint=node_log.commit)
+        return await self._append_reply(True, match=result.match)
+
+
+__all__ = ["AppendEntriesService", "entry_from_proto", "entry_to_proto"]

@@ -12,6 +12,7 @@ import grpc
 
 from miniredis.ledger import LedgerWriteError
 from miniredis.logical_clock import LamportClock, log_lamport_event
+from miniredis.replication.append_service import AppendEntriesService
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 from miniredis.replication.state_service import ReplicaStateService
@@ -20,7 +21,9 @@ from miniredis.storage import Store
 logger = logging.getLogger("miniredis.replication.replicator")  # same logger name as before the split
 
 
-class ReplicaServicer(ReplicaStateService, replication_pb2_grpc.ReplicationServiceServicer):
+class ReplicaServicer(
+    ReplicaStateService, AppendEntriesService, replication_pb2_grpc.ReplicationServiceServicer
+):
     """gRPC Servicer for the replica role."""
 
     def __init__(
