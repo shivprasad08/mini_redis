@@ -7,6 +7,9 @@ from the log when the node restarts.
 
 Record format (version 1)
 ─────────────────────────
+Version 2 records (Raft log entries, ``commit`` and ``truncate``, P5) are described
+in ``ledger_log.py``; replay is in ``ledger_replay.py``.
+
 One JSON object per line, terminated by ``\\n``. Two kinds:
 
 ``op`` — one replicated write::
@@ -114,12 +117,12 @@ import os
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from miniredis import ledger_log
 from miniredis.ledger_fsync import GroupCommit
-from miniredis.mutex.protocol import FencingWatermarkError
 
 logger = logging.getLogger(__name__)
 
@@ -184,9 +187,25 @@ class LedgerRecord:
 @dataclass
 class ChainState:
     head: str = GENESIS_HASH
-    epoch: int = 0
+    epoch: int = 0  # the last entry's position (after a truncate: the position kept)
     seq: int = 0
     records: int = 0
+    # Raft log (ledger_log.py): the last committed position, the chain head right after
+    # it, and the uncommitted entries since, each with the head right after it.
+    committed: tuple[int, int] = (0, 0)
+    committed_head: str = GENESIS_HASH
+    tail: list[tuple[tuple[int, int], str]] = field(default_factory=list)
+
+    def copy(self) -> ChainState:
+        return ChainState(
+            self.head,
+            self.epoch,
+            self.seq,
+            self.records,
+            self.committed,
+            self.committed_head,
+            list(self.tail),
+        )
 
 
 _OP_FIELDS = {"v", "kind", "epoch", "seq", "op", "key", "value", "ttl", "deadline_ms", "token", "prev"}
@@ -213,11 +232,18 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
         raise LedgerCorruptionError(line_no, "record is not an object with a hash")
     claimed = obj["hash"]
     payload = {k: v for k, v in obj.items() if k != "hash"}
-    if payload.get("v") != FORMAT_VERSION:
-        raise LedgerCorruptionError(line_no, f"unsupported format version {payload.get('v')!r}")
     kind: Any = payload.get("kind")
+    version = payload.get("v")
+    if version not in (FORMAT_VERSION, ledger_log.LOG_VERSION) or (
+        version == ledger_log.LOG_VERSION and kind not in ("op", "commit", "truncate")
+    ):
+        raise LedgerCorruptionError(line_no, f"unsupported format version {version!r} for {kind!r}")
     if kind == "txn":
         return _check_txn_record(state, line_no, payload, claimed)
+    if kind in ("commit", "truncate"):
+        return _check_log_record(state, line_no, kind, payload, claimed)
+    if version == FORMAT_VERSION and state.tail:
+        raise LedgerCorruptionError(line_no, f"version 1 {kind} after uncommitted log entries")
     expected_fields = {"op": _OP_FIELDS, "checkpoint": _CHECKPOINT_FIELDS, "repair": _REPAIR_FIELDS}.get(kind)
     if expected_fields is None:
         raise LedgerCorruptionError(line_no, f"unknown record kind {kind!r}")
@@ -234,7 +260,9 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
         raise LedgerCorruptionError(line_no, "epoch/seq must be non-negative integers")
 
     if kind == "op":
-        if payload["op"] not in OPS:
+        if payload["op"] not in OPS and not (
+            version == ledger_log.LOG_VERSION and payload["op"] == ledger_log.NOOP
+        ):
             raise LedgerCorruptionError(line_no, f"unknown operation {payload['op']!r}")
         if state.records and epoch < state.epoch:
             raise LedgerCorruptionError(line_no, f"epoch {epoch} is older than {state.epoch}")
@@ -266,6 +294,24 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
                 raise LedgerCorruptionError(line_no, f"invalid repair change: {exc}") from None
         state.head = payload["adopt"] or claimed
     state.epoch, state.seq = epoch, seq
+    state.records += 1
+    ledger_log.advance(state, kind, payload, claimed)
+    return LedgerRecord(payload, claimed)
+
+
+def _check_log_record(
+    state: ChainState, line_no: int, kind: str, payload: dict[str, Any], claimed: str
+) -> LedgerRecord:
+    if record_hash(payload) != claimed:
+        raise LedgerCorruptionError(line_no, "hash does not match record content (modified record)")
+    if payload.get("prev") != state.head:
+        raise LedgerCorruptionError(
+            line_no, "previous-hash link broken (record removed, inserted or reordered)"
+        )
+    reason = ledger_log.check_log_record(state, kind, payload)
+    if reason is not None:
+        raise LedgerCorruptionError(line_no, reason)
+    ledger_log.advance(state, kind, payload, claimed)
     state.records += 1
     return LedgerRecord(payload, claimed)
 
@@ -525,9 +571,12 @@ class WriteLedger:
         ttl_seconds: int = 0,
         deadline_ms: int = 0,
         token: str = "",
+        entry: bool = False,
     ) -> LedgerRecord:
+        """A version 1 op (applied as written), or with *entry* a Raft log entry
+        (version 2, applied once a commit record covers it)."""
         payload = {
-            "v": FORMAT_VERSION,
+            "v": ledger_log.LOG_VERSION if entry else FORMAT_VERSION,
             "kind": "op",
             "epoch": int(epoch),
             "seq": int(seq),
@@ -540,6 +589,25 @@ class WriteLedger:
             "prev": self._state.head,
         }
         return self._append(payload)
+
+    def append_commit(self, position: tuple[int, int]) -> LedgerRecord | None:
+        """Mark every log entry up to *position* committed (None if it already is)."""
+        if position == self._state.committed:
+            return None
+        return self._append(ledger_log.commit_payload(self._state.head, position))
+
+    def append_truncate(self, position: tuple[int, int]) -> LedgerRecord | None:
+        """Drop the uncommitted entries after *position* (None if there are none)."""
+        if (self._state.epoch, self._state.seq) == position:
+            return None
+        adopt = ledger_log.head_at(self._state, position)
+        if adopt is None:
+            raise LedgerWriteError(f"cannot truncate to {position}: committed or not in the log")
+        return self._append(ledger_log.truncate_payload(self._state.head, position, adopt))
+
+    @property
+    def committed(self) -> tuple[int, int]:
+        return self._state.committed
 
     def append_txn(
         self,
@@ -625,7 +693,7 @@ class WriteLedger:
         if self._file is None:
             raise LedgerWriteError("ledger is not open")
         digest = record_hash(payload)
-        trial = ChainState(self._state.head, self._state.epoch, self._state.seq, self._state.records)
+        trial = self._state.copy()
         try:
             check_record(trial, self._state.records + 1, {**payload, "hash": digest})
         except LedgerCorruptionError as exc:
@@ -662,77 +730,3 @@ class WriteLedger:
                 "(file truncated or rewritten while running)"
             )
         return report
-
-
-def replay(records: list[LedgerRecord], store: Any, progress: Any = None) -> tuple[int, int]:
-    """Rebuild *store* (and *progress*) from validated records, in log order.
-
-    Nothing is appended while replaying, so restarting never duplicates writes.
-    Deadlines are absolute, so a key whose TTL passed while the node was down
-    is already expired after replay. Returns the last (epoch, sequence).
-    """
-    epoch = seq = 0
-    for record in records:
-        p = record.payload
-        if p["kind"] == "txn":
-            continue  # 2PC bookkeeping: rebuilt by the transaction manager
-        epoch, seq = int(p["epoch"]), int(p["seq"])
-        if p["kind"] == "repair":
-            store.apply_repair(
-                [
-                    (unb64(k), unb64(v) if v is not None else None, d / 1000.0 if d else None)
-                    for k, v, d in p["changes"]
-                ]
-            )
-            store.replace_watermarks({unb64(k): t for k, t in p["watermarks"].items()})
-            if progress is not None:
-                progress.restore_from_snapshot(
-                    epoch=epoch, sequence=seq, history_digest=p["digest"], role="replica"
-                )
-            continue
-        if p["kind"] == "checkpoint":
-            store.replace_all(
-                [(unb64(k), unb64(v), d / 1000.0 if d else None) for k, v, d in p["items"]],
-                {unb64(k): t for k, t in p["watermarks"].items()},
-            )
-            if progress is not None:
-                progress.restore_from_snapshot(
-                    epoch=epoch, sequence=seq, history_digest=p["digest"], role="replica"
-                )
-            continue
-
-        key, value = unb64(p["key"]), unb64(p["value"])
-        deadline_ms, ttl = int(p["deadline_ms"]), int(p["ttl"])
-        expires_at = deadline_ms / 1000.0 if deadline_ms > 0 else None
-        if p["op"] == "SET":
-            if p["token"]:
-                try:
-                    store.fenced_set(key, value, p["token"], expires_at=expires_at)
-                except (FencingWatermarkError, ValueError):
-                    pass  # the original write was refused the same way
-            else:
-                store.set(
-                    key, value, ttl_seconds=None if expires_at else (ttl or None), expires_at=expires_at
-                )
-        elif p["op"] == "DEL":
-            store.delete(key)
-        elif p["op"] == "TXN":
-            from miniredis.txn.ops import decode_ops
-
-            store.apply_ops(decode_ops(value))
-        elif p["op"] == "EXPIRE":
-            if expires_at is not None:
-                store.expire_at(key, expires_at)
-            else:
-                store.expire(key, ttl)
-        if progress is not None:
-            progress.record_applied(
-                epoch=epoch,
-                sequence=seq,
-                op_type=p["op"],
-                key=key.decode("utf-8", errors="replace"),
-                value=value,
-                ttl_seconds=ttl,
-                expiry_deadline_ms=deadline_ms,
-            )
-    return epoch, seq

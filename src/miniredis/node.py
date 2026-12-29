@@ -45,7 +45,8 @@ from miniredis.election.raft_reconciler import RaftReconciler
 from miniredis.election.ring import RingElection
 from miniredis.health.heartbeat import FailureDetector, HealthServicer
 from miniredis.health.proto import health_pb2_grpc
-from miniredis.ledger import WriteLedger, replay
+from miniredis.ledger import WriteLedger
+from miniredis.ledger_replay import replay
 from miniredis.links import LinkGuard, LinkManager
 from miniredis.logical_clock import LamportClock, set_lamport_event_logging
 from miniredis.membership.config import ConfigMember, VoterConfig, load_config
@@ -608,8 +609,7 @@ class MiniRedisNode:
         if self.ledger is not None:
             # Recover before serving anything: peers and clients must only ever
             # see the replayed state. Corruption raises and aborts the start.
-            records = self.ledger.open()
-            epoch, seq = replay(records, self.store, self.progress)
+            epoch, seq = replay(records := self.ledger.open(), self.store, self.progress)
             self.txn.restore(records)  # prepared transactions keep their keys locked
             self.replica_servicer.reset_state(epoch, seq)
             await self.ledger.start()

@@ -15,7 +15,8 @@ from pathlib import Path
 import grpc
 import pytest
 
-from miniredis.ledger import WriteLedger, replay, verify_file
+from miniredis.ledger import WriteLedger, verify_file
+from miniredis.ledger_replay import replay
 from miniredis.merkle import LEAVES, bucket_of
 from miniredis.peer_channel import open_peer_channel
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc

@@ -10,7 +10,8 @@ from pathlib import Path
 from hypothesis import given
 from hypothesis import strategies as st
 
-from miniredis.ledger import LEDGER_FILE, WriteLedger, replay
+from miniredis.ledger import LEDGER_FILE, WriteLedger
+from miniredis.ledger_replay import replay
 from miniredis.storage import Store
 
 NOW = 1_700_000_000.0  # seconds, on the store's (injected) clock
