@@ -189,7 +189,15 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    test_node_stop.py (queued writes answered "not primary" within 1 s, nothing appended or
    proposed after `aclose()`, no step-down logged) and test_log_transmitted.py; each half
    removed is caught.
-   Still to do: 5-node chaos, throughput and failover numbers. Bully and Ring keep the P4 `Replicator` (lab modes).
+   5-node chaos rerun of the V1 run (seed 1, same six faults) on caca167: linearizable,
+   30 344 ok / 13 unknown / 16 fail (`artifacts/chaos/20261229-170456-n5-quorum-s1`;
+   baseline: violation, 22 537 / 154 / 738). Failover (`bench_failover.py`, 10 runs, raft,
+   quorum): median 2.06 s on the branch and on main. Throughput (`bench_quorum.py`, 1 and 50
+   clients, two rounds each, branch vs main 9ba1d51): inconclusive; branch 160-284 ops/s,
+   main 174-240 ops/s in the same session, and main itself gave 411 ops/s at 50 clients in
+   an earlier run, so run-to-run noise exceeds any difference. The script assumes node-a
+   leads, which Raft does not guarantee: in-memory runs often time out (on main too).
+   Bully and Ring keep the P4 `Replicator` (lab modes).
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
    mark transactions the node already knows).

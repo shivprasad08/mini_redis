@@ -28,6 +28,7 @@ not the outcome. "Ops" counts every recorded operation (ok / unknown / fail).
 | `20261213-211445-n3-async-s2` | 3 | async | 2 | primary | kill, restart, partition, latency, kill | 39 872 / 59 / 9 | violation (V2, item (e), expected) |
 | `20261213-211931-n3-async-s7` | 3 | async | 7 | primary | isolate-primary ×7 | 25 092 / 130 / 28 | violation (V2, item (e), expected) |
 | `20261213-212151-n3-quorum-s5` | 3 | quorum | 5 | any | pause, latency, latency, pause, latency, pause (`--nemesis latency,pause`) | 17 168 / 488 / 0 | violation (V3, by design) |
+| `20261229-170456-n5-quorum-s1` (P5 rerun, Raft log, caca167) | 5 | quorum | 1 | primary | kill, isolate-primary, kill, kill, pause, kill | 30 344 / 13 / 16 | linearizable (V1 gone) |
 
 Every quorum run with reads on the primary was linearizable on 3 nodes (6 runs, about
 134 000 operations). No key was inconclusive in any run; the slowest key took 1.5 s.
