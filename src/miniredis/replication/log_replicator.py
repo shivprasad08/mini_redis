@@ -50,6 +50,10 @@ BATCH = 64  # entries per AppendEntries
 RETRY_S = 0.15  # pause after a failed send (one heartbeat interval)
 
 
+class NotLeading(Exception):
+    """A write proposed to a closed replicator: nothing was appended, so it is not applied."""
+
+
 class LogReplicator(Replicator):
     def __init__(
         self, node_log: NodeLog, *args: Any, on_ready: Callable[[], None] | None = None, **kwargs: Any
@@ -105,7 +109,10 @@ class LogReplicator(Replicator):
         """Append the leader's next entry (raises LedgerWriteError) and send it; the
         future gets *apply*'s result once the entry is committed and applied (with
         *speculative*, at once). Also returns the entry's ledger record (None without
-        a ledger)."""
+        a ledger). Raises NotLeading, appending nothing, once the replicator is closed:
+        the check and the append are one synchronous step."""
+        if self._closed:
+            raise NotLeading("node is not primary")
         entry, record, future = self.node_log.append(self._epoch, write, apply, speculative)
         if record is None or self.node_log.ledger is None:
             self._durable = entry.position

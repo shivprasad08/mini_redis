@@ -392,9 +392,8 @@ class RaftElection(LeadershipMixin):
             elif core.role != LEADER:
                 was_primary = self._role == "primary"
                 self._fence(core.reason or "stepped down")
-                replicator = self._dispatcher.replicator
+                replicator = self._dispatcher.detach_replicator()
                 if replicator is not None:
-                    self._dispatcher.set_replicator(None)
                     await replicator.aclose()
                 if was_primary and self._lock_manager is not None and hasattr(self._lock_manager, "set_role"):
                     self._lock_manager.set_role("replica")

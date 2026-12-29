@@ -179,9 +179,16 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    shared `start_with_port_retry` (split_brain, election, election_comparison,
    mutex_integration; split_brain 20/20) and the state dump on every long wait in
    test_transactions.py.
-   Open (reported, not fixed): node shutdown closes the `LogReplicator` but leaves it
-   installed with writes enabled, so writes queued on the commit lock propose on the closed
-   replicator, append an entry nobody sends, and wait out the 2 s write timeout.
+   Shutdown fix (approved 2026-12-29): shutdown closed the `LogReplicator` but left it
+   installed with writes enabled, so writes queued on the commit lock proposed on the closed
+   replicator, appended an entry nobody sent, waited out the 2 s write timeout and then
+   logged a lease step-down. Shutdown step 3 now first calls `detach_replicator()` (the
+   dispatcher helper every step-down path uses too: writes disabled and replicator removed
+   in one synchronous step, before the ledger closes in step 5), and `propose` refuses a
+   closed replicator before appending (`NotLeading`, "ERR node is not primary"). Tested in
+   test_node_stop.py (queued writes answered "not primary" within 1 s, nothing appended or
+   proposed after `aclose()`, no step-down logged) and test_log_transmitted.py; each half
+   removed is caught.
    Still to do: 5-node chaos, throughput and failover numbers. Bully and Ring keep the P4 `Replicator` (lab modes).
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only

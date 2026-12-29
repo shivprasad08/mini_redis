@@ -24,7 +24,7 @@ import pytest
 
 from miniredis.ledger_log import NOOP
 from miniredis.links import NotSent
-from miniredis.replication.log_replicator import LogReplicator
+from miniredis.replication.log_replicator import LogReplicator, NotLeading
 from miniredis.replication.node_log import NodeLog, OutcomeUnknown, Write
 from miniredis.replication.raft_log import Entry, LogSafetyError
 from miniredis.storage import Store
@@ -117,6 +117,18 @@ async def test_a_stepped_down_leader_never_drops_even_a_never_sent_entry() -> No
     assert log.node_log.log.contains(entry.position)
     with pytest.raises(OutcomeUnknown):
         await future
+
+
+async def test_a_closed_replicator_refuses_a_proposal_and_appends_nothing() -> None:
+    """Shutdown backstop: a write that reaches a closed replicator is refused before the
+    append (in the same synchronous step), so "not primary" is true: nothing was written."""
+    log = _leader(_pending)
+    await _propose(log)
+    await log.aclose()
+    last = log.node_log.last()
+    with pytest.raises(NotLeading):
+        log.propose(Write(NOOP), lambda entry: None)
+    assert log.node_log.last() == last
 
 
 def _node_log() -> tuple[NodeLog, list[str]]:

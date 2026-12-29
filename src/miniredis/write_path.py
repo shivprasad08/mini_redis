@@ -35,7 +35,7 @@ from miniredis.cluster import WriteAdmissionGate
 from miniredis.fail_stop import HALTED
 from miniredis.ledger import LedgerRecord, LedgerWriteError
 from miniredis.protocol import encode_error
-from miniredis.replication.log_replicator import LogReplicator, OutcomeUnknown
+from miniredis.replication.log_replicator import LogReplicator, NotLeading, OutcomeUnknown
 from miniredis.replication.node_log import Dropped, Write
 
 if TYPE_CHECKING:
@@ -249,6 +249,8 @@ class WritePath:
 
                 try:
                     _, future, record = log.propose(_as_write(intent), apply_logged, log.speculative)
+                except NotLeading:
+                    raise uncertain("ERR node is not primary") from None  # as refusal() above
                 except LedgerWriteError as exc:
                     raise uncertain(f"commit not persisted: {exc}") from None
                 try:
@@ -288,6 +290,8 @@ class WritePath:
             entry, future, record = log.propose(
                 _as_write(intent), lambda _entry: apply(intent), log.speculative
             )
+        except NotLeading:
+            return encode_error("ERR node is not primary")
         except LedgerWriteError as exc:
             return encode_error(f"ERR write not persisted: {exc}")
         try:  # async mode: already applied, replied to once durable here

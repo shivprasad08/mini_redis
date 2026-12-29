@@ -188,9 +188,7 @@ class BullyElection(LeadershipMixin):
         self._write_gate.block_writes("minority partition, refusing writes")
         if self._role == "primary":
             self._role = "replica"
-            self._dispatcher.set_writes_enabled(False)
-            replicator = self._dispatcher.replicator
-            self._dispatcher.set_replicator(None)
+            replicator = self._dispatcher.detach_replicator()
             if replicator is not None:
                 await replicator.aclose()
             # GetProgress must not keep advertising this node as primary.
@@ -586,9 +584,7 @@ class BullyElection(LeadershipMixin):
 
         self._role = "replica"
         self._write_gate.block_writes("minority partition, refusing writes")
-        self._dispatcher.set_writes_enabled(False)
-        replicator = self._dispatcher.replicator
-        self._dispatcher.set_replicator(None)
+        replicator = self._dispatcher.detach_replicator()
         if replicator is not None:
             await replicator.aclose()
 

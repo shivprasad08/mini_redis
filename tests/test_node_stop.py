@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable
 
 import pytest
@@ -62,6 +63,55 @@ async def test_stop_during_in_flight_replication_leaves_nothing_alive(clusters) 
     assert servers == servers_before, "every node's gRPC server stopped"
     assert await _pending_settles(pending_before) <= pending_before
     assert elapsed < 5, f"stopping three nodes took {elapsed:.1f} s"
+
+
+async def test_stop_refuses_writes_queued_behind_an_uncommitted_one(clusters, caplog) -> None:
+    """Shutdown takes the write path away before it closes the replicator: writes queued on
+    the commit lock are answered "not primary" at once, nothing is appended after the
+    replicator closes, and no lease step-down follows."""
+    cluster: LocalCluster = clusters(write_mode="quorum")
+    await _bootstrap(cluster)
+    leader = cluster.nodes["node-a"]
+    replicator = leader.dispatcher.replicator
+    node_log = replicator.node_log
+    closed_at, proposed_after_close = [], []
+    close, propose = replicator.aclose, replicator.propose
+
+    async def recording_aclose() -> None:
+        closed_at.append(node_log.last())
+        await close()
+
+    def recording_propose(write, *args, **kwargs):
+        if closed_at:
+            proposed_after_close.append(write)
+        return propose(write, *args, **kwargs)
+
+    replicator.aclose, replicator.propose = recording_aclose, recording_propose
+    for follower in ("node-b", "node-c"):
+        cluster.faults.block("node-a", follower, {"AppendEntries"})
+    first = asyncio.create_task(cluster.command("node-a", "SET", "first", "v"))
+    await asyncio.sleep(0.2)  # its entry cannot commit: it holds the commit lock
+    queued = [asyncio.create_task(cluster.command("node-a", "SET", f"q{i}", "v")) for i in range(3)]
+    await asyncio.sleep(0.1)
+    caplog.set_level(logging.WARNING)
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await cluster.stop("node-a")
+    replies = await asyncio.gather(first, *queued)
+    answered = loop.time() - started
+    await asyncio.sleep(1.5)  # past the 1 s lease: a stale lease check would log by now
+
+    assert replies[0] == b"-ERR write outcome unknown (the leader stepped down)"
+    assert replies[1:] == [b"-ERR node is not primary"] * 3
+    assert answered < 1.0, f"the writes were answered {answered:.2f} s after stop() began"
+    assert closed_at and node_log.last() == closed_at[0], "an entry was appended after aclose()"
+    # The write path was taken away before aclose(), as on a step-down: the queued writes
+    # were refused by the gate and never reached the replicator (its own refusal is a backstop).
+    assert leader.dispatcher.replicator is None and not leader.dispatcher.writes_enabled
+    assert proposed_after_close == []
+    step_downs = [r.getMessage() for r in caplog.records if "node-a stepping down" in r.getMessage()]
+    assert step_downs == []
 
 
 async def test_stop_twice_and_concurrently(clusters) -> None:
