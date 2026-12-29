@@ -13,10 +13,10 @@ A distributed key-value store built from scratch in Python using `asyncio`, raw 
 - **Custom RESP-like Protocol**: Hand-rolled, streaming TCP wire protocol parser (no third-party protocol libraries).
 - **In-Memory Store**: Supports `GET`, `SET`, `DEL`, `EXPIRE`, `EXISTS` with lazy TTL expiration.
 - **Pub/Sub Engine**: Channel-based async message broadcasting (`SUBSCRIBE`, `PUBLISH`).
-- **Primary-Replica Replication**: **Quorum** (the default) and **Async** write modes over per-peer FIFO links, with epoch/sequence fencing, bounded async backlog and capped gRPC reconnect backoff.
-- **Heartbeat & Failure Detection**: Automatic health monitoring over gRPC with configurable failure thresholds.
-- **Leader Election**: **Bully** or **Chang–Roberts Ring** election; majority required; election epochs fence stale leaders; a restarted old primary rejoins as a replica.
-- **Split-Brain Protection**: Majority monitoring and write-admission gates; a minority side refuses writes.
+- **Raft Log Replication**: Every write is an entry in a replicated log, sent with AppendEntries over per-peer FIFO links (consistency check and log repair; an entry commits once a majority of the current term holds it durably). **Quorum** mode (the default) replies `+OK` once the entry is committed and on disk; **async** mode replies after the leader's own durable append. A write that may still commit answers `-ERR write outcome unknown (...)`.
+- **Raft Leader Election**: Pre-vote, a persisted term and vote, voting on the last log entry, and **leader leases**; terms fence stale leaders, and a restarted old leader rejoins as a follower. **Bully** and **Chang–Roberts Ring** remain as lab-only comparison modes on the old replication path.
+- **Heartbeat & Failure Detection**: Raft leader heartbeats and randomized election timeouts; Bully and Ring use gRPC health checks with configurable failure thresholds.
+- **Split-Brain Protection**: A leader accepts writes only while its lease holds (a majority acknowledged its recent heartbeats), so a minority side refuses writes; Bully and Ring use majority monitoring and write-admission gates.
 - **Lamport Clocks & Clock Sync**: Logical timestamps on every gRPC message; Cristian clock synchronization for TTL deadlines.
 - **Replica Staleness Detection**: `STALENESS` reports per-replica lag, gaps and history-digest divergence.
 - **Distributed Mutual Exclusion & Deadlock Detection**: Ricart–Agrawala or centralized locks with fencing tokens; Chandy–Misra–Haas edge-chasing deadlock detection.
@@ -24,10 +24,72 @@ A distributed key-value store built from scratch in Python using `asyncio`, raw 
 - **Persistent Hash-Chained Ledger**: Write-ahead, fsync policies, replay on restart, `VERIFY`.
 - **Gossip Membership & Dynamic Join/Leave**: SWIM gossip (ALIVE/SUSPECT/DEAD/LEFT); a versioned voter configuration changed one node at a time; `MEMBERS`, `LEAVE`, `LEAVE <node-id>`.
 - **Atomic Multi-Key Transactions (2PC)**: `MULTI`/`EXEC`/`WATCH` over two-phase commit with cooperative termination after a coordinator crash; `TXSTATUS`.
-- **Merkle-Tree Anti-Entropy Repair**: Replicas repair by comparing hash trees and transferring only differing buckets, with full-snapshot fallback; `MERKLE`, `REPAIR`.
+- **Merkle-Tree Anti-Entropy Repair**: A re-sync compares hash trees and transfers only differing buckets, with full-snapshot fallback; `MERKLE`, `REPAIR`. Under Raft the log keeps followers in sync, so a re-sync (and `REPAIR`) runs only when the leader requests one.
 - **Smart Client, HTTP Gateway & Dashboard**: Primary discovery and safe retries; REST endpoints and a live control-center dashboard.
 - **Consistent Hashing Sharding**: Client-side key routing across multiple primary nodes with 150 virtual nodes per physical node.
 - **Docker Compose Cluster** and **AWS (Terraform) deployment**.
+
+---
+
+## Results
+
+mini-redis replicates writes with Raft (leader election and log replication) and is verified
+with a linearizability checker, chaos testing and a randomized simulator. Bully and Ring
+remain as lab-only comparison modes on the old replication path.
+
+### Correctness under faults
+
+| Check | Before | After |
+|---|---|---|
+| Stale-leader rollback, 30-seed stress (item (p)): runs with a linearizability violation | 7 / 30[^p4] | **0 / 30** (Raft election, P4[^p4]; still 0 / 30 after P5[^p5]) |
+| "Quorum not reached" write later applied, 30-seed stress (item (a)): runs with a linearizability violation attributed to item (a) | 27 / 30[^p5] | **0 / 30** (Raft log replication, P5[^p5]) |
+| The 5-node seed-1 chaos run that showed a violation before P5 | violation | **linearizable**[^p5] |
+
+Every stress and chaos history is checked with a WGL linearizability checker
+(`miniredis.testing.linearizability`). Faults are injected with Docker and Toxiproxy:
+partitions, crashes, pauses, latency and restarts.
+
+### Simulator
+
+1,000 seeded runs with message delay and loss, partitions, crashes and restarts, stalls and
+clock drift, plus scripted scenarios (Raft Figure 8, a stale voter, a step-down with a
+request in flight, a follower disk failure). Every step checks election safety, log
+matching, leader completeness and state-machine safety; every random run also checks
+liveness at its end.[^sim] Each of these deliberately
+broken variants is caught:
+
+- committing an earlier-term entry by counting replicas (Raft paper, Figure 8)
+- voting on the applied position instead of the last log entry
+- skipping the AppendEntries consistency check
+- applying entries before they commit
+- writing to memory before disk on a follower
+- forgetting a request in flight when the leader steps down (an entry it sent counted as never sent)
+- dropping never-sent entries after a step-down (truncating outside AppendEntries)
+
+### Performance and stability
+
+- Failover (leader killed → new leader accepting writes): about 2 s (1.86 s after P4,
+  2.06 s after P5, median of 10), down from 3.75 s with Bully.[^failover]
+- Ledger fsync moved off the event loop: with 300 ms fsyncs injected, leader step-downs in
+  30 s went from 12 to 0; event-loop time spent in fsync went from 13–23% to 0.[^fsync]
+
+### Testing
+
+About 1,940 tests[^tests] run in CI on Linux, macOS and Windows with Python 3.11, 3.12 and
+3.13. They include byte-exact golden replies for every client command, a per-test leak check
+(nodes, tasks, threads, gRPC servers and channels, sockets) and a nightly chaos workflow.
+Known limitations and open items are tracked in
+[docs/hardening/STATUS.md](docs/hardening/STATUS.md) and
+[docs/chaos/flaky_tests.md](docs/chaos/flaky_tests.md).
+
+Sources (run directories are local, under the git-ignored `artifacts/`; STATUS.md records each one):
+
+[^p4]: [STATUS.md](docs/hardening/STATUS.md), "P4 results": item (p) stress, seeds 1–30, 0 violations (baseline 7/30).
+[^p5]: [STATUS.md](docs/hardening/STATUS.md), "Next steps", item 6 (P5): item (a) stress `artifacts/stress/20261229-194405` and item (p) stress `artifacts/stress/20261229-195839`, both 30/30 linearizable (item (a) baseline on main: 27/30); the seed-1 5-node chaos run `artifacts/chaos/20261229-170456-n5-quorum-s1` (baseline: violation).
+[^sim]: `miniredis.testing.raft_log_sim` (random runs) and `miniredis.testing.raft_log_scenarios` (scripted); the 1,000 seeds and one test per broken variant are in [tests/test_raft_log_sim.py](tests/test_raft_log_sim.py).
+[^failover]: `bench_failover.py`, 3 nodes, 10 runs: [STATUS.md](docs/hardening/STATUS.md), "P4 results" (Raft 1.86 s, Bully 3.75 s before P4) and "Next steps", item 6 (2.06 s after P5, the same on main).
+[^fsync]: [STATUS.md](docs/hardening/STATUS.md), "Ledger fsync off the event loop: measurements" (`scripts/loop_stall.py`, 30 s runs; `--slow-fsync-ms 300` for the step-downs).
+[^tests]: `pytest --collect-only` on main at 75044f7: 1,960 tests collected; a full run passes 1,943, the rest are skips and expected failures.
 
 ---
 
@@ -35,7 +97,7 @@ A distributed key-value store built from scratch in Python using `asyncio`, raw 
 
 ### 1. Build and Start Cluster
 
-Build the image and launch the default cluster: **3 nodes** (`node-a`, `node-b`, `node-c`; `node-a` is the bootstrap primary of a fresh cluster) plus the **HTTP gateway / dashboard**. An optional 4th node, `node-d`, belongs to the `extra` profile and is not started by default (see *Gossip Membership* below).
+Build the image and launch the default cluster: **3 nodes** (`node-a`, `node-b`, `node-c`) plus the **HTTP gateway / dashboard**. The nodes elect a leader with Raft; `node-a`'s `--role primary` only shortens its first election timeout, so on a fresh cluster it usually wins. An optional 4th node, `node-d`, belongs to the `extra` profile and is not started by default (see *Gossip Membership* below).
 
 ```bash
 docker compose up --build -d
@@ -48,7 +110,7 @@ Open the dashboard at http://127.0.0.1:8080/ — it shows the current primary, t
 
 ### 2. Connect CLI Client from Host Machine
 
-Connect the CLI client to the current primary (the dashboard's ★ PRIMARY card, or `ROLE` on any node; on a fresh cluster it is `node-a` on `6380`):
+Connect the CLI client to the current primary (the dashboard's ★ PRIMARY card, or `ROLE` on any node; on a fresh cluster usually `node-a` on `6380`):
 
 ```bash
 python -m miniredis.cli_client --port 6380
@@ -121,7 +183,7 @@ mini-redis> SET acct:bob 160
 mini-redis> EXEC
 mini-redis> MERKLE                              # this node's Merkle root and last repair
 ```
-Merkle repair demo (debug commands are off by default): `DEBUG_COMMANDS=1 docker compose up -d`, then on a replica `DEBUG CORRUPT <key> <value>` and `REPAIR` (or the dashboard's **Repair** button). See the sections below for details.
+Merkle repair demo (debug commands are off by default). Under Raft (the default) the log keeps replicas in sync and `REPAIR` is refused unless the leader has requested a re-sync, so run the demo with the Bully lab mode: `ELECTION_ALGO=bully DEBUG_COMMANDS=1 docker compose up -d`, then on a replica `DEBUG CORRUPT <key> <value>` and `REPAIR` (or the dashboard's **Repair** button). See the sections below for details.
 
 ---
 
@@ -149,7 +211,11 @@ docker compose down -v     # also delete the node volumes (ledgers and saved vot
 
 ## Manual Multi-Node Startup (Without Docker)
 
-You can also run nodes locally in separate terminal windows:
+You can also run nodes locally in separate terminal windows. Under Raft (the default) every
+node starts as a follower and the nodes elect a leader; `--role primary` only shortens that
+node's first election timeout, so it usually wins the first election. Neither `--role` nor
+`--primary-address` decides who leads under Raft (`--role replica` still requires
+`--primary-address`); under the Bully and Ring lab modes they are bootstrap hints.
 
 ### 1. Start Replicas
 
@@ -639,7 +705,7 @@ If the replication gap is explicitly detected by the replica (non-contiguous seq
 
 ### What M15 Does Not Do
 
-- **No repair by M15 itself** — M15 only reports inconsistencies. Repair is done by the leadership reconciler (see [Safe Restart and Leader Recovery](#safe-restart-and-leader-recovery)): a replica that detects a gap, a divergent digest or stalled lag re-synchronizes from a snapshot of the confirmed primary. Network reconnection alone still never clears a gap — only adopting the leader's snapshot does.
+- **No repair by M15 itself** — M15 only reports inconsistencies. Under Raft (the default) the leader's AppendEntries repair a follower's log, and a follower re-synchronizes from a snapshot only when the leader requests one (it no longer holds the entries the follower lacks). Under Bully and Ring the leadership reconciler repairs (see [Safe Restart and Leader Recovery](#safe-restart-and-leader-recovery)): a replica that detects a gap, a divergent digest or stalled lag re-synchronizes from a snapshot of the confirmed primary. Network reconnection alone still never clears a gap — only adopting the leader's snapshot does.
 - **No log replay** — missed writes are not replayed one by one; the replica adopts the leader's full state, sequence and digest.
 - **No Byzantine fault tolerance** — The history fingerprint is a diagnostic tool, not a cryptographic proof of data integrity.
 
@@ -782,7 +848,7 @@ The [`Dockerfile`](Dockerfile) builds a container image using `python:3.11-slim`
 ### Cluster Architecture
 
 The Compose setup (`docker-compose.yml`) configures:
-- **`node-a`**: Bootstrap primary of a brand-new cluster (`port 6380`, `grpc-port 6381`). Replicates to `node-b` and `node-c`. `--role primary` is only a bootstrap hint — see [Safe Restart and Leader Recovery](#safe-restart-and-leader-recovery).
+- **`node-a`**: `port 6380`, `grpc-port 6381`. Its `--role primary` only shortens its first Raft election timeout, so it usually leads a fresh cluster; under the Bully and Ring lab modes it is a bootstrap hint — see [Safe Restart and Leader Recovery](#safe-restart-and-leader-recovery).
 - **`node-b`**: Replica (`port 6380`, `grpc-port 6381`, mapped to host port `6381`).
 - **`node-c`**: Replica (`port 6380`, `grpc-port 6381`, mapped to host port `6382`).
 - **Network**: Private Docker bridge network `miniredis-net`. Inter-node gRPC and health traffic uses container hostnames (`node-a`, `node-b`, `node-c`).
@@ -808,7 +874,7 @@ The Compose setup (`docker-compose.yml`) configures:
    docker compose ps
    ```
 
-4. **Perform writes on primary (`node-a` on port 6380)**:
+4. **Perform writes on the primary (usually `node-a` on port 6380; `ROLE` tells you)**:
    ```bash
    python -m miniredis.cli_client --port 6380
    mini-redis> SET alpha 100
@@ -830,24 +896,24 @@ The Compose setup (`docker-compose.yml`) configures:
    ```bash
    docker compose stop node-a
    ```
-   - `node-b` and `node-c` detect the failure through heartbeats and trigger leader election.
-   - The winning node (`node-b` or `node-c` depending on election algorithm) promotes itself to primary and enables writes.
-   - Quorum write protection is maintained: if another node fails leaving an isolated minority (1 of 3), writes are refused.
+   - `node-b` and `node-c` stop receiving the leader's heartbeats and start an election (Raft: pre-vote, then a vote in the next term).
+   - The winner (Raft: whichever survivor times out first, either `node-b` or `node-c`; Bully: `node-c`, the highest id) becomes primary and accepts writes once its first log entry of the new term is committed.
+   - A minority side still refuses writes: if another node fails leaving one node alone (1 of 3), it has no lease and no quorum.
 
 7. **Restart the old primary**:
    ```bash
    docker compose start node-a
    ```
-   `node-a` discovers that `node-c` leads a newer epoch, rejoins as its replica, pulls a snapshot and refuses writes. `start` reuses the existing container, so this only applies if all three containers were created from an image that includes the safe-rejoin code; containers built before it must be recreated (losing their in-memory data) first. Check from the current primary (only the primary answers `STALENESS`):
+   `node-a` replays its ledger, learns the newer term from the leader, rejoins as a follower and catches up through AppendEntries (Bully and Ring: it follows the newer leader and pulls a snapshot); it refuses writes. Check from the current primary (only the primary answers `STALENESS`; here `node-c`, port 6381 if `node-b` won):
    ```bash
    python -m miniredis.cli_client --port 6382
    mini-redis> STALENESS
-   # node-a and node-b: IN_SYNC, same epoch / last_applied_sequence / history_digest as node-c
+   # the other two nodes: IN_SYNC with the leader
    ```
 
 8. **Automated check of steps 2–7** (bounded polling, no fixed sleeps):
    ```bash
-   python scripts/verify_failover_recovery.py                     # bully and ring, throwaway projects
+   python scripts/verify_failover_recovery.py                     # raft, bully and ring, throwaway projects
    python scripts/verify_failover_recovery.py --algorithms ring --keep
    ```
    Each algorithm runs in its own new Compose project (`mrverify-<algo>-<random>`) with its own container names, network, free host ports and images, so a running cluster is never touched; afterwards only that project's resources are removed. It samples all nodes during failover and rejoin and fails if two ever answer as primary, and prints container state, `STALENESS` and recent logs on any timeout. Running against the existing cluster requires the explicit `--use-existing-cluster` flag (it stops and starts `node-a`). The same check runs as an opt-in test: `MINIREDIS_DOCKER_TESTS=1 python -m pytest tests/test_docker_failover.py -v`.
@@ -1110,7 +1176,7 @@ docker compose start node-b                     # transfers commit again
 
 ## Merkle-Tree Anti-Entropy Repair
 
-Implementation: [`src/miniredis/merkle.py`](src/miniredis/merkle.py) (the tree), `merkle_repair_from_primary` in [`replication/sync.py`](src/miniredis/replication/sync.py), the `Merkle*` RPCs in [`replication/replicator.py`](src/miniredis/replication/replicator.py) / [`replication.proto`](src/miniredis/replication/proto/replication.proto). Tests: [`tests/test_merkle.py`](tests/test_merkle.py).
+Implementation: [`src/miniredis/merkle.py`](src/miniredis/merkle.py) (the tree), `merkle_repair_from_primary` in [`replication/sync.py`](src/miniredis/replication/sync.py), the `Merkle*` RPCs in [`replication/state_service.py`](src/miniredis/replication/state_service.py) / [`replication.proto`](src/miniredis/replication/proto/replication.proto). Tests: [`tests/test_merkle.py`](tests/test_merkle.py).
 
 Instead of copying the whole keyspace, a lagging or divergent replica compares hash trees with the primary and transfers only the keys that differ (as in Cassandra/DynamoDB).
 
@@ -1124,10 +1190,10 @@ Instead of copying the whole keyspace, a lagging or divergent replica compares h
 
 **2PC state across catch-up.** Every snapshot install — Merkle repair or full snapshot — carries the source's transaction states (`txid`, state, applied) captured at S, and the replica *merges* them into its own transaction table instead of replacing it: its PREPARE records, locks and recovery tombstones stay, and a prepared key never becomes readable. A transaction the primary had already applied at S is part of the installed state, so the replica marks it committed and applied (an `APPLIED` ledger record, so this survives restarts) and releases its keys — before this, a replica that had missed both the commit entry and the decision kept those keys locked forever, because the sequence was already past the entry. Tested in `tests/test_transactions.py` (fails without the merge).
 
-**Commands and demo.** `MERKLE` returns a node's root, bucket count and last repair. `REPAIR` runs a Merkle repair now on a replica (refused on the primary) and returns buckets compared and differing, keys and bytes transferred, an estimate of the full-snapshot size and the duration. For demonstrations only, `DEBUG CORRUPT <key> <value>` and `DEBUG DROP <key>` change a node's local store without replication or a ledger record; they are refused unless the node runs with `--enable-debug-commands` (Docker: `DEBUG_COMMANDS=1 docker compose up -d`, off by default). Gateway: `GET /merkle` (every node's root, `roots_match`) and `POST /repair/{node}`; the dashboard shows each node's Merkle root (equal to / different from the primary's) with a **Repair** button per replica.
+**Commands and demo.** `MERKLE` returns a node's root, bucket count and last repair. `REPAIR` runs a Merkle repair now on a replica (refused on the primary; under Raft also refused unless the leader has requested a re-sync: `-ERR REPAIR refused: the Raft log keeps this replica in sync; ...`) and returns buckets compared and differing, keys and bytes transferred, an estimate of the full-snapshot size and the duration. For demonstrations only, `DEBUG CORRUPT <key> <value>` and `DEBUG DROP <key>` change a node's local store without replication or a ledger record; they are refused unless the node runs with `--enable-debug-commands` (Docker: `DEBUG_COMMANDS=1 docker compose up -d`, off by default). Gateway: `GET /merkle` (every node's root, `roots_match`) and `POST /repair/{node}`; the dashboard shows each node's Merkle root (equal to / different from the primary's) with a **Repair** button per replica.
 
 ```powershell
-$env:DEBUG_COMMANDS = "1"; docker compose up -d --build
+$env:ELECTION_ALGO = "bully"; $env:DEBUG_COMMANDS = "1"; docker compose up -d --build   # the demo needs a lab mode
 python -m miniredis.cli_client --port 6381      # a replica
 mini-redis> DEBUG CORRUPT key1 bad              # roots now differ (dashboard: "≠ primary")
 mini-redis> REPAIR                              # or click Repair on the dashboard
@@ -1135,7 +1201,7 @@ mini-redis> REPAIR                              # or click Repair on the dashboa
 
 **Measured cost** ([`docs/merkle_results.md`](docs/merkle_results.md), `scripts/merkle_benchmark.py`): with 1 % of keys divergent, Merkle repair transferred 87 % (1,000 keys) and 62 % (10,000 keys) fewer bytes than a full snapshot; with 10 % divergent on 10,000 keys almost every bucket differed and it transferred slightly *more* (−1 %) and took longer. Merkle repair pays off when differences are few relative to the number of buckets.
 
-**Where it is used.** Every catch-up of the leadership reconciler (sequence gap, divergent history digest, stalled lag, rejoin after restart) goes through `_sync_from`, which tries Merkle repair first and falls back to the full `SyncSnapshot` if repair fails or is refused. An empty replica (a new learner) uses the full snapshot directly. Each node's last catch-up (`merkle` with keys changed and buckets fetched, or `full_snapshot`) is in `ROLE` and on the dashboard's node cards.
+**Where it is used.** Every re-sync goes through `_sync_from`, which tries Merkle repair first and falls back to the full `SyncSnapshot` if repair fails or is refused. Under Raft (the default) a follower re-syncs only when the leader requests it (the leader no longer holds the entries the follower lacks) or when entries it applied early as an async leader were truncated; the log repairs everything else. Under Bully and Ring every catch-up of the leadership reconciler (sequence gap, divergent history digest, stalled lag, rejoin after restart) re-syncs. An empty replica (a new learner) uses the full snapshot directly. Each node's last catch-up (`merkle` with keys changed and buckets fetched, or `full_snapshot`) is in `ROLE` and on the dashboard's node cards.
 
 **Limitations.** The primary's frozen view is a copy of its keyspace (memory, not network); the session expires after 30 s. Keys with an expiry are compared after evicting expired keys on both sides, so a key that expires during a repair can make one round retry or leave the replica's root briefly different until the key is evicted there too. Only differing buckets are transferred, but a differing bucket is sent whole and the comparison itself costs up to 1 + 16 + 256 hashes, so with many scattered differences a full snapshot is as cheap (see the measured table).
 

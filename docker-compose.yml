@@ -1,16 +1,14 @@
 # docker-compose.yml
 #
-# Multi-node mini-redis cluster topology (3 Nodes):
-# - Node A (node-a): bootstrap primary of a brand-new cluster
-# - Node B (node-b): Replica
-# - Node C (node-c): Replica
+# Multi-node mini-redis cluster topology (3 Nodes): node-a, node-b, node-c.
 #
-# --role is only a bootstrap hint. On every start a node first asks its peers
-# (GetProgress) for an established leadership epoch: if one exists it follows
-# the confirmed leader and pulls its snapshot, whatever --role says. Only when
-# no peer reports leadership and a majority is reachable does node-a initialize
-# the cluster. So `docker compose stop node-a` / `start node-a` after a failover
-# rejoins node-a as a replica of the current leader instead of a second primary.
+# Raft (ELECTION_ALGO, default raft) elects the leader: every node starts as a
+# follower, and node-a's --role primary only shortens its first election
+# timeout, so it usually leads a fresh cluster. A restarted node rejoins as a
+# follower of the current leader. Under the Bully and Ring lab modes --role is a
+# bootstrap hint: a node first asks its peers (GetProgress) for an established
+# leader and follows it; only when none exists and a majority is reachable does
+# node-a initialize the cluster.
 #
 # M20: each node writes its hash-chained ledger to its own named volume
 # (node-a-data, node-b-data, node-c-data) mounted at /data, and replays it on

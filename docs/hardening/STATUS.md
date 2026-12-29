@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-29, on `test/quorum-fsync-offsets` (from `main` at 35bcce3).
+Last updated: 2026-12-29, on `docs/readme-results` (from `main` at 75044f7).
 
 ## Phases
 
@@ -237,6 +237,9 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      asserted that everything node-b had written was durable at +OK; node-b's commit
      marker (not waited for) can be written by then. Instrumented: the entry was durable
      at node-b's ack in every run. Test-only fix on `test/quorum-fsync-offsets`.
+   - README "Results" section (`docs/readme-results`): every number cites its source here or
+     an artifact directory recorded here. Test count on main 75044f7: 1,960 collected,
+     1,943 passed in the gate (the rest skip or are expected failures).
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
    mark transactions the node already knows).
