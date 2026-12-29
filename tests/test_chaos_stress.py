@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import random
+from pathlib import Path
 
 import pytest
 
 from miniredis.testing.chaos.__main__ import parse
-from miniredis.testing.chaos.nemesis import COOLDOWN_S, STRESS_KINDS, stress_schedule
+from miniredis.testing.chaos.compose import Topology
+from miniredis.testing.chaos.nemesis import (
+    COOLDOWN_S,
+    ISOLATE_BUT_ONE,
+    STRESS_KINDS,
+    Nemesis,
+    item_a_schedule,
+    stress_schedule,
+)
 from miniredis.testing.chaos.stress import Outcome, classify, exit_code, report
 from miniredis.testing.chaos.stress import parse as parse_stress
 from miniredis.testing.linearizability import INF, Operation, check
@@ -100,12 +109,60 @@ def test_stress_schedule_repeats_latency_then_a_primary_fault() -> None:
     assert stress_schedule(1, 130) != stress_schedule(2, 130)
 
 
+def test_item_a_schedule_cuts_all_but_one_link_of_the_primary_repeatedly() -> None:
+    for seed in range(1, 31):
+        faults = item_a_schedule(seed, 130)
+        assert faults == item_a_schedule(seed, 130)
+        assert len(faults) >= 6 and faults[-1].end_s <= 130 - COOLDOWN_S
+        for before, after in zip(faults, faults[1:], strict=False):
+            assert 4 <= round(after.start_s - before.end_s, 2) <= 7, "4-7 s of quiet between cuts"
+        for fault in faults:
+            assert fault.kind == ISOLATE_BUT_ONE and 6 <= round(fault.end_s - fault.start_s, 2) <= 9
+            assert 0 <= fault.params["partner"] < 1
+    assert item_a_schedule(1, 130) != item_a_schedule(2, 130)
+
+
+class _Proxy:
+    def __init__(self) -> None:
+        self.disabled: list[str] = []
+        self.resets = 0
+
+    async def set_enabled(self, name: str, enabled: bool) -> None:
+        assert not enabled
+        self.disabled.append(name)
+
+    async def reset(self) -> None:
+        self.resets += 1
+
+
+async def test_isolate_but_one_refuses_every_link_of_the_primary_except_to_its_partner(
+    tmp_path: Path,
+) -> None:
+    from miniredis.testing.chaos.nemesis import Fault
+
+    topology = Topology([f"node-{c}" for c in "abcde"], {}, 0)
+    proxy = _Proxy()
+    nemesis = Nemesis(topology, proxy, tmp_path / "timeline.jsonl", lambda: "node-c")  # type: ignore[arg-type]
+    fault = Fault(1.0, 2.0, ISOLATE_BUT_ONE, params={"partner": 0.6})  # others a, b, d, e: index 2
+    heal = await nemesis._start(fault)
+    assert fault.targets == ["node-c", "node-d"]
+    cut = {f"node-c->{n}" for n in ("node-a", "node-b", "node-e")}
+    assert set(proxy.disabled) == cut | {f"{n}->node-c" for n in ("node-a", "node-b", "node-e")}
+    assert heal is not None
+    await heal()
+    assert proxy.resets == 1
+    nemesis._timeline.close()
+
+
 def test_stress_options() -> None:
     config = parse(["--stress", "--project", "p1", "--subnet-base", "10.240"])
     assert (config.stress, config.project, config.subnet_base) == (True, "p1", "10.240")
     assert not parse([]).stress
     args = parse_stress([])
     assert (args.runs, args.first_seed, args.duration) == (30, 1, 130.0)
+    assert (args.shape, parse_stress(["--shape", "item-a"]).shape) == ("p", "item-a")
+    assert parse(["--stress", "--stress-shape", "item-a"]).stress_shape == "item-a"
+    assert parse(["--stress"]).stress_shape == "p"
     with pytest.raises(SystemExit):
         parse_stress(["--parallel", "9"])
 

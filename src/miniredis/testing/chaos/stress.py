@@ -1,8 +1,10 @@
 """``python -m miniredis.testing.chaos.stress``: many chaos runs of one fault shape.
 
-The before/after proof for item (p) (an election rolls back acknowledged quorum writes).
-Every run is 3 nodes in quorum mode under ``nemesis.stress_schedule``: link latency with
-jitter, then the primary paused or isolated, repeated. Seeds are consecutive, so the same
+The before/after proofs for item (p) (an election rolls back acknowledged quorum writes)
+and item (a) (a write answered "quorum not reached" is applied). ``--shape p`` (default):
+3 nodes in quorum mode under ``nemesis.stress_schedule``: link latency with jitter, then
+the primary paused or isolated, repeated. ``--shape item-a``: 5 nodes in quorum mode under
+``nemesis.item_a_schedule``: the primary keeps one follower and loses every other link. Seeds are consecutive, so the same
 command on two commits runs the same schedules. Runs go in parallel, each on its own
 networks and container names; use the same ``--parallel`` on both sides of a comparison.
 
@@ -41,6 +43,7 @@ LINEARIZABLE, VIOLATION, ITEM_A = "linearizable", "violation", "item (a) only"
 INCONCLUSIVE, ERROR = "inconclusive", "error"
 OUTCOMES = (LINEARIZABLE, VIOLATION, ITEM_A, INCONCLUSIVE, ERROR)
 REPO = Path(__file__).resolve().parents[4]
+SHAPE_NODES = {"p": 3, "item-a": 5}
 
 
 @dataclass
@@ -117,7 +120,7 @@ async def judge(seed: int, directory: Path, log: Path, budget_s: float) -> Outco
         )  # fmt: skip
         if target.exists():
             recheck = json.loads(target.read_text(encoding="utf-8"))["status"]
-    hit = [e for e in verdict["faults"] if e["event"] == "start" and e["kind"].endswith("-primary")]
+    hit = [e for e in verdict["faults"] if e["event"] == "start" and "-primary" in e["kind"]]
     return Outcome(
         seed,
         classify(checker, len(found), recheck),
@@ -135,6 +138,7 @@ async def one(seed: int, slot: int, args: argparse.Namespace, out: Path) -> Outc
     await python(
         log, "miniredis.testing.chaos", "--stress", "--no-build", "--nemesis", "none",
         "--seed", str(seed), "--duration", str(args.duration), "--budget", str(args.budget),
+        "--stress-shape", args.shape, "--nodes", str(SHAPE_NODES[args.shape]),
         "--out", str(runs), "--project", f"miniredis-stress{slot}", "--subnet-base", f"10.{231 + slot}",
     )  # fmt: skip
     verdicts = sorted(runs.glob("*/verdict.json"))
@@ -155,7 +159,7 @@ async def stress(args: argparse.Namespace, out: Path, version: str) -> int:
         await docker("build", "-q", "-t", IMAGE, str(REPO))
     image = (await docker("image", "inspect", "-f", "{{.Id}}", IMAGE)).strip()
     header = (
-        f"Stress runs, seeds {args.first_seed}-{args.first_seed + args.runs - 1}, {args.duration:.0f} s each, "
+        f"Stress runs ({args.shape} shape, {SHAPE_NODES[args.shape]} nodes), seeds {args.first_seed}-{args.first_seed + args.runs - 1}, {args.duration:.0f} s each, "
         f"{args.parallel} at a time; commit {version}, image {image[7:19]}"
     )
     print(header, flush=True)
@@ -183,8 +187,9 @@ async def stress(args: argparse.Namespace, out: Path, version: str) -> int:
 def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m miniredis.testing.chaos.stress",
-        description="Repeat the item (p) fault shape with consecutive seeds and count the violations.",
+        description="Repeat one fault shape with consecutive seeds and count the violations.",
     )
+    parser.add_argument("--shape", choices=sorted(SHAPE_NODES), default="p", help="item (p) or item (a)")
     parser.add_argument("--runs", type=int, default=30)
     parser.add_argument("--first-seed", type=int, default=1)
     parser.add_argument("--parallel", type=int, default=6, help="clusters at once, at most 8 (default 6)")

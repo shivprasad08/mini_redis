@@ -26,6 +26,8 @@ from miniredis.testing.chaos.toxiproxy import Toxiproxy
 NEMESES = ("kill", "pause", "partition", "isolate-primary", "latency", "restart")
 # Only in stress_schedule(): adding a kind to NEMESES would change every seeded schedule.
 STRESS_KINDS = ("pause-primary", "isolate-primary")
+# Only in item_a_schedule(): the primary keeps a link to one follower, all others refuse.
+ISOLATE_BUT_ONE = "isolate-primary-but-one"
 WARMUP_S = 5.0
 COOLDOWN_S = 10.0
 
@@ -87,6 +89,26 @@ def stress_schedule(seed: int, duration_s: float) -> list[Fault]:
         faults.append(Fault(round(t, 3), round(slow_end, 3), "latency", params=latency))
         faults.append(Fault(round(cut, 3), round(cut_end, 3), kind))
         t = cut_end + rng.uniform(3.0, 5.0)
+
+
+def item_a_schedule(seed: int, duration_s: float) -> list[Fault]:
+    """The fault shape of item (a) (a write answered "quorum not reached" was applied),
+    repeated: after 4-7 s of quiet, the current primary keeps its links to one follower
+    (chosen by the seed) and every other link to or from it refuses connections, for
+    6-9 s. Its writes then reach that follower alone and fail their quorum at once (the
+    other sends are refused, well inside the client's 1 s timeout), until its lease ends;
+    the follower holding those writes has the longest history, so it is elected next.
+    Before Raft log replication the follower applied them on receipt."""
+    rng = random.Random(f"item-a-{seed}")
+    faults: list[Fault] = []
+    t = WARMUP_S
+    while True:
+        t += rng.uniform(4.0, 7.0)
+        end = t + rng.uniform(6.0, 9.0)
+        if end > duration_s - COOLDOWN_S:
+            return faults
+        faults.append(Fault(round(t, 3), round(end, 3), ISOLATE_BUT_ONE, params={"partner": rng.random()}))
+        t = end
 
 
 async def docker(*args: str, check: bool = True) -> str:
@@ -151,12 +173,17 @@ class Nemesis:
         if fault.kind in STRESS_KINDS:
             primary = self.current_primary()
             fault.targets = [primary] if primary else []
+        if fault.kind == ISOLATE_BUT_ONE:
+            primary = self.current_primary()
+            others = sorted(n for n in topo.nodes if n != primary)
+            partner = others[min(int(fault.params["partner"] * len(others)), len(others) - 1)]
+            fault.targets = [primary, partner] if primary else []
         self.log("start", fault)
         if fault.kind == "kill":
             name = topo.container(fault.targets[0])
             await docker("kill", name)
             return lambda: docker("start", name)
-        if not fault.targets and fault.kind in STRESS_KINDS:
+        if not fault.targets and fault.kind in (*STRESS_KINDS, ISOLATE_BUT_ONE):
             return None  # no primary to hit
         if fault.kind in ("pause", "pause-primary"):
             name = topo.container(fault.targets[0])
@@ -170,6 +197,12 @@ class Nemesis:
             for a, b in topo.links():
                 if (a in cut) != (b in cut):
                     await proxy.blackhole(topo.proxy_name(a, b))
+            return proxy.reset
+        if fault.kind == ISOLATE_BUT_ONE:
+            primary, partner = fault.targets
+            for a, b in topo.links():
+                if primary in (a, b) and partner not in (a, b):
+                    await proxy.set_enabled(topo.proxy_name(a, b), False)  # refused, not held
             return proxy.reset
         if fault.kind == "latency":
             attributes = {"latency": fault.params["latency_ms"], "jitter": fault.params["jitter_ms"]}
