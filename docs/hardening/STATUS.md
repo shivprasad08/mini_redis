@@ -226,6 +226,13 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      (`artifacts/stress/20261229-194405`); p 30/30 linearizable, 0 errors
      (`artifacts/stress/20261229-195839`); `never_sent` 30/30 in python:3.11 and in
      python:3.13 containers (1/30 failed on 3.11 before the fix).
+   - PR #30 CI (run 52552487518): `Deliveries.stop()` (membership/quorum.py, from PR #27)
+     spun forever on Python 3.12+ when a delivery had just finished (`gather` over finished
+     tasks completes without yielding, so the done callback that untracks the task never
+     ran). Fixed: it waits only for unfinished tasks, re-cancels, and is bounded
+     (`STOP_TIMEOUT_SECONDS`); idempotent. Other owners checked: none loops over its tracked
+     tasks like this, and their loops end on a closed flag. The silent-voter test no longer
+     assumes the COMMIT is still pending (failed on macos py3.11). See flaky_tests.md.
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
    mark transactions the node already knows).

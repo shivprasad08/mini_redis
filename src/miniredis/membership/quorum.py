@@ -12,12 +12,20 @@ misses a COMMIT learns the configuration through gossip anti-entropy.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import Any, TypeVar
 
 from miniredis.cluster import majority_count
+from miniredis.peer_channel import CLOSE_TIMEOUT_SECONDS
+
+logger = logging.getLogger(__name__)
 
 R = TypeVar("R")
+# A cancelled delivery closes its channel, which waits up to CLOSE_TIMEOUT_SECONDS
+# for gRPC (item (l)); stop() allows that once more.
+STOP_TIMEOUT_SECONDS = 2 * CLOSE_TIMEOUT_SECONDS
+RECANCEL_SECONDS = 0.1
 
 
 def majorities(*voter_sets: Collection[str]) -> Callable[[set[str]], bool]:
@@ -49,13 +57,27 @@ class Deliveries:
         """Deliver in the background only: nobody waits for these replies."""
         self.keep([asyncio.ensure_future(call) for call in calls])
 
-    async def stop(self) -> None:
+    async def stop(self, wait_seconds: float = STOP_TIMEOUT_SECONDS) -> None:
+        """Cancel every delivery, then wait for them, at most *wait_seconds* in all.
+        Idempotent. A cancellation that a task lost (gh-86296) is sent again every
+        ``RECANCEL_SECONDS``; a task still running at the bound is logged and left
+        cancelled, so stop() never hangs on a gRPC call."""
         self._stopping = True
-        while self._tasks:
-            tasks = list(self._tasks)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_seconds
+        while True:
+            # Only tasks not done: a finished task stays in _tasks until its done
+            # callback runs, and gathering only finished tasks completes without
+            # yielding (Python 3.12+), so the loop never let that callback run.
+            tasks = [task for task in self._tasks if not task.done()]
+            remaining = deadline - loop.time()
+            if not tasks or remaining <= 0:
+                break
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.wait(tasks, timeout=min(remaining, RECANCEL_SECONDS))
+        if tasks:
+            logger.warning("%d configuration deliveries still running after %.1f s", len(tasks), wait_seconds)
 
 
 async def until_quorum(
