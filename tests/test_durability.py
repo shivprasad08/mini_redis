@@ -91,11 +91,11 @@ async def test_quorum_ok_means_the_leader_and_a_replica_fsynced_the_write(pclust
 
 
 async def test_single_node_a_read_can_see_a_write_an_os_crash_would_lose(tmp_path: Path) -> None:
-    """Characterization (documented): applied before durable. On a single node (and in
-    async mode) a read may return a write whose fsync has not finished; an OS crash
-    before the fsync loses it. Its writer never got +OK for it."""
+    """Characterization (documented): in async mode the leader applies an entry at its
+    append, before it is durable, so a read may return a write whose fsync has not
+    finished; an OS crash before the fsync loses it. Its writer never got +OK for it."""
     port, grpc_port = _free_ports(2)
-    node = await _single_node(tmp_path, port, grpc_port)
+    node = await _single_node(tmp_path, port, grpc_port, write_mode="async")
     try:
         assert await _cmd(port, "SET", "k", "old") == b"+OK"
         durable = node.ledger.durable_offset
@@ -119,6 +119,25 @@ async def test_single_node_a_read_can_see_a_write_an_os_crash_would_lose(tmp_pat
         assert await _cmd(port, "GET", "k") == b"old", "the write the read saw is gone"
     finally:
         await after_crash.stop()
+
+
+async def test_single_node_quorum_reads_never_see_a_write_before_its_fsync(tmp_path: Path) -> None:
+    """Quorum mode (the default): an entry commits once a majority holds it durably, which on
+    a single node is the leader's own fsync, so no read sees it before then."""
+    port, grpc_port = _free_ports(2)
+    node = await _single_node(tmp_path, port, grpc_port, write_mode="quorum")
+    try:
+        assert await _cmd(port, "SET", "k", "old") == b"+OK"
+        fsync = _gate(node)
+        write = asyncio.ensure_future(_cmd(port, "SET", "k", "new"))
+        await _wait_until(fsync.entered.is_set, 5, "the fsync for SET k new starts")
+        assert await _cmd(port, "GET", "k") == b"old", "not committed before its fsync"
+        assert not write.done()
+        fsync.gate.set()
+        assert await write == b"+OK"
+        assert await _cmd(port, "GET", "k") == b"new"
+    finally:
+        await node.stop()
 
 
 @pytest.mark.parametrize("case", ["committed_first", "never_sent"])

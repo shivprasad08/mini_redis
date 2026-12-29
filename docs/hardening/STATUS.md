@@ -36,7 +36,7 @@ From [docs/chaos/baseline_report.md](../chaos/baseline_report.md), section 3:
 | (b) | Ring election epochs come from the wall clock | **Fixed** in P4 (8746447) |
 | (c) | Unbounded parser buffer | P12 |
 | (d) | README "Three-Node Demonstration" elects node-c | P6 |
-| (e) | Async mode loses acknowledged writes on failover (by design) | P5 (quorum default) |
+| (e) | Async mode loses acknowledged writes on failover (by design) | By design; quorum is the default since P5 |
 | (f) | Quorum throughput ceiling (commit lock) | P9 |
 | (g) | Ricart–Agrawala gather returns `CancelledError` | P12 |
 | (h) | FENCED_SET on a replica returns `+OK` after a partition heals (top severity) | **Fixed** in P4 (5b35c46) |
@@ -147,8 +147,10 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    Item (a): the strict xfail is replaced by a passing test (a refused quorum write is not
    visible on any node, before or after failover); the characterization test stays for
    Bully/Ring.
-   Still to do: quorum
-   default, nightly recheck removed, acceptance runs. Bully and Ring keep the P4 `Replicator` (lab modes).
+   Quorum is the default (config, CLI, example TOML, Compose `WRITE_MODE`, README); on a
+   single node a quorum write commits at the node's own fsync, so no read sees it before
+   it is durable (tested; the read-before-durable characterization now runs in async).
+   Still to do: nightly recheck removed, acceptance runs. Bully and Ring keep the P4 `Replicator` (lab modes).
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
    mark transactions the node already knows).

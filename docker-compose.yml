@@ -44,7 +44,7 @@ services:
       --replica-of node-c:6381
       --peer node-b,node-b:6381,node-b:6380
       --peer node-c,node-c:6381,node-c:6380
-      --write-mode ${WRITE_MODE:-async}
+      --write-mode ${WRITE_MODE:-quorum}
       --mutex-algo ${MUTEX_ALGO:-ricart-agrawala}
       --election-algo ${ELECTION_ALGO:-raft}
       --simulate-latency-ms ${SIMULATE_LATENCY_MS:-0.0}
@@ -82,7 +82,7 @@ services:
       --primary-node-id node-a
       --peer node-a,node-a:6381,node-a:6380
       --peer node-c,node-c:6381,node-c:6380
-      --write-mode ${WRITE_MODE:-async}
+      --write-mode ${WRITE_MODE:-quorum}
       --mutex-algo ${MUTEX_ALGO:-ricart-agrawala}
       --election-algo ${ELECTION_ALGO:-raft}
       --simulate-latency-ms ${SIMULATE_LATENCY_MS:-0.0}
@@ -120,7 +120,7 @@ services:
       --primary-node-id node-a
       --peer node-a,node-a:6381,node-a:6380
       --peer node-b,node-b:6381,node-b:6380
-      --write-mode ${WRITE_MODE:-async}
+      --write-mode ${WRITE_MODE:-quorum}
       --mutex-algo ${MUTEX_ALGO:-ricart-agrawala}
       --election-algo ${ELECTION_ALGO:-raft}
       --simulate-latency-ms ${SIMULATE_LATENCY_MS:-0.0}
@@ -161,7 +161,7 @@ services:
       --seed node-a:6381
       --seed node-b:6381
       --seed node-c:6381
-      --write-mode ${WRITE_MODE:-async}
+      --write-mode ${WRITE_MODE:-quorum}
       --mutex-algo ${MUTEX_ALGO:-ricart-agrawala}
       --election-algo ${ELECTION_ALGO:-raft}
       --data-dir /data

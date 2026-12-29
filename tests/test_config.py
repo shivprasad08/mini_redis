@@ -30,7 +30,7 @@ def test_defaults_match_the_cli_defaults() -> None:
     config = load()
     assert (config.host, config.port, config.grpc_port, config.role) == ("127.0.0.1", 6380, 6381, "primary")
     assert (config.write_mode, config.election_algo, config.mutex_algo) == (
-        "async",
+        "quorum",
         "raft",
         "ricart-agrawala",
     )
@@ -48,10 +48,10 @@ def test_scalar_precedence_cli_over_env_over_toml_over_default(tmp_path: Path) -
 
 
 def test_each_source_only_overrides_the_keys_it_sets(tmp_path: Path) -> None:
-    path = toml(tmp_path, 'write_mode = "quorum"\nport = 7000\n')
+    path = toml(tmp_path, 'write_mode = "async"\nport = 7000\n')
     config = load(["--config", path, "--grpc-port", "7001"], {"MINIREDIS_ELECTION_ALGO": "ring"})
     assert (config.write_mode, config.port, config.grpc_port, config.election_algo) == (
-        "quorum",
+        "async",
         7000,
         7001,
         "ring",

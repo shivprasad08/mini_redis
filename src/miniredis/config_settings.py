@@ -95,7 +95,7 @@ SETTINGS: tuple[Setting, ...] = (
         "write_mode",
         "--write-mode",
         "str",
-        "async",
+        "quorum",
         "Primary write mode: fire-and-forget or quorum",
         choices=("async", "quorum"),
     ),

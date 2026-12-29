@@ -54,7 +54,7 @@ class NodeConfig:
     primary_address: str | None = None
     primary_node_id: str | None = None
     peers: dict[str, PeerEndpoint] = field(default_factory=dict)
-    write_mode: WriteMode = "async"
+    write_mode: WriteMode = "quorum"
     simulate_latency_ms: float = 0.0
     clock_skew_ms: float = 0.0
     mutex_algo: MutexAlgo = "ricart-agrawala"
