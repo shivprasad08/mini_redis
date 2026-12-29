@@ -22,7 +22,13 @@ from miniredis.election.raft_core import (
     VoteRequest,
 )
 from miniredis.election.raft_state import STATE_FILE, RaftStateStore
-from tests.test_leader_recovery import NODE_IDS, LocalCluster, _wait_until, cluster_factory  # noqa: F401
+from tests.test_leader_recovery import (  # noqa: F401
+    NODE_IDS,
+    LocalCluster,
+    _wait_until,
+    assert_one_primary_observed,
+    cluster_factory,
+)
 
 VOTERS = ("a", "b", "c")
 
@@ -215,7 +221,7 @@ async def test_a_raft_cluster_elects_one_leader_that_accepts_writes(raft_cluster
     assert await cluster.command(leader, "SET", "k", "v") == b"+OK"
     for node in NODE_IDS:
         await _wait_until(lambda n=node: cluster.nodes[n].store.get(b"k") == b"v", 5, f"{node} has k")
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster, leader)
     term = cluster.nodes[leader].election.election_epoch
     assert term >= 1 and all(n.election.election_epoch == term for n in cluster.nodes.values())
 
@@ -244,7 +250,7 @@ async def test_a_leader_failure_elects_a_new_leader_in_a_higher_term(raft_cluste
     new = await wait_for_leader(cluster)
     assert new != old and cluster.nodes[new].election.election_epoch > term
     assert await cluster.command(new, "SET", "k", "after") == b"+OK"
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster, new)
 
 
 async def test_an_isolated_follower_does_not_inflate_the_term(raft_cluster) -> None:

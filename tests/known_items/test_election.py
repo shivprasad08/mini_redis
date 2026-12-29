@@ -25,6 +25,7 @@ from tests.test_leader_recovery import (
     _bootstrap,
     _free_ports,
     _wait_until,
+    assert_one_primary_observed,
     leader_write,
     steer_election,
 )
@@ -266,7 +267,7 @@ async def test_p_a_quorum_acknowledged_write_survives_an_election(cluster_factor
             break
         await asyncio.sleep(0.1)
     assert values == [b"new"] * len(running)
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 async def test_p_characterize_a_stale_node_wins_and_rolls_back_the_write(cluster_factory) -> None:

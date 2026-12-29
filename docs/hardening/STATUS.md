@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-29, on `feat/raft-log-replication` (from `main` at 9ba1d51).
+Last updated: 2026-12-29, on `test/primaries-sampler-race` (from `main` at 32938c4).
 
 ## Phases
 
@@ -13,7 +13,7 @@ Last updated: 2026-12-29, on `feat/raft-log-replication` (from `main` at 9ba1d51
 | P2 | Refactor for change, no behavior change (command registry, `WritePath`, one config system) | Done (PR #1) |
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
 | P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
-| P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | In progress (`feat/raft-log-replication`) |
+| P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Done (PR #28, merged 2026-12-29) |
 | P6 | Reads and docs: linearizable reads from replicas, redirects, README startup commands (d) | Planned |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
 | P8 | Not defined yet | — |
@@ -197,6 +197,10 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    main 174-240 ops/s in the same session, and main itself gave 411 ops/s at 50 clients in
    an earlier run, so run-to-run noise exceeds any difference. The script assumes node-a
    leads, which Raft does not guarantee: in-memory runs often time out (on main too).
+   After the merge: CI run 52517185381 (macos-latest / py3.12) failed
+   `test_a_leader_failure_elects_a_new_leader_in_a_higher_term` on the primaries sampler's
+   observation race (the gate opens only after the NOOP); fixed test-only on
+   `test/primaries-sampler-race` (`assert_one_primary_observed`, see flaky_tests.md).
    Bully and Ring keep the P4 `Replicator` (lab modes).
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
