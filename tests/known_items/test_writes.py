@@ -18,7 +18,8 @@ from miniredis.protocol import Command
 from miniredis.pubsub import PubSub
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer, Replicator
+from miniredis.replication.replica_servicer import ReplicaServicer
+from miniredis.replication.replicator import Replicator
 from miniredis.storage import Store
 from miniredis.testing.history import HistoryRecorder, RecordingClient
 from miniredis.testing.linearizability import Operation, check, load_jsonl

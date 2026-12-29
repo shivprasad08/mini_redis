@@ -13,7 +13,8 @@ from miniredis.health.proto import health_pb2, health_pb2_grpc
 from miniredis.logical_clock import LamportClock
 from miniredis.pubsub import PubSub
 from miniredis.replication.proto import replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer, Replicator
+from miniredis.replication.replica_servicer import ReplicaServicer
+from miniredis.replication.replicator import Replicator
 from miniredis.storage import Store
 from miniredis.timeline import merge_events, parse_lamport_events
 

@@ -26,7 +26,8 @@ from miniredis.health.proto import health_pb2_grpc
 from miniredis.protocol import encode_array, encode_bulk_string
 from miniredis.pubsub import PubSub
 from miniredis.replication.proto import replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer, Replicator
+from miniredis.replication.replica_servicer import ReplicaServicer
+from miniredis.replication.replicator import Replicator
 from miniredis.server import run_server
 from miniredis.storage import Store
 

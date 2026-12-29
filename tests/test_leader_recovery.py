@@ -38,7 +38,8 @@ from miniredis.protocol import Command
 from miniredis.pubsub import PubSub
 from miniredis.replication.progress import EMPTY_HISTORY_DIGEST, ReplicationProgress
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer, Replicator
+from miniredis.replication.replica_servicer import ReplicaServicer
+from miniredis.replication.replicator import Replicator
 from miniredis.replication.sync import sync_state_from_primary
 from miniredis.storage import Store
 

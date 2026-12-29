@@ -20,7 +20,7 @@ from miniredis.election.raft_state import STATE_FILE
 from miniredis.replication.adoption import Leadership, adoption_refusal
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2
-from miniredis.replication.replicator import ReplicaServicer
+from miniredis.replication.replica_servicer import ReplicaServicer
 from miniredis.storage import Store
 from tests.test_leader_recovery import (  # noqa: F401
     NODE_IDS,

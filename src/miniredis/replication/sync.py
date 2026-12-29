@@ -21,7 +21,8 @@ from miniredis.peer_channel import close_peer_channels, open_peer_channel
 from miniredis.replication.adoption import Leadership, adoption_refusal
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer, _describe_error
+from miniredis.replication.replica_servicer import ReplicaServicer
+from miniredis.replication.replicator import _describe_error
 from miniredis.storage import Store
 
 logger = logging.getLogger("miniredis.replication.replicator")  # same logger name as before the move

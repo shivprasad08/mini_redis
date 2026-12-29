@@ -22,7 +22,7 @@ from miniredis.protocol import encode_array, encode_bulk_string
 from miniredis.pubsub import PubSub
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer
+from miniredis.replication.replica_servicer import ReplicaServicer
 from miniredis.server import run_server
 from miniredis.storage import Store
 from tests.conftest import free_topology
