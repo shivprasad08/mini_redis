@@ -86,10 +86,10 @@ written before it started.
 Read-before-durable window: a write is applied as soon as its record is written,
 before the fsync returns; only its acknowledgement waits. A read can therefore see a
 write that is not durable yet, and an OS crash or power loss before the fsync loses
-it (its writer never got an acknowledgement). Under quorum writes the leader appends
-only after a majority of replicas acknowledged, each after its own fsync, so what a
-read sees there survives a leader crash. On a single node, and in async mode (which
-does not wait for replicas), a crash in the window loses a write a reader saw.
+it (its writer never got an acknowledgement). Under quorum writes (the Raft log) an
+entry is applied only once committed: a majority, each node counting its copy after its
+own fsync (on a single node, its own fsync), so what a read sees survives a crash. In
+async mode (applied at the leader's append) a crash in the window loses a write a reader saw.
 
 Failure handling
 ────────────────
