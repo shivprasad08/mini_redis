@@ -189,6 +189,8 @@ def _settled(cluster: LocalCluster) -> str | None:
     leaders = cluster.primaries()
     if len(leaders) != 1 or not all(cluster.follows(n, leaders[0]) for n in cluster.nodes if n != leaders[0]):
         return None
+    if not cluster.nodes[leaders[0]].dispatcher.writes_enabled:
+        return None  # the Raft log (P5): a new leader serves writes once its NOOP is applied
     return leaders[0]
 
 

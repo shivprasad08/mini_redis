@@ -126,9 +126,9 @@ async def sync_state_from_primary(
     watermarks = {key.encode("utf-8"): token for key, token in resp.fencing_watermarks.items()}
     record = None
     if ledger is not None:
-        # Write-ahead checkpoint: the persisted log must describe the state we
-        # are about to install, and continue the leader's chain (adopt).
+        # Write-ahead checkpoint (it continues the leader's chain); it replaces a Raft log's uncommitted tail.
         try:
+            ledger.append_truncate(ledger.committed)
             record = ledger.append_checkpoint(
                 epoch=resp.epoch,
                 seq=resp.sequence,
@@ -388,6 +388,7 @@ async def _merkle_repair(
             record = None
             if ledger is not None:
                 try:
+                    ledger.append_truncate(ledger.committed)  # Raft: the repair replaces the uncommitted tail
                     record = ledger.append_repair(
                         epoch=begin.epoch,
                         seq=begin.sequence,

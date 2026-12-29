@@ -204,7 +204,7 @@ async def test_a_quorum_acknowledged_write_survives_the_leaders_failure(raft_clu
     behind, ahead = (n for n in NODE_IDS if n != leader)
     assert await cluster.command(leader, "SET", "k", "old") == b"+OK"
     await _wait_until(lambda: cluster.nodes[behind].store.get(b"k") == b"old", 5, "old everywhere")
-    cluster.faults.block(leader, behind, {"ReplicateWrite"})
+    cluster.faults.block(leader, behind, {"ReplicateWrite", "AppendEntries"})
     assert await cluster.command(leader, "SET", "k", "new") == b"+OK"  # leader + ahead
     await cluster.stop(leader)
     await cluster.nodes[behind].election.start_election()  # it tries first; ahead refuses it

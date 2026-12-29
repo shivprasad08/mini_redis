@@ -65,6 +65,8 @@ class ReplicaServicer(
         """Reset servicer epoch and sequence after catching up state."""
         self._current_epoch = epoch
         self._applied_sequence = sequence
+        if self._node_log is not None:  # Raft (P5): the log restarts after the installed state
+            self._node_log.reset((epoch, sequence))
 
     def _fence_epoch(self) -> int:
         """Highest leadership epoch this node has accepted.

@@ -35,6 +35,8 @@ from miniredis.cluster import WriteAdmissionGate
 from miniredis.fail_stop import HALTED
 from miniredis.ledger import LedgerRecord, LedgerWriteError
 from miniredis.protocol import encode_error
+from miniredis.replication.log_replicator import LogReplicator, OutcomeUnknown
+from miniredis.replication.node_log import Dropped, Write
 
 if TYPE_CHECKING:
     from miniredis.replication.replicator import Replicator
@@ -75,6 +77,22 @@ class WriteRejected(Exception):
 
 def quorum_not_reached() -> bytes:
     return encode_error("ERR quorum not reached, write not applied")
+
+
+def outcome_unknown(reason: object) -> bytes:
+    """A write that may still be committed (P5): never "not applied", never retried."""
+    return encode_error(f"ERR write outcome unknown ({reason})")
+
+
+def _as_write(intent: WriteIntent) -> Write:
+    return Write(
+        intent.op,
+        intent.key,
+        intent.value,
+        intent.ttl_seconds,
+        intent.expiry_deadline_ms,
+        intent.fencing_token,
+    )
 
 
 class WritePath:
@@ -178,6 +196,8 @@ class WritePath:
             if isinstance(planned, bytes):
                 return planned
             intent = planned
+            if isinstance(self._replicator, LogReplicator):
+                return await self._commit_logged(self._replicator, intent, apply, quorum_failed)
             if self._replicator is not None:
                 # Decided before the store changes, so a failed quorum leaves
                 # the store unchanged and needs no rollback.
@@ -219,21 +239,63 @@ class WritePath:
             refusal = self.refusal()
             if refusal is not None:
                 raise uncertain(refusal.decode(errors="replace").strip("-\r\n"))
-            if self._replicator is not None:
-                await self._replicator.propagate(intent.op, intent.key, intent.value)
-            try:
-                record = self.log(intent)
-            except LedgerWriteError as exc:
-                raise uncertain(f"commit not persisted: {exc}") from None
-            result = apply()
-            self.record_progress(record, intent)
-            after_progress()
+            if isinstance(self._replicator, LogReplicator):
+                log = self._replicator
+
+                def apply_logged(_entry: object) -> T:
+                    result = apply()
+                    after_progress()
+                    return result
+
+                try:
+                    _, future, record = log.propose(_as_write(intent), apply_logged)
+                except LedgerWriteError as exc:
+                    raise uncertain(f"commit not persisted: {exc}") from None
+                try:
+                    result: T = await log.outcome(future, log.write_timeout_s)
+                except (OutcomeUnknown, Dropped) as exc:
+                    raise uncertain(f"commit outcome unknown: {exc}") from None
+            else:
+                if self._replicator is not None:
+                    await self._replicator.propagate(intent.op, intent.key, intent.value)
+                try:
+                    record = self.log(intent)
+                except LedgerWriteError as exc:
+                    raise uncertain(f"commit not persisted: {exc}") from None
+                result = apply()
+                self.record_progress(record, intent)
+                after_progress()
         if record is not None and self._ledger is not None:
             try:
                 await self._ledger.wait_durable(record)
             except LedgerWriteError as exc:
                 raise uncertain(f"commit applied but not durable: {exc}") from None
         return result
+
+    async def _commit_logged(
+        self,
+        log: LogReplicator,
+        intent: WriteIntent,
+        apply: Callable[[WriteIntent], Applied],
+        quorum_failed: Callable[[], bytes],
+    ) -> bytes:
+        """Raft (P5), under the commit lock: append, then reply once the entry is
+        committed and applied. A write that missed its deadline is "not applied"
+        only if it never left this node (it is dropped first); else its outcome
+        is unknown."""
+        try:
+            entry, future, record = log.propose(_as_write(intent), lambda _entry: apply(intent))
+        except LedgerWriteError as exc:
+            return encode_error(f"ERR write not persisted: {exc}")
+        try:
+            applied: Applied = await log.outcome(future, log.write_timeout_s)
+        except WriteRejected as exc:
+            return exc.reply
+        except (OutcomeUnknown, Dropped) as exc:
+            if isinstance(exc, Dropped) or log.drop_unsent(entry.position):
+                return quorum_failed()
+            return outcome_unknown(exc)
+        return await self.acknowledge(record, applied.reply)  # and the leader's own copy is durable
 
     # ── steps ───────────────────────────────────────────────────────
 

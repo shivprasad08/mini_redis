@@ -228,7 +228,7 @@ async def _stale_node_b_campaigns_under_raft(cluster, stop_leader: bool) -> None
         await steer_election(cluster, "node-c")
         require(await leader_write(cluster, "node-c", "SET", "k", "old") == b"+OK", "SET k old refused")
         await confirm_replication(cluster, "node-c", ("node-a", "node-b"), timeout=10)
-        cluster.faults.block("node-c", "node-b", {"ReplicateWrite"})
+        cluster.faults.block("node-c", "node-b", {"ReplicateWrite", "AppendEntries"})
         reply = await leader_write(cluster, "node-c", "SET", "k", "new")
         require(reply == b"+OK", f"SET k new (quorum: node-c + node-a) got {reply!r}")
     if stop_leader:

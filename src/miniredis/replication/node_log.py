@@ -152,7 +152,7 @@ class NodeLog:
 
     def reset(self, base: Position) -> None:
         """A snapshot taken at *base* was installed."""
-        self.abandon(Dropped(base))
+        self.abandon(OutcomeUnknown(f"a snapshot at {base} replaced the log"))
         self.log.reset(base)
 
     # ── the state machine ────────────────────────────────────────────
@@ -255,6 +255,11 @@ class NodeLog:
         )
 
 
+class OutcomeUnknown(Exception):
+    """The write was not committed within the deadline, or its leader stepped down;
+    it may still be committed later."""
+
+
 class Dropped(Exception):
     """The leader dropped this entry before sending it anywhere: it is not applied."""
 
@@ -263,4 +268,4 @@ class Dropped(Exception):
         self.position = position
 
 
-__all__ = ["ORIGIN", "Dropped", "NodeLog", "Write", "entry_from_record"]
+__all__ = ["ORIGIN", "Dropped", "NodeLog", "OutcomeUnknown", "Write", "entry_from_record"]

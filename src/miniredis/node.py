@@ -46,7 +46,6 @@ from miniredis.election.ring import RingElection
 from miniredis.health.heartbeat import FailureDetector, HealthServicer
 from miniredis.health.proto import health_pb2_grpc
 from miniredis.ledger import WriteLedger
-from miniredis.ledger_replay import replay
 from miniredis.links import LinkGuard, LinkManager
 from miniredis.logical_clock import LamportClock, set_lamport_event_logging
 from miniredis.membership.config import ConfigMember, VoterConfig, load_config
@@ -57,6 +56,7 @@ from miniredis.mutex import CentralizedLockManager, MutexServicer, RicartAgrawal
 from miniredis.mutex.proto import mutex_pb2_grpc
 from miniredis.pubsub import PubSub
 from miniredis.replication.adoption import Leadership
+from miniredis.replication.log_wiring import attach_node_log, recover
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2_grpc
 from miniredis.replication.replica_servicer import ReplicaServicer
@@ -278,7 +278,7 @@ class MiniRedisNode:
         )
         self.dispatcher.set_txn_manager(self.txn)
         self.dispatcher.set_repair(self.merkle_report, self.repair_now, config.enable_debug_commands)
-        self.replica_servicer.attach_txn_manager(self.txn)
+        attach_node_log(self)  # and the transaction manager
         self.dispatcher.set_status_provider(self._role_status)
 
         reconciler_cls = RaftReconciler if self.raft else LeadershipReconciler
@@ -609,8 +609,7 @@ class MiniRedisNode:
         if self.ledger is not None:
             # Recover before serving anything: peers and clients must only ever
             # see the replayed state. Corruption raises and aborts the start.
-            epoch, seq = replay(records := self.ledger.open(), self.store, self.progress)
-            self.txn.restore(records)  # prepared transactions keep their keys locked
+            epoch, seq = recover(self, records := self.ledger.open())  # store, txn table and Raft log
             self.replica_servicer.reset_state(epoch, seq)
             await self.ledger.start()
             if isinstance(self.election, RaftElection):  # terms count up from the stored epochs

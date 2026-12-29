@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from miniredis.replication import replicator as replicator_module
+from miniredis.replication.log_replicator import LogReplicator
 
 
 class KnownItemSetupError(Exception):
@@ -52,6 +53,9 @@ async def confirm_replication(cluster: Any, primary: str, replicas: tuple[str, .
     """
     replicator = cluster.nodes[primary].dispatcher.replicator
     require(replicator is not None, f"{primary} has no replicator: it is not primary")
+    if isinstance(replicator, LogReplicator):
+        await _confirm_log_replication(cluster, primary, replicator, replicas, timeout)
+        return
     node_of = {f"127.0.0.1:{port}": nid for nid, port in cluster.grpc.items()}
     outcomes: dict[bytes, dict[str, str]] = {}
 
@@ -92,4 +96,29 @@ async def confirm_replication(cluster: Any, primary: str, replicas: tuple[str, .
     raise KnownItemSetupError(
         f"{', '.join(not_ready)} did not acknowledge a write replicated by {primary} within "
         f"{timeout}s ({attempt} probes; last outcomes {last or 'none'})"
+    )
+
+
+async def _confirm_log_replication(
+    cluster: Any, primary: str, replicator: LogReplicator, replicas: tuple[str, ...], timeout: float
+) -> None:
+    """The Raft log form: a probe the primary committed, held by every replica (their
+    AppendEntries acknowledgements, as the leader counts them)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    attempt = 0
+    while loop.time() < deadline:
+        attempt += 1
+        reply = await cluster.command(primary, "SET", PROBE_KEY, f"probe-{attempt}")
+        position = replicator.node_log.last()
+        settle = min(deadline, loop.time() + 2.0)
+        while loop.time() < settle and any(replicator.match_of(r) < position for r in replicas):
+            await asyncio.sleep(0.02)
+        if reply == b"+OK" and all(replicator.match_of(r) >= position for r in replicas):
+            return
+        await asyncio.sleep(0.1)
+    not_ready = [r for r in replicas if replicator.match_of(r) < replicator.node_log.last()]
+    raise KnownItemSetupError(
+        f"{', '.join(not_ready)} did not acknowledge a write replicated by {primary} within "
+        f"{timeout}s ({attempt} probes)"
     )

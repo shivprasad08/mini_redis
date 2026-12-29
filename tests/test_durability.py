@@ -123,13 +123,18 @@ async def test_a_failed_fsync_halts_the_leader_until_a_restart(pcluster) -> None
     cluster = await pcluster(write_mode="quorum")
     assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
     leader = cluster.nodes["node-a"]
+    commit = leader.ledger._commit  # the Raft log's commit record is not waited for: let it settle
+    await _wait_until(lambda: commit.durable == commit.written, 5, "every record so far is fsynced")
     records, durable = leader.ledger.record_count, leader.ledger.durable_offset
     fsync = _gate(leader)
     fsync.error = OSError(5, "I/O error")
     fsync.gate.set()
 
     reply = await cluster.command("node-a", "SET", "lost", "x")
-    assert reply.startswith(b"-ERR write applied but not durable"), reply
+    # Raft log (P5): the leader halts and steps down while the entry may be on its
+    # followers, so the outcome is unknown; if it was committed first, only the
+    # leader's own copy failed.
+    assert reply.startswith((b"-ERR write outcome unknown", b"-ERR write applied but not durable")), reply
     assert (await cluster.command("node-a", "GET", "before")).startswith(HALTED), "reads are refused"
     assert (await cluster.command("node-a", "SET", "after", "y")).startswith(HALTED), "writes are refused"
     assert leader.election.role == "replica", "the leader stepped down"
@@ -159,6 +164,9 @@ async def test_a_failed_fsync_halts_the_leader_until_a_restart(pcluster) -> None
         "node-a rejoins as a replica of the new leader",
     )
     assert restarted.election.role == "replica"
-    assert [restarted.store.get(k) for k in (b"before", b"lost", b"after")] == [b"1", b"x", b"y"], (
-        "caught up from the leader, including the write its own failed fsync left uncertain"
+    assert [restarted.store.get(k) for k in (b"before", b"after")] == [b"1", b"y"], (
+        "caught up from the leader"
     )
+    # The write its own failed fsync left uncertain: committed by the new leader if it
+    # reached a follower first, else gone; node-a agrees with the leader either way.
+    assert restarted.store.get(b"lost") == cluster.nodes[other_leader() or "node-b"].store.get(b"lost")

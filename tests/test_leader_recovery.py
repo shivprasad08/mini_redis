@@ -562,6 +562,7 @@ async def steer_election(
         await _wait_until(
             lambda: (
                 cluster.primaries() == [winner]
+                and cluster.nodes[winner].dispatcher.writes_enabled  # Raft log: its NOOP is applied
                 and all(
                     cluster.follows(n, winner) and _synced_epoch(cluster, n, winner)
                     for n in (followers if followers is not None else cluster.nodes)
@@ -834,13 +835,15 @@ async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
     assert (await cluster.command("node-a", "SET", "after", "conflict")).startswith(b"-ERR")
     assert await cluster.command("node-c", "GET", "after") == b"failover"
 
-    # Replication resumes to the rejoined node.
+    # Replication resumes to the rejoined node. Under the Raft log the term's NOOP is
+    # its entry 1, so the two writes of this term are entries 2 and 3.
+    writes = 3 if (election_algo, write_mode) == ("raft", "quorum") else 2
     assert await leader_write(cluster, "node-c", "SET", "resumed", "yes") == b"+OK"
     await _wait_until(
         lambda: (
             cluster.in_sync("node-a", "node-c")
             and cluster.in_sync("node-b", "node-c")
-            and cluster.nodes["node-c"].progress.snapshot().last_applied_sequence == 2
+            and cluster.nodes["node-c"].progress.snapshot().last_applied_sequence == writes
         ),
         timeout=10,
         message="replication resumes to every replica",
@@ -853,7 +856,7 @@ async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
     for node_id in ("node-a", "node-b"):
         assert report[node_id]["status"] == "IN_SYNC", report[node_id]
         assert report[node_id]["epoch"] == failover_epoch
-        assert report[node_id]["last_applied_sequence"] == 2
+        assert report[node_id]["last_applied_sequence"] == writes
         assert report[node_id]["history_digest"] == leader_digest
     assert cluster.max_concurrent_primaries == 1
 

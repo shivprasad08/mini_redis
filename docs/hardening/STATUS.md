@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-27, on `test/election-bound-setup` (from `main` at 9ba1d51).
+Last updated: 2026-12-29, on `feat/raft-log-replication` (from `main` at 9ba1d51).
 
 ## Phases
 
@@ -13,7 +13,7 @@ Last updated: 2026-12-27, on `test/election-bound-setup` (from `main` at 9ba1d51
 | P2 | Refactor for change, no behavior change (command registry, `WritePath`, one config system) | Done (PR #1) |
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
 | P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
-| P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Planned |
+| P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | In progress (`feat/raft-log-replication`) |
 | P6 | Reads and docs: linearizable reads from replicas, redirects, README startup commands (d) | Planned |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
 | P8 | Not defined yet | — |
@@ -113,8 +113,19 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    derived bound 3 * (T_min + T_max) + 1.5 s (15 s) instead of 10 s. The steering-timeout
    row stays open: in six python:3.11 full suites at once (all 1820 passed) the slowest of
    126 setups took 2.95 s, so the earlier 10 s timeouts were a stall, not a slow election.
-6. P5: Raft log replication (items (a), (j); quorum as the safe default). Plan posted,
-   waiting for approval.
+6. P5: Raft log replication (items (a), (j); quorum as the safe default). Plan approved
+   2026-12-27; on `feat/raft-log-replication`. Done so far: the setup bound (5); an item (a)
+   stress shape, baseline on main 27 of 30 seeds item (a), 0 violations; replicator.py
+   split; ledger version 2 records; the pure log and its simulator (1,000 seeds, 0
+   violations; Figure 8, apply-before-commit, no-consistency-check and vote-on-applied
+   mutations caught); AppendEntries and the follower side; the leader side for quorum
+   mode (`LogReplicator`: per-follower senders, commit on a voter majority of the current
+   term, NOOP before the write gate opens, voting on the last log entry, "not applied" only
+   for an entry never transmitted, else `-ERR write outcome unknown (...)`).
+   Still to do: async mode on the log (option A), 2PC and item (j), replies in the
+   checker, smart client, gateway (504) and test helpers, goldens (ask first), Raft never
+   sending ReplicateWrite, quorum default, nightly recheck removed, acceptance runs.
+   Bully and Ring keep the P4 `Replicator` (lab modes).
 
 ## Ledger fsync off the event loop: behaviour
 

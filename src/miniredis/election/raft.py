@@ -36,12 +36,12 @@ from miniredis.election.raft_core import (
     VoteReply,
     VoteRequest,
 )
+from miniredis.election.raft_leader import last_log_position, start_replicating
 from miniredis.election.raft_rpc import RaftServicer, send_heartbeat, send_vote_request
 from miniredis.election.raft_state import RaftStateStore
 from miniredis.health.heartbeat import FailureDetector, stop_watchers
 from miniredis.logical_clock import LamportClock
 from miniredis.peer_channel import cancel_in_flight, close_peer_channels, dropped_closes, open_peer_channel
-from miniredis.replication.replicator import Replicator
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,7 @@ NOT_PRIMARY = "node is not primary"
 
 
 class RaftElection(LeadershipMixin):
+    node_log: Any = None  # NodeLog: replicate through the Raft log (P5, raft_leader.py)
     """Raft election for one node, with the same interface as BullyElection."""
 
     algorithm = "raft"
@@ -109,7 +110,7 @@ class RaftElection(LeadershipMixin):
             voted_for=voted_for,
             rng=rng,
             persist=self._store.save,
-            log_position=progress.log_position if progress is not None else (lambda: (0, 0)),
+            log_position=lambda: last_log_position(self),
         )
         self._leader_addresses: dict[str, str] = {}
         self._followed: str | None = None
@@ -405,37 +406,9 @@ class RaftElection(LeadershipMixin):
         logger.info("Node %s elected leader for term %s", self._node_id, term)
         self._followed = self._node_id
         self._role = "primary"
-        # The log position this term continues: replicas check it on write 1.
-        prev = self._progress.log_position() if self._progress is not None else (0, 0)
-        if self._progress is not None:
-            self._progress.update_role_and_epoch("primary", term)
         if self._lock_manager is not None and hasattr(self._lock_manager, "set_role"):
             self._lock_manager.set_role("primary")
-        targets, voters, to_node = self.replica_targets_for_promotion()
-        targets += [t for t in self._extra_replica_targets if t not in targets]
-        voters |= set(self._extra_replica_targets)
-        self._dispatcher.set_replicator(
-            Replicator(
-                targets,
-                total_cluster_size=self._total_cluster_size,
-                write_mode=self._write_mode,
-                simulate_latency_ms=self._simulate_latency_ms,
-                write_gate=self._write_gate,
-                rpc_filter=self._rpc_filter,
-                epoch=term,
-                node_id=self._node_id,
-                lamport_clock=self._lamport_clock,
-                progress=self._progress,
-                target_to_node_id=to_node,
-                on_higher_epoch=self.observe_higher_epoch,
-                links=self._links,
-                voter_targets=voters,
-                prev_position=prev,
-            )
-            if targets
-            else None
-        )
-        self._dispatcher.set_writes_enabled(True)  # the gate still checks the lease
+        start_replicating(self, term)
         self._start_heartbeats()
 
     def _follow(self, leader_id: str | None) -> None:
