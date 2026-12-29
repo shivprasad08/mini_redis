@@ -26,6 +26,7 @@ from miniredis.replication.replica_servicer import ReplicaServicer
 from miniredis.server import run_server
 from miniredis.storage import Store
 from tests.conftest import free_topology
+from tests.test_leader_recovery import start_with_port_retry
 
 
 @dataclass
@@ -33,14 +34,15 @@ class _ComparisonNode:
     node_id: str
     election: BullyElection | RingElection
     grpc_server: grpc.aio.Server
-    tcp_server: asyncio.AbstractServer
+    tcp_server: asyncio.AbstractServer | None
 
     async def stop(self) -> None:
         if self.election.dispatcher.replicator is not None:
             await self.election.dispatcher.replicator.aclose()
         await self.election.aclose()
-        self.tcp_server.close()
-        await self.tcp_server.wait_closed()
+        if self.tcp_server is not None:
+            self.tcp_server.close()
+            await self.tcp_server.wait_closed()
         await self.grpc_server.stop(grace=0)
 
 
@@ -93,23 +95,40 @@ async def _start_cluster_node(
         ReplicaServicer(store, node_id=node_id, lamport_clock=lamport, progress=progress),
         grpc_server,
     )
-    grpc_server.add_insecure_port(grpc_addr)
-    await grpc_server.start()
+    node = _ComparisonNode(node_id=node_id, election=election, grpc_server=grpc_server, tcp_server=None)
+    try:  # a failed bind (a port taken since it was picked) leaves nothing behind
+        grpc_server.add_insecure_port(grpc_addr)
+        await grpc_server.start()
+        host, port_str = tcp_addr.split(":")
+        node.tcp_server = await run_server(
+            host=host,
+            port=int(port_str),
+            handler=dispatcher.handle_command,
+            on_disconnect=dispatcher.handle_disconnect,
+        )
+    except BaseException:
+        await node.stop()
+        raise
+    return node
 
-    host, port_str = tcp_addr.split(":")
-    tcp_server = await run_server(
-        host=host,
-        port=int(port_str),
-        handler=dispatcher.handle_command,
-        on_disconnect=dispatcher.handle_disconnect,
-    )
 
-    return _ComparisonNode(
-        node_id=node_id,
-        election=election,
-        grpc_server=grpc_server,
-        tcp_server=tcp_server,
-    )
+async def _start_two(algo: str, fixed: dict[str, tuple[str, str]]) -> dict[str, _ComparisonNode]:
+    """node1 and node2 of a 3-node topology (node3 stays offline), on fresh ports; after a
+    bind conflict both are stopped and started again on new ports."""
+
+    async def setup() -> dict[str, _ComparisonNode]:
+        addrs = free_topology(fixed)
+        nodes: dict[str, _ComparisonNode] = {}
+        try:
+            for nid in ["node1", "node2"]:
+                nodes[nid] = await _start_cluster_node(algo, nid, addrs, total_cluster_size=3)
+        except BaseException:
+            for node in nodes.values():
+                await node.stop()
+            raise
+        return nodes
+
+    return await start_with_port_retry(setup)
 
 
 @pytest.mark.asyncio
@@ -123,20 +142,16 @@ async def test_compare_bully_and_ring_election_metrics():
     - Compare message counts and metrics.
     """
     # ── 1. Bully Election Run ──
-    bully_addrs = free_topology(
+    bully_metrics: ElectionMetrics | None = None
+    bully_nodes = await _start_two(
+        "bully",
         {
             "node1": ("127.0.0.1:41301", "127.0.0.1:41302"),
             "node2": ("127.0.0.1:41303", "127.0.0.1:41304"),
             "node3": ("127.0.0.1:41305", "127.0.0.1:41306"),
-        }
+        },
     )
-    bully_nodes: dict[str, _ComparisonNode] = {}
-    bully_metrics: ElectionMetrics | None = None
     try:
-        # Start node1 and node2 (node3 remains offline)
-        for nid in ["node1", "node2"]:
-            bully_nodes[nid] = await _start_cluster_node("bully", nid, bully_addrs, total_cluster_size=3)
-
         # Trigger election from node1
         await bully_nodes["node1"].election.start_election()
 
@@ -151,20 +166,16 @@ async def test_compare_bully_and_ring_election_metrics():
             await n.stop()
 
     # ── 2. Ring Election Run ──
-    ring_addrs = free_topology(
+    ring_metrics: ElectionMetrics | None = None
+    ring_nodes = await _start_two(
+        "ring",
         {
             "node1": ("127.0.0.1:41401", "127.0.0.1:41402"),
             "node2": ("127.0.0.1:41403", "127.0.0.1:41404"),
             "node3": ("127.0.0.1:41405", "127.0.0.1:41406"),
-        }
+        },
     )
-    ring_nodes: dict[str, _ComparisonNode] = {}
-    ring_metrics: ElectionMetrics | None = None
     try:
-        # Start node1 and node2 (node3 remains offline)
-        for nid in ["node1", "node2"]:
-            ring_nodes[nid] = await _start_cluster_node("ring", nid, ring_addrs, total_cluster_size=3)
-
         # Trigger election from node1
         await ring_nodes["node1"].election.start_election()
 

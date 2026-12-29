@@ -22,8 +22,10 @@ import re
 import shutil
 import socket
 import sys
-from collections.abc import Callable, Collection
+import time
+from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
+from typing import TypeVar
 
 import grpc
 import pytest
@@ -274,6 +276,7 @@ def _free_ports(count: int, exclude: Collection[int] = ()) -> list[int]:
 # outgoing connection's ephemeral port) can take one in between. Starting a node retries
 # with fresh ports when that happens.
 PORT_ATTEMPTS = 4
+_T = TypeVar("_T")
 _ADDR_IN_USE = {errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", errno.EADDRINUSE)}
 
 
@@ -282,6 +285,21 @@ def _is_port_conflict(exc: BaseException) -> bool:
         return True
     # grpc.aio reports a failed bind as RuntimeError("Failed to bind to address ...").
     return isinstance(exc, RuntimeError) and "Failed to bind" in str(exc)
+
+
+async def start_with_port_retry(setup: Callable[[], Awaitable[_T]]) -> _T:
+    """Run *setup* again after a bind conflict, up to PORT_ATTEMPTS times. For harnesses
+    that wire nodes by hand (LocalCluster.start has its own retry): *setup* picks fresh
+    ports itself on every call (``_free_ports``) and stops whatever it started before it
+    raises, so a retry starts clean."""
+    for attempt in range(1, PORT_ATTEMPTS + 1):
+        try:
+            return await setup()
+        except Exception as exc:
+            if attempt == PORT_ATTEMPTS or not _is_port_conflict(exc):
+                raise
+            logging.getLogger(__name__).warning("bind conflict on attempt %s, new ports: %r", attempt, exc)
+    raise AssertionError("unreachable")
 
 
 class FaultInjector:
@@ -587,9 +605,19 @@ NOT_PRIMARY = b"-ERR node is not primary"
 RESTEER_LIMIT = 3  # more than this in one test is leadership churn: fail, do not retry
 
 
+def _lease(core: object) -> str:
+    deadline = getattr(core, "lease_deadline", None)
+    if deadline is None:
+        return "n/a"  # Bully/Ring: no lease
+    left = deadline - time.monotonic()  # RaftElection's clock
+    if getattr(core, "role", None) != "leader":
+        return "none (not leader)"
+    return f"valid {left:.2f}s left" if left > 0 else f"expired {-left:.2f}s ago"
+
+
 def election_state(cluster: LocalCluster) -> str:
-    """Each running node's term, role, vote, last log position, applied position and
-    whether it serves writes: what a timed-out election wait needs to be diagnosed."""
+    """Each running node's term, role, vote, lease, log positions and whether it serves
+    writes: what a timed-out wait (election, or one inside a test) needs to be diagnosed."""
     lines = []
     for node_id, node in sorted(cluster.nodes.items()):
         election = node.election
@@ -598,7 +626,9 @@ def election_state(cluster: LocalCluster) -> str:
         lines.append(
             f"  {node_id}: term={getattr(core, 'term', election.election_epoch)} role={election.role} "
             f"voted_for={getattr(core, 'voted_for', None)} leader={election.current_primary_id} "
+            f"lease={_lease(core)} "
             f"last_log={log.last() if log is not None else None} "
+            f"commit={log.commit if log is not None else None} "
             f"applied={log.applied if log is not None else None} "
             f"writes_enabled={node.dispatcher.writes_enabled}"
         )
@@ -612,6 +642,16 @@ async def _wait_until_or_dump(
         await _wait_until(predicate, timeout, message)
     except AssertionError as exc:
         raise AssertionError(f"{exc}\n{election_state(cluster)}") from None
+
+
+async def wait_for_or_dump(
+    cluster: LocalCluster, awaitable: Awaitable[_T], timeout: float, message: str
+) -> _T:
+    """``asyncio.wait_for`` that, on timeout, fails with every node's election state."""
+    try:
+        return await asyncio.wait_for(awaitable, timeout)
+    except TimeoutError:
+        raise AssertionError(f"{message}: not within {timeout}s\n{election_state(cluster)}") from None
 
 
 async def resteer(cluster: LocalCluster, node: str, reason: str, followers: list[str] | None = None) -> None:
@@ -701,6 +741,41 @@ async def test_harness_moves_a_node_off_a_port_taken_before_its_first_start(clus
         squatter.close()
     assert cluster.tcp["node-b"] != taken
     assert await cluster.command("node-b", "PING") == b"+PONG"
+
+
+async def test_start_with_port_retry_starts_again_on_fresh_ports_after_a_bind_conflict() -> None:
+    """Hand-wired harnesses (test_split_brain, test_election, test_election_comparison,
+    test_mutex_integration) start through start_with_port_retry."""
+    squatter = socket.socket()
+    squatter.bind(("127.0.0.1", 0))
+    squatter.listen()
+    taken = squatter.getsockname()[1]
+    tried: list[int] = []
+
+    async def setup() -> asyncio.Server:
+        tried.append(taken if not tried else _free_ports(1)[0])
+        return await asyncio.start_server(lambda r, w: None, "127.0.0.1", tried[-1])
+
+    try:
+        server = await start_with_port_retry(setup)
+    finally:
+        squatter.close()
+    server.close()
+    await server.wait_closed()
+    assert tried[0] == taken and len(tried) == 2
+
+
+async def test_start_with_port_retry_does_not_retry_other_errors() -> None:
+    calls = 0
+
+    async def setup() -> None:
+        nonlocal calls
+        calls += 1
+        raise ValueError("not a port conflict")
+
+    with pytest.raises(ValueError):
+        await start_with_port_retry(setup)
+    assert calls == 1
 
 
 class _ScriptedCluster:
@@ -1239,5 +1314,29 @@ async def test_a_timed_out_election_wait_dumps_each_nodes_election_state(cluster
     assert "timed out after 0.2s" in text
     for node_id in ("node-a", "node-b"):
         line = next(line for line in text.splitlines() if line.strip().startswith(f"{node_id}:"))
-        for field in ("term=", "role=", "voted_for=", "last_log=", "applied=", "writes_enabled="):
+        for field in (
+            "term=",
+            "role=",
+            "voted_for=",
+            "lease=",
+            "last_log=",
+            "commit=",
+            "applied=",
+            "writes_enabled=",
+        ):
             assert field in line, (field, line)
+
+
+async def test_a_timed_out_wait_inside_a_test_dumps_each_nodes_state(cluster_factory) -> None:
+    """The waits inside tests (e.g. test_transactions' votes_collected pause) dump the same
+    state, so the next item (k)-style stall is diagnosable: the leader's lease included."""
+    cluster = cluster_factory(write_mode="quorum")
+    await _bootstrap(cluster)
+    with pytest.raises(AssertionError) as failure:
+        await wait_for_or_dump(cluster, asyncio.Event().wait(), 0.2, "the coordinator reaches its test pause")
+    text = str(failure.value)
+    assert text.startswith("the coordinator reaches its test pause: not within 0.2s")
+    leader = next(line for line in text.splitlines() if "role=primary" in line)
+    assert "lease=valid " in leader and "s left" in leader, leader
+    followers = [line for line in text.splitlines() if "role=replica" in line]
+    assert len(followers) == 2 and all("lease=none (not leader)" in line for line in followers), followers

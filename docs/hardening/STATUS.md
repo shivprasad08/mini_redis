@@ -168,7 +168,21 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    it used to log and refuse), approved 2026-12-29. "Not applied" is now rare outside
    tests that block AppendEntries: most failed quorum writes are "outcome unknown"
    (client-side safe retry needs P11).
-   Still to do: acceptance runs. Bully and Ring keep the P4 `Replicator` (lab modes).
+   Acceptance on 779891b: item (p) stress 30/30 linearizable (`artifacts/stress/20261229-153951`);
+   item (a) stress 29/30 + 1 harness bind error, rerun linearizable (`20261229-155335`,
+   `20261229-160749`). Full suite: Windows 1924 passed; containers 3.11 clean, 3.12 one
+   item (k) stall (removed_participant, 20/20 alone), 3.13 one test_split_brain bind race
+   (20/20 alone). Lease step-downs vs main (9ba1d51, containers): main's 6 plus 2 on the
+   branch, both in tests that stop the leader or its followers mid-write
+   (`test_a_write_that_may_have_been_sent_is_answered_outcome_unknown`,
+   `test_stop_during_in_flight_replication_leaves_nothing_alive`). Test-only follow-ups: the
+   shared `start_with_port_retry` (split_brain, election, election_comparison,
+   mutex_integration; split_brain 20/20) and the state dump on every long wait in
+   test_transactions.py.
+   Open (reported, not fixed): node shutdown closes the `LogReplicator` but leaves it
+   installed with writes enabled, so writes queued on the commit lock propose on the closed
+   replicator, append an entry nobody sends, and wait out the 2 s write timeout.
+   Still to do: 5-node chaos, throughput and failover numbers. Bully and Ring keep the P4 `Replicator` (lab modes).
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
    mark transactions the node already knows).
