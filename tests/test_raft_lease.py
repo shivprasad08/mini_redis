@@ -33,6 +33,7 @@ from tests.test_leader_recovery import (  # noqa: F401
     NOT_PRIMARY,
     _bootstrap,
     _wait_until,
+    assert_one_primary_observed,
     cluster_factory,
     leader_write,
     steer_election,
@@ -237,7 +238,7 @@ async def test_an_asymmetric_cut_does_not_depose_a_leader_the_majority_still_hea
     assert await leader_write(cluster, "node-a", "SET", "k", "v", followers=["node-b"]) == b"+OK", (
         "quorum via node-b"
     )
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 async def test_a_write_that_finds_the_lease_expired_steps_the_leader_down_at_once(cluster_factory) -> None:  # noqa: F811
@@ -275,4 +276,4 @@ async def test_a_write_that_finds_the_lease_expired_steps_the_leader_down_at_onc
     cluster.faults.heal()
     assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
     assert [entry[0] for entry in cluster._resteers["log"]] == ["node-a"]
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)

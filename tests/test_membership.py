@@ -36,6 +36,7 @@ from tests.test_leader_recovery import (
     LocalCluster,
     _free_ports,
     _wait_until,
+    assert_one_primary_observed,
     leader_write,
     steer_election,
 )
@@ -199,7 +200,7 @@ async def test_join_learner_catches_up_then_becomes_voter(mcluster) -> None:
     assert await leader_write(cluster, "node-a", "SET", "post", "join") == b"+OK"
     await _wait_until(lambda: cluster.in_sync("node-d", "node-a"), 10, "node-d receives new writes")
     assert await cluster.command("node-d", "GET", "post") == b"join"
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 async def test_join_refused_without_majority(mcluster) -> None:
@@ -298,7 +299,7 @@ async def test_election_with_four_voters(mcluster, election_algo: str) -> None:
         10,
         "replicas follow",
     )
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 async def test_quorum_writes_use_the_new_majority(mcluster) -> None:

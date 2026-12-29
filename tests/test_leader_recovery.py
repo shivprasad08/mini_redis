@@ -654,6 +654,30 @@ async def wait_for_or_dump(
         raise AssertionError(f"{message}: not within {timeout}s\n{election_state(cluster)}") from None
 
 
+async def assert_one_primary_observed(
+    cluster: LocalCluster, leader: str | None = None, timeout: float = 10
+) -> None:
+    """The background sampler's safety check, without its observation race.
+
+    The sampler polls every 10 ms and counts a node only while it is primary *and* its
+    write gate is open; under the Raft log the gate opens only once the term's NOOP is
+    applied. A test that asserts right after an election can get there before any sample
+    caught a leader with its gate open (CI run 52517185381: ``assert 0 == 1``, with the new
+    leader's ``SET`` already answered ``+OK``). Strict first: never more than one at once.
+    Then wait (bounded, each node's state on timeout) until the sampler has seen *leader*
+    (default: the current primary) accept writes, and require exactly one."""
+    assert cluster.max_concurrent_primaries <= 1, (
+        f"{cluster.max_concurrent_primaries} write-authorized primaries at once"
+    )
+
+    def observed() -> bool:
+        candidates = [leader] if leader is not None else cluster.primaries()
+        return any(n in cluster.seen_write_authorized for n in candidates)
+
+    await _wait_until_or_dump(cluster, observed, timeout, "the sampler observes the leader accepting writes")
+    assert cluster.max_concurrent_primaries == 1
+
+
 async def resteer(cluster: LocalCluster, node: str, reason: str, followers: list[str] | None = None) -> None:
     """Steer *node* back in as leader after it refused a write as not primary (its lease
     ran out during an event-loop stall, so it stepped down). Each re-steer is logged
@@ -726,7 +750,7 @@ async def test_fresh_bootstrap_initial_primary(cluster_factory, election_algo: s
         message="bootstrap write replicated",
     )
     assert await cluster.command("node-b", "SET", "x", "y") != b"+OK"
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 async def test_harness_moves_a_node_off_a_port_taken_before_its_first_start(cluster_factory) -> None:
@@ -863,7 +887,8 @@ async def test_leader_write_steers_a_stepped_down_leader_back_in(cluster_factory
     assert await cluster.command("node-a", "SET", "k", "v") == NOT_PRIMARY
     assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
     assert len(cluster._resteers["log"]) == 1
-    assert cluster.primaries() == ["node-a"] and cluster.max_concurrent_primaries == 1
+    assert cluster.primaries() == ["node-a"]
+    await assert_one_primary_observed(cluster, "node-a")
 
 
 async def test_isolated_configured_primary_never_self_promotes(cluster_factory) -> None:
@@ -877,14 +902,7 @@ async def test_isolated_configured_primary_never_self_promotes(cluster_factory) 
 
     await cluster.start("node-b")
     await steer_election(cluster, "node-a", timeout=10)  # once a majority is reachable
-    # The counter comes from the background sampler, which counts a node only once its
-    # write gate is open too; wait until it has seen node-a accept writes.
-    await _wait_until(
-        lambda: "node-a" in cluster.seen_write_authorized,
-        timeout=10,
-        message="sampler observed node-a accepting writes",
-    )
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster, "node-a")
 
 
 @pytest.mark.parametrize(
@@ -977,7 +995,7 @@ async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
         assert report[node_id]["epoch"] == failover_epoch
         assert report[node_id]["last_applied_sequence"] == writes
         assert report[node_id]["history_digest"] == leader_digest
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 @pytest.mark.parametrize("data", ["kept", "lost"])
@@ -1018,7 +1036,7 @@ async def test_fast_restart_before_failure_detection(cluster_factory, tmp_path: 
         assert cluster.primaries() != ["node-a"], "a node that lost acknowledged writes was elected"
     for node_id in NODE_IDS:
         assert await cluster.command(node_id, "GET", "durable") == b"1"
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 async def test_rejoin_under_rpc_failures_reports_honestly(cluster_factory, tmp_path: Path) -> None:
@@ -1063,7 +1081,7 @@ async def test_rejoin_under_rpc_failures_reports_honestly(cluster_factory, tmp_p
     assert report["node-a"]["status"] == "IN_SYNC"
     assert await cluster.command("node-a", "GET", "k") == b"v"
     assert await cluster.command("node-a", "GET", "before") == b"failover"
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 async def test_partitioned_primary_cannot_resume_after_heal(cluster_factory) -> None:
@@ -1079,7 +1097,7 @@ async def test_partitioned_primary_cannot_resume_after_heal(cluster_factory) -> 
     await _wait_until(lambda: cluster.in_sync("node-a", "node-c"), 10, "old primary follows node-c")
     assert cluster.primaries() == ["node-c"]
     assert await cluster.command("node-a", "GET", "k") == b"majority"
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 @pytest.mark.parametrize("round_", range(5))
@@ -1097,13 +1115,7 @@ async def test_concurrent_startup_produces_single_primary(cluster_factory, round
         timeout=10,
         message="exactly one primary that every other node follows",
     )
-    # The sampler counts a primary only once its write gate is open too (Raft: once the
-    # lease is valid); wait until it has seen the leader before the safety assertion.
-    leader = cluster.primaries()[0]
-    await _wait_until(
-        lambda: leader in cluster.seen_write_authorized, 10, "sampler saw the leader accept writes"
-    )
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster, cluster.primaries()[0])
 
 
 async def test_late_configured_primary_joins_elected_leader(cluster_factory) -> None:
@@ -1117,7 +1129,7 @@ async def test_late_configured_primary_joins_elected_leader(cluster_factory) -> 
     await _wait_until(lambda: cluster.in_sync("node-a", "node-c"), 10, "late node-a follows node-c")
     assert cluster.primaries() == ["node-c"]
     assert await cluster.command("node-a", "GET", "k") == b"v"
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 async def test_replica_restart_rejoins_and_catches_up(cluster_factory, tmp_path: Path) -> None:
@@ -1133,7 +1145,7 @@ async def test_replica_restart_rejoins_and_catches_up(cluster_factory, tmp_path:
     assert cluster.primaries() == ["node-a"]
     assert await cluster.command("node-b", "GET", "k1") == b"v1"
     assert await cluster.command("node-b", "GET", "k2") == b"v2"
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 async def test_replica_repairs_gap_stalled_lag_and_divergent_digest(cluster_factory) -> None:
@@ -1171,7 +1183,7 @@ async def test_replica_repairs_gap_stalled_lag_and_divergent_digest(cluster_fact
     cluster.nodes["node-c"].progress.restore_from_snapshot(snap.epoch, snap.last_applied_sequence, "0" * 64)
     assert not cluster.in_sync("node-c", "node-a")
     await _wait_until(lambda: cluster.in_sync("node-c", "node-a"), 10, "divergent digest repaired")
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 @pytest.mark.parametrize("write_mode", ["async", "quorum"])
@@ -1247,7 +1259,7 @@ async def test_rejoin_converges_after_write_burst(cluster_factory, tmp_path: Pat
     )
     for i, key in enumerate(keys):
         assert await cluster.command("node-a", "GET", key) == str(i).encode()
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 async def test_ring_concurrent_circuits_never_lower_the_epoch() -> None:
@@ -1340,3 +1352,52 @@ async def test_a_timed_out_wait_inside_a_test_dumps_each_nodes_state(cluster_fac
     assert "lease=valid " in leader and "s left" in leader, leader
     followers = [line for line in text.splitlines() if "role=replica" in line]
     assert len(followers) == 2 and all("lease=none (not leader)" in line for line in followers), followers
+
+
+class _Sampled:
+    """What assert_one_primary_observed reads from a LocalCluster's sampler."""
+
+    def __init__(self, primaries: list[str]) -> None:
+        self.nodes: dict[str, object] = {}
+        self.max_concurrent_primaries = 0
+        self.seen_write_authorized: set[str] = set()
+        self._primaries = primaries
+
+    def primaries(self) -> list[str]:
+        return self._primaries
+
+
+async def test_the_primaries_check_waits_until_the_sampler_observes_the_leader() -> None:
+    """CI run 52517185381: the new leader answered +OK before any 10 ms sample caught its
+    write gate open, so a bare ``max_concurrent_primaries == 1`` saw 0."""
+    cluster = _Sampled(["node-b"])
+
+    async def sample_later() -> None:
+        await asyncio.sleep(0.05)
+        cluster.seen_write_authorized.add("node-b")
+        cluster.max_concurrent_primaries = 1
+
+    sampler = asyncio.create_task(sample_later())
+    assert cluster.max_concurrent_primaries == 0  # where the bare assertion failed
+    await assert_one_primary_observed(cluster, timeout=5)  # type: ignore[arg-type]
+    await sampler
+
+
+async def test_the_primaries_check_fails_at_once_on_two_primaries() -> None:
+    cluster = _Sampled(["node-a"])
+    cluster.seen_write_authorized.add("node-a")
+    cluster.max_concurrent_primaries = 2
+    with pytest.raises(AssertionError, match="2 write-authorized primaries at once"):
+        await assert_one_primary_observed(cluster, timeout=5)  # type: ignore[arg-type]
+
+
+async def test_the_primaries_check_dumps_each_nodes_state_when_the_leader_is_never_seen(
+    cluster_factory,
+) -> None:
+    cluster = cluster_factory(write_mode="quorum")
+    await _bootstrap(cluster)
+    with pytest.raises(AssertionError) as failure:
+        await assert_one_primary_observed(cluster, "node-b", timeout=0.3)  # a follower: never seen
+    text = str(failure.value)
+    assert "the sampler observes the leader accepting writes" in text
+    assert "node-a: term=" in text and "role=primary" in text, text

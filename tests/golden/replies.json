@@ -2048,6 +2048,42 @@
    "reply": ":1\r\n"
   }
  ],
+ "writes_outcome_unknown": [
+  {
+   "conn": "a",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-ERR write outcome unknown (not committed within 0.05s)\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": "-ERR quorum not reached, write not applied\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "EXPIRE",
+    "k",
+    "5"
+   ],
+   "reply": "-ERR quorum not reached, write not applied\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$6\r\nseeded\r\n"
+  }
+ ],
  "writes_without_progress": [
   {
    "conn": "a",

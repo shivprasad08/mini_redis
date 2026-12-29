@@ -25,6 +25,7 @@ from tests.test_leader_recovery import (
     LocalCluster,
     _free_ports,
     _wait_until,
+    assert_one_primary_observed,
     leader_write,
     steer_election,
 )
@@ -300,7 +301,7 @@ async def test_full_cluster_restart_recovers_replicated_data(pcluster) -> None:
         ]
         assert json.loads(await cluster.command(n, "VERIFY"))["ok"]
     assert await cluster.command(leader, "SET", "after", "restart") == b"+OK"
-    assert cluster.max_concurrent_primaries == 1
+    await assert_one_primary_observed(cluster)
 
 
 async def test_snapshot_includes_ledger_heads(pcluster) -> None:
