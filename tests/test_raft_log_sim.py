@@ -1,5 +1,5 @@
 """P5: log replication safety in 1,000 seeded simulations (miniredis.testing.raft_log_sim),
-the scripted Figure 8, stale-voter, step-down and disk-failure scenarios, and one
+the scripted Figure 8, stale-voter, step-down, disk-failure and withdrawn-batch scenarios, and one
 mutation test per rule: each breaks a rule of the log or the voting rule and checks that the simulation catches it,
 so a passing run is not a vacuous one."""
 
@@ -14,6 +14,7 @@ from miniredis.testing.raft_log_scenarios import (
     run_figure_8,
     run_stale_voter,
     run_step_down_in_flight,
+    run_withdrawn_batch,
 )
 from miniredis.testing.raft_log_sim import LogSimConfig, Violation, run_seeds
 
@@ -30,6 +31,9 @@ def test_a_thousand_seeded_runs_keep_every_log_invariant(batch: int) -> None:
     # this fault model no write is provably unsent (the drop path is covered in-process,
     # with AppendEntries blocked: test_raft_log_cluster.py).
     assert totals["not_applied"] == 0
+    # A write's requests start 5 ms after it is handed over and it is decided 2 s later:
+    # random runs never withdraw one (the scripted withdrawn batch does, below).
+    assert totals["withdrawn"] == 0
     assert totals["repairs"] > 0 and totals["truncations"] > 0, "followers' logs are repaired"
     assert 0 < totals["settle_ms"] <= LogSimConfig().liveness_bound_s * 1000
 
@@ -76,7 +80,8 @@ def _no_consistency_check(orig):
 
 def test_the_simulation_catches_applying_before_commit(monkeypatch) -> None:
     monkeypatch.setattr(RaftLog, "take_committed", _apply_before_commit(RaftLog.take_committed))
-    with pytest.raises(Violation, match="state machine safety|not applied|without committed"):
+    # A follower that applied entries it must later truncate: "drop committed entries".
+    with pytest.raises(Violation, match="state machine safety|not applied|without committed|drop committed"):
         run_seeds(range(1, 101))
 
 
@@ -122,3 +127,36 @@ def test_the_disk_failure_scenario_catches_memory_before_disk() -> None:
     for seed in range(1, 21):
         with pytest.raises(Violation, match="without committed entry"):
             run_disk_failure(seed, memory_before_disk=True)
+
+
+@pytest.mark.parametrize("seed", range(1, 21))
+def test_a_write_whose_requests_are_all_queued_is_withdrawn_and_its_batch_resent(seed: int) -> None:
+    """X's requests all still wait in n0's links at its deadline: they are withdrawn
+    (never delivered: checked) and X is answered "not applied". Y, which they also
+    carried and which was sent before, stays, is sent again and is committed."""
+    stats = run_withdrawn_batch(seed)
+    assert stats["withdrawn"] > 0 and stats["x_not_applied"] == 1 and stats["not_applied"] == 1
+    assert stats["unknown"] == 1, "Y was sent: its outcome is unknown, never 'not applied'"
+    assert stats["y_applied"] == 1, "Y is resent and committed everywhere"
+
+
+@pytest.mark.parametrize("seed", range(1, 21))
+def test_a_started_request_is_never_withdrawn(seed: int) -> None:
+    """n0's link to n1 starts a request carrying X: X stays counted as sent (unknown)."""
+    stats = run_withdrawn_batch(seed, fast=frozenset({"n1"}))
+    assert stats["x_reached"] == 1 and stats["x_not_applied"] == 0 and stats["not_applied"] == 0
+
+
+@pytest.mark.parametrize(
+    "mutation,fast,message",
+    [
+        ("withdraw_started", {"n1"}, "counts .* as never sent, but it was sent|withdrawn, but delivered"),
+        ("drop_withdrawn_batch", set(), "drops .*, which was sent"),
+    ],
+)
+def test_the_withdrawn_batch_scenario_catches_each_mutation(mutation, fast, message) -> None:
+    """Withdrawing a request the link has started, or dropping the earlier entries of a
+    withdrawn request (Y, already sent), is caught on every seed."""
+    for seed in range(1, 21):
+        with pytest.raises(Violation, match=message):
+            run_withdrawn_batch(seed, fast=frozenset(fast), **{mutation: True})

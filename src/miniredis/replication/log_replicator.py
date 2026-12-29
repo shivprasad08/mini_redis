@@ -23,7 +23,10 @@ queries, membership updates) and replaces the write path:
   surely did not can be dropped and answered "not applied". A request's entries
   count as transmitted from the moment it is handed to the link, whatever happens
   after (timeout, error, cancellation at step-down); only a ``NotSent`` refusal
-  (the link refused it before sending) takes that back. Once the leader steps
+  (the link refused it before sending) takes that back, and so does withdrawing
+  it from the link before the link starts sending it (``drop_unsent``: a request
+  still queued in the link is provably unsent; one the link has started is
+  never withdrawable). Once the leader steps
   down it never drops anything: its pending writes' outcome is unknown, and only
   a leader's AppendEntries may truncate its log (``NodeLog.drop_unsent``).
 """
@@ -32,7 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 from miniredis.ledger import LedgerWriteError
@@ -135,28 +138,54 @@ class LogReplicator(Replicator):
         """The highest position *node_id* is known to hold (ORIGIN if none)."""
         return self._match.get(node_id, ORIGIN)
 
-    def transmitted(self, position: Position) -> bool:
+    def transmitted(self, position: Position, unsent: Collection[str] = ()) -> bool:
         """Whether the entry at *position* may have reached a peer. A request in flight
         counts unless its link already refused it before sending (the sender has not
-        resumed yet to see the NotSent)."""
+        resumed yet to see the NotSent), or its target is in *unsent* (its request is
+        about to be withdrawn, see ``drop_unsent``)."""
         for target, sent in self._sent.items():
             inflight = self._inflight.get(target)
-            if inflight is not None and _refused(inflight[1]):
+            if inflight is not None and (target in unsent or _refused(inflight[1])):
                 sent = inflight[0]  # only what earlier requests carried
             if sent >= position:
                 return True
         return False
 
+    def _withdrawable(self, position: Position) -> list[str]:
+        """The targets whose request in flight carries *position* and is still queued
+        in its link (not started: provably not sent yet)."""
+        targets = []
+        for target, (before, call) in self._inflight.items():
+            link = self._links.get(target)
+            if self._sent.get(target, ORIGIN) >= position > before and link is not None:
+                if link.withdrawable(call):
+                    targets.append(target)
+        return targets
+
     def drop_unsent(self, position: Position) -> bool:
         """Drop the never-transmitted entry at *position* (and any later one); never
         after stepping down (the outcome stays unknown)."""
-        if self._closed or self.transmitted(position) or position <= self.node_log.commit:
+        if self._closed or position <= self.node_log.commit:
             return False
         ledger = self.node_log.ledger
         if ledger is not None and ledger.failed is not None:
             return False  # the truncate cannot be written: the entry stays, outcome unknown
         if not self.node_log.log.contains(position):
             return False
+        # One synchronous step from here to the withdrawals (no await): a request found
+        # still queued cannot start meanwhile (PeerLink.withdraw), so once withdrawn it
+        # is never sent. A request its link has started stays transmitted.
+        unsent = self._withdrawable(position)
+        if self.transmitted(position, unsent):
+            return False
+        for target in unsent:
+            before, call = self._inflight[target]
+            if not self._links[target].withdraw(call):  # cannot happen: checked in this step
+                logger.error("AppendEntries to %s could not be withdrawn; outcome unknown", target)
+                return False
+            # Its other entries (before *position*) are sent again by the sender's next
+            # request, which starts at the follower's next position: none is skipped.
+            self._sent[target] = before
         if not self.node_log.drop_unsent(position):
             return False
         self._durable = min(self._durable, self.node_log.last())

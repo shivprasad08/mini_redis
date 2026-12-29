@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -63,6 +64,45 @@ async def test_a_write_never_sent_is_answered_not_applied_and_never_applied(raft
         cluster.faults.block(leader, f, {"AppendEntries"})
     reply = await cluster.command(leader, "SET", "lost", "x")
     assert reply == b"-ERR quorum not reached, write not applied"
+    for f in followers:
+        cluster.faults.unblock(leader, f, {"AppendEntries"})
+    assert await cluster.command(leader, "SET", "after", "y") == b"+OK"
+    for n in NODE_IDS:
+        await _wait_until(lambda n=n: cluster.nodes[n].store.get(b"after") == b"y", 5, f"{n} has after")
+        assert cluster.nodes[n].store.get(b"lost") is None
+
+
+async def test_a_never_sent_write_is_not_applied_when_the_loop_stalls_at_its_deadline(
+    raft_cluster,  # noqa: F811
+    monkeypatch,
+) -> None:
+    """Regression (CI run 52585922896, macOS and Windows, Python 3.12): the event loop
+    stalls across the write's 2 s deadline, so the deadline and a sender's retry fall due
+    in the same loop iteration. The retry's request is then queued in the link, not yet
+    refused, when the write decides; on Python 3.12+ (``wait_for`` on ``asyncio.timeout``)
+    the decision runs first and counted it as sent: "outcome unknown". A request still
+    queued is withdrawn (never sent), so the write is "not applied"."""
+    proposed: list[float] = []
+    propose = LogReplicator.propose
+
+    def timed(self, *args, **kwargs):
+        proposed.append(time.monotonic())
+        return propose(self, *args, **kwargs)
+
+    monkeypatch.setattr(LogReplicator, "propose", timed)
+    cluster = raft_cluster(write_mode="quorum")
+    await cluster.start(*NODE_IDS)
+    leader = await wait_for_leader(cluster)
+    followers = [n for n in NODE_IDS if n != leader]
+    for f in followers:
+        cluster.faults.block(leader, f, {"AppendEntries"})
+    proposed.clear()
+    write = asyncio.ensure_future(cluster.command(leader, "SET", "lost", "x"))
+    while not proposed:
+        await asyncio.sleep(0.001)
+    stall_at = proposed[0] + 1.95 - time.monotonic()  # 50 ms before the deadline, for 250 ms
+    asyncio.get_running_loop().call_later(stall_at, time.sleep, 0.25)
+    assert await write == b"-ERR quorum not reached, write not applied"
     for f in followers:
         cluster.faults.unblock(leader, f, {"AppendEntries"})
     assert await cluster.command(leader, "SET", "after", "y") == b"+OK"

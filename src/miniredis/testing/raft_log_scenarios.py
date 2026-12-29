@@ -12,7 +12,10 @@ that random faults almost never open.
   invariant); otherwise the next leader commits a write answered "not applied";
 * ``run_disk_failure``: a follower's disk write fails as entries arrive. It must halt
   with its log unchanged (disk before memory); a follower that keeps them in memory
-  only acknowledges an entry it does not hold on disk, and loses it at its restart.
+  only acknowledges an entry it does not hold on disk, and loses it at its restart;
+* ``run_withdrawn_batch``: a write whose requests are all still queued in the leader's
+  links at its deadline is withdrawn and answered "not applied"; an earlier write the
+  same requests carry, already sent, stays and is sent again (never dropped).
 """
 
 from __future__ import annotations
@@ -148,3 +151,39 @@ def run_disk_failure(seed: int, **config: Any) -> dict[str, int]:
     sim.cut.clear()
     _elect(sim, "n3")  # possible: n2 and n4 lack X, so X must not be committed
     return {**sim.stats, "x_committed": int(committed), "n3_elected": int(n3.leading != 0)}
+
+
+def run_withdrawn_batch(seed: int, fast: frozenset[str] = frozenset(), **config: Any) -> dict[str, int]:
+    """n0 sends Y to every follower and their replies are lost; 1 s later n0 appends X
+    while its links are slow (except to the *fast* followers), so every request carrying
+    X also carries Y and waits in a link. At Y's deadline Y is answered unknown (it was
+    sent); at X's, X is withdrawn and dropped ("not applied") unless a fast link started
+    a request carrying it. The replies then flow again and Y must be committed. Ends
+    with a Violation only if a rule is broken."""
+    sim = _scenario(seed, **config)
+    n0 = sim.node("n0")
+    send = sim.send
+
+    def lose_replies(source: str, target: str, message: Any) -> None:
+        if not (target == "n0" and isinstance(message, tuple) and message[0] == "ae_reply"):
+            send(source, target, message)
+
+    sim.send = lose_replies  # type: ignore[method-assign]
+    sim.client_write(n0)
+    y = n0.log.last()
+    if not sim.run_until(sim.t + 1, lambda: all(sim.node(n).log.contains(y) for n in sim.ids)):
+        raise Violation("Y did not reach every follower")
+    sim.links.slow = {("n0", peer): 10.0 for peer in sim.ids if peer != "n0" and peer not in fast}
+    sim.client_write(n0)
+    x = n0.log.last()
+    if x == y:
+        raise Violation("n0 did not take X")
+    sim.run_until(sim.t + 2.5, lambda: x not in n0.pending)
+    stats = {
+        "x_not_applied": int(not n0.log.contains(x)),
+        "x_reached": int(sim.node(min(fast or {"n1"})).log.contains(x)),
+    }
+    sim.send = send  # type: ignore[method-assign]
+    sim.links.slow = {}
+    sim.run_until(sim.t + 3, lambda: all(sim.node(n).log.applied >= y for n in sim.ids))
+    return {**sim.stats, **stats, "y_applied": int(all(sim.node(n).log.applied >= y for n in sim.ids))}
