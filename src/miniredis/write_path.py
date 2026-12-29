@@ -197,30 +197,36 @@ class WritePath:
                 return planned
             intent = planned
             if isinstance(self._replicator, LogReplicator):
-                return await self._commit_logged(self._replicator, intent, apply, quorum_failed)
-            if self._replicator is not None:
-                # Decided before the store changes, so a failed quorum leaves
-                # the store unchanged and needs no rollback.
-                if not await self._replicator.propagate_write(
-                    intent.op,
-                    intent.key,
-                    intent.value,
-                    ttl_seconds=intent.ttl_seconds,
-                    expiry_deadline_ms=intent.expiry_deadline_ms,
-                    fencing_token=intent.fencing_token,
-                ):
-                    return quorum_failed()
-            try:
-                record = self.log(intent)
-            except LedgerWriteError as exc:
-                return encode_error(f"ERR write not persisted: {exc}")
-            try:
-                applied = apply(intent)
-            except WriteRejected as exc:
-                return exc.reply
-            if applied.changed:
-                self.record_progress(record, intent)
-        return await self.acknowledge(record, applied.reply)
+                logged = await self._commit_logged(self._replicator, intent, apply, quorum_failed)
+                if isinstance(logged, bytes):
+                    return logged
+                record, reply = logged  # async mode: appended and applied, not yet durable here
+            else:
+                if self._replicator is not None:
+                    # Decided before the store changes, so a failed quorum leaves
+                    # the store unchanged and needs no rollback.
+                    if not await self._replicator.propagate_write(
+                        intent.op,
+                        intent.key,
+                        intent.value,
+                        ttl_seconds=intent.ttl_seconds,
+                        expiry_deadline_ms=intent.expiry_deadline_ms,
+                        fencing_token=intent.fencing_token,
+                    ):
+                        return quorum_failed()
+                try:
+                    record = self.log(intent)
+                except LedgerWriteError as exc:
+                    return encode_error(f"ERR write not persisted: {exc}")
+                try:
+                    applied = apply(intent)
+                except WriteRejected as exc:
+                    return exc.reply
+                if applied.changed:
+                    self.record_progress(record, intent)
+                reply = applied.reply
+        # Outside the lock: concurrent writes share the ledger's fsyncs (group commit).
+        return await self.acknowledge(record, reply)
 
     async def commit_ordered(
         self,
@@ -280,12 +286,13 @@ class WritePath:
         intent: WriteIntent,
         apply: Callable[[WriteIntent], Applied],
         quorum_failed: Callable[[], bytes],
-    ) -> bytes:
+    ) -> bytes | tuple[LedgerRecord | None, bytes]:
         """Raft (P5), under the commit lock: append, then reply once the entry is
         committed and applied. A write that missed its deadline is "not applied"
         only if it never left this node (it is dropped first); else its outcome
-        is unknown. Async mode applies at append: the reply waits only for this
-        node's durable copy."""
+        is unknown. Async mode applies at append and returns (record, reply): the
+        caller waits for this node's durable copy after releasing the lock, so the
+        lock orders appends (log order) without serializing fsyncs."""
         try:
             entry, future, record = log.propose(
                 _as_write(intent), lambda _entry: apply(intent), log.speculative
@@ -302,7 +309,11 @@ class WritePath:
             if isinstance(exc, Dropped) or log.drop_unsent(entry.position):
                 return quorum_failed()
             return outcome_unknown(exc)
-        return await self.acknowledge(record, applied.reply)  # and the leader's own copy is durable
+        if log.speculative:
+            return record, applied.reply
+        # Quorum: the commit already counted the leader's copy only once durable, so this
+        # does not wait; moving the commit wait itself out of the lock is P9 (item (f)).
+        return await self.acknowledge(record, applied.reply)
 
     # ── steps ───────────────────────────────────────────────────────
 

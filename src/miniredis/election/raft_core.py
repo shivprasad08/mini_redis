@@ -241,6 +241,8 @@ class RaftCore:
 
     def on_vote_request(self, request: VoteRequest, now: float) -> VoteReply:
         refuse = VoteReply(self.term, False, request.pre_vote)
+        if self.halted:
+            return refuse  # behaves as crashed: it cannot be trusted to persist a vote
         if not self.is_voter() or request.candidate_id not in self.voters or self.sticky(now):
             return refuse
         up_to_date = self.log_ok(request.log_epoch, request.log_sequence)
@@ -265,6 +267,8 @@ class RaftCore:
         return Heartbeat(self.term, self.node_id)
 
     def on_heartbeat(self, request: Heartbeat, now: float) -> HeartbeatReply:
+        if self.halted:
+            return HeartbeatReply(self.term, False)  # behaves as crashed: no lease ack, no term
         if request.term < self.term:
             return HeartbeatReply(self.term, False)  # a deposed leader: it learns the term
         if request.term > self.term:
@@ -333,7 +337,9 @@ class RaftCore:
 
     def halt(self, now: float, reason: str) -> None:
         """Fail-stop: step down if leading and never campaign again (until restart).
-        The node still votes and follows, so the others can elect a leader."""
+        Until then the node behaves as crashed: it grants no vote or pre-vote and
+        acknowledges no heartbeat (and the follower refuses AppendEntries), so it
+        never counts toward a quorum on state it may not have made durable."""
         self.halted = reason
         self.step_down(now, reason)
 

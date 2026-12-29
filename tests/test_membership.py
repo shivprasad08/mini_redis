@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess
+import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
@@ -26,6 +28,7 @@ from miniredis.membership.config import ConfigMember, VoterConfig
 from miniredis.membership.gossip import Gossip
 from miniredis.membership.manager import LEADERSHIP_LOST, OUTCOME_UNKNOWN, ConfigManager
 from miniredis.membership.proto import membership_pb2
+from miniredis.membership.quorum import STOP_TIMEOUT_SECONDS, Deliveries
 from miniredis.node import NodeConfig
 from miniredis.peer_channel import open_peer_channel
 from miniredis.protocol import Command
@@ -703,12 +706,16 @@ async def test_removing_a_silent_voter_does_not_wait_for_it(mcluster, silent_pee
 
     started = time.monotonic()
     assert await cluster.command("node-b", "LEAVE", "node-d") == b"+OK"
+    # A call to node-d answers only at its 30 s timeout: the change did not wait for one.
     assert time.monotonic() - started < 1.5, "the change waited for the silent voter"
     await _wait_until(lambda: all(cluster.voters(n) == set(CORE) for n in CORE), 5, "node-d removed")
+    # node-d's COMMIT is still being delivered, or it already ended (e.g. its call failed
+    # at once): either way stop() leaves none running.
     deliveries = cluster.nodes["node-a"].membership._deliveries
-    assert deliveries._tasks, "node-d's COMMIT is still being delivered"
+    running = [task for task in deliveries._tasks if not task.done()]
     await cluster.stop("node-a")
-    assert not deliveries._tasks, "stop() cancelled the background deliveries"
+    assert all(task.done() for task in running), "stop() cancelled the background deliveries"
+    assert all(task.done() for task in deliveries._tasks)
 
 
 def _lone_manager(rpc_timeout_seconds: float) -> ConfigManager:
@@ -733,6 +740,87 @@ def _lone_manager(rpc_timeout_seconds: float) -> ConfigManager:
         local_progress=lambda: None,
         rpc_timeout_seconds=rpc_timeout_seconds,
     )
+
+
+_STOP_AFTER_A_FINISHED_DELIVERY = """
+import asyncio
+from miniredis.membership.quorum import Deliveries
+
+async def main():
+    deliveries = Deliveries()
+
+    async def finished():
+        return None
+
+    deliveries.keep([asyncio.ensure_future(finished())])
+    await asyncio.sleep(0)  # it finishes now; its done callback runs in the next iteration
+    await deliveries.stop()
+
+asyncio.run(main())
+"""
+
+
+def test_stop_returns_when_a_delivery_has_just_finished() -> None:
+    """PR #30 CI (windows, py3.12): stop() spun forever. A finished delivery stays tracked
+    until its done callback runs; gathering only finished tasks completes without
+    yielding on Python 3.12+, so that callback never ran. In a subprocess: a spinning
+    loop cannot be timed out from inside it."""
+    result = subprocess.run(
+        [sys.executable, "-c", _STOP_AFTER_A_FINISHED_DELIVERY], timeout=30, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+async def test_stop_cancels_a_delivery_stuck_on_a_silent_peer_within_its_bound(silent_peer) -> None:
+    """A COMMIT to a peer that never answers (30 s timeout) is cancelled at stop(), which
+    returns well within its bound, leaves no delivery running and is idempotent."""
+    (port,) = _free_ports(1)
+    await silent_peer(port)
+    manager = _lone_manager(rpc_timeout_seconds=30.0)
+    peer = ConfigMember("node-d", f"127.0.0.1:{port}", "127.0.0.1:1")
+    manager._deliveries.start([manager._send(peer, membership_pb2.ConfigMsg(phase="COMMIT"))])
+    await asyncio.sleep(0.3)  # the call is in flight
+    (task,) = manager._deliveries._tasks
+    started = time.monotonic()
+    await manager.stop()
+    assert time.monotonic() - started < STOP_TIMEOUT_SECONDS
+    assert task.done(), "cancelled (or ended by its cancelled call)"
+    started = time.monotonic()
+    await manager.stop()  # idempotent: nothing left to wait for
+    assert time.monotonic() - started < 0.05
+
+
+async def test_stop_resends_a_lost_cancellation_and_never_waits_past_its_bound() -> None:
+    """A delivery that loses its first cancellation (gh-86296) gets another; one that
+    refuses every cancellation is given up on at the bound instead of hanging stop()."""
+    deliveries = Deliveries()
+    release = asyncio.Event()
+
+    async def loses_one_cancellation() -> None:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            pass  # lost: the delivery carries on
+        await asyncio.sleep(30)
+
+    async def refuses_cancellation() -> None:
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                continue
+
+    lossy = asyncio.ensure_future(loses_one_cancellation())
+    stubborn = asyncio.ensure_future(refuses_cancellation())
+    deliveries.keep([lossy, stubborn])
+    await asyncio.sleep(0)
+    started = time.monotonic()
+    await deliveries.stop(wait_seconds=0.5)
+    assert 0.5 <= time.monotonic() - started < 1.0
+    assert lossy.cancelled(), "the second cancellation ended it"
+    assert not stubborn.done()
+    release.set()  # the test's own cleanup: nothing outlives it
+    await stubborn
 
 
 async def test_a_forwarded_change_that_times_out_has_an_unknown_outcome(silent_peer) -> None:

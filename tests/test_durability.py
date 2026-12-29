@@ -212,3 +212,31 @@ async def test_a_failed_fsync_halts_the_leader_until_a_restart(pcluster, case: s
     expected = b"x" if case == "committed_first" else None  # committed on the followers, or never sent
     assert restarted.store.get(b"lost") == expected
     assert cluster.nodes[other_leader() or "node-b"].store.get(b"lost") == expected
+
+
+async def test_concurrent_async_writes_share_the_leaders_fsyncs(pcluster) -> None:  # noqa: F811
+    """Async mode on the Raft log: the commit lock covers the append and the apply only;
+    each reply then waits for the leader's own fsync outside the lock, so concurrent
+    writes share batched fsyncs (group commit), as before P5. P5 had kept the lock across
+    that wait: N concurrent writes cost N leader fsyncs in a row (50 for 50 writes,
+    against 6-7 before P5), and on a slow disk the last client waited N fsyncs."""
+    cluster = await pcluster(write_mode="async", fsync_policy="batch")
+    assert await leader_write(cluster, "node-a", "SET", "warm", "1") == b"+OK"
+    fsyncs = 0
+
+    def slow(fd: int) -> None:  # one fsync thread per ledger: the counter has one writer
+        nonlocal fsyncs
+        fsyncs += 1
+        time.sleep(0.05)
+        ledger_module.os.fsync(fd)
+
+    cluster.nodes["node-a"].ledger._commit.fsync = slow
+    writes = 20
+    started = time.perf_counter()
+    replies = await asyncio.gather(
+        *(cluster.command("node-a", "SET", f"c{i}", str(i), timeout=30) for i in range(writes))
+    )
+    elapsed = time.perf_counter() - started
+    assert replies == [b"+OK"] * writes
+    assert fsyncs <= 5, f"{fsyncs} leader fsyncs for {writes} concurrent writes: they no longer share fsyncs"
+    assert elapsed < 0.6, f"{writes} writes took {elapsed:.2f} s ({writes} x 50 ms fsyncs would be 1 s)"

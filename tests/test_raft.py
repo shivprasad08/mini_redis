@@ -268,3 +268,18 @@ async def test_an_isolated_follower_does_not_inflate_the_term(raft_cluster) -> N
     cluster.faults.heal()
     await asyncio.sleep(1)
     assert _settled(cluster) == leader and cluster.nodes[leader].election.election_epoch == term
+
+
+def test_a_halted_node_grants_no_vote_and_refuses_heartbeats() -> None:
+    """Fail-stop: a halted node behaves as crashed for Raft. It cannot reliably persist a
+    vote, so it grants none (nor a pre-vote) and adopts no newer term; it does not ack a
+    leader's heartbeat (whose acks count toward the lease). Nothing is persisted."""
+    saved: list[tuple[int, str | None]] = []
+    node = core("b", persist=lambda term, voted_for: saved.append((term, voted_for)))
+    node.halt(1.0, "ledger failed: fsync failed")
+    for pre_vote in (True, False):
+        reply = node.on_vote_request(VoteRequest(5, "a", 9, 9, pre_vote=pre_vote), 2.0)
+        assert not reply.granted, f"pre_vote={pre_vote}"
+    assert not node.on_heartbeat(Heartbeat(5, "a"), 2.0).success
+    assert (node.term, node.voted_for, node.leader_id, saved) == (0, None, None, [])
+    assert node.campaign(50.0) == [], "and it never campaigns"

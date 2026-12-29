@@ -70,6 +70,7 @@ class Accepted:
     hint: Position = ORIGIN  # refusal: the follower's commit position, where the leader resumes
     truncated_to: Position | None = None  # entries after this position were dropped first
     appended: tuple[Entry, ...] = ()
+    commit: Position = ORIGIN  # success: the follower's commit position afterwards
 
 
 class RaftLog:
@@ -119,7 +120,7 @@ class RaftLog:
         """Append an entry that continues this log (the leader's own, or a follower's)."""
         last = self.last()
         position = entry.position
-        if not (position[0] > last[0] and position[1] == 1 or position == (last[0], last[1] + 1)):
+        if not _continues(last, position):
             raise ValueError(f"entry {position} does not continue the log after {last}")
         self._index[position] = len(self.entries)
         self.entries.append(entry)
@@ -137,6 +138,16 @@ class RaftLog:
 
     def accept(self, prev: Position, entries: Iterable[Entry], leader_commit: Position) -> Accepted:
         """Follower side of AppendEntries (§5.3): the consistency check and log repair."""
+        result = self.plan_accept(prev, entries, leader_commit)
+        if result.success:
+            self.apply_accept(result)
+        return result
+
+    def plan_accept(self, prev: Position, entries: Iterable[Entry], leader_commit: Position) -> Accepted:
+        """What ``accept`` would do, changing nothing: a node with a disk writes the
+        truncation and the entries first and applies the plan only once they are written
+        (``NodeLog.accept``). Raises ``LogSafetyError`` (a committed entry would be dropped)
+        or ``ValueError`` (an entry that does not continue the log) before any change."""
         if not self.contains(prev):
             return Accepted(False, hint=self.commit)
         truncated_to = None
@@ -144,18 +155,31 @@ class RaftLog:
         match = prev
         for entry in entries:
             position = entry.position
-            if position in self._index and self.before(position) == match:
-                match = position  # already here, after the same entry
-                continue
-            if self.last() != match:
-                truncated_to = match
-                self.truncate_after(match)
-            self.append(entry)
+            if not appended and truncated_to is None:
+                if position in self._index and self.before(position) == match:
+                    match = position  # already here, after the same entry
+                    continue
+                if self.last() != match:
+                    if match < self.commit:
+                        raise LogSafetyError(
+                            f"truncating to {match} would drop committed entries up to {self.commit}"
+                        )
+                    truncated_to = match
+            if not _continues(match, position):
+                raise ValueError(f"entry {position} does not continue the log after {match}")
             appended.append(entry)
             match = position
         # Only the entries this request matched are known to be the leader's.
-        self.commit = max(self.commit, min(leader_commit, match))
-        return Accepted(True, match=match, truncated_to=truncated_to, appended=tuple(appended))
+        commit = max(self.commit, min(leader_commit, match))
+        return Accepted(True, match=match, truncated_to=truncated_to, appended=tuple(appended), commit=commit)
+
+    def apply_accept(self, plan: Accepted) -> None:
+        """Make the log what *plan* (from ``plan_accept`` on this log, unchanged since) says."""
+        if plan.truncated_to is not None:
+            self.truncate_after(plan.truncated_to)
+        for entry in plan.appended:
+            self.append(entry)
+        self.commit = plan.commit
 
     def advance_commit(self, position: Position) -> bool:
         if position <= self.commit:
@@ -190,6 +214,11 @@ class RaftLog:
         self.base = self.entries[drop - 1].position
         del self.entries[:drop]
         self._index = {entry.position: i for i, entry in enumerate(self.entries)}
+
+
+def _continues(last: Position, position: Position) -> bool:
+    """Whether an entry at *position* may follow one at *last* (the next term's first, or the next)."""
+    return position[0] > last[0] and position[1] == 1 or position == (last[0], last[1] + 1)
 
 
 def commit_position(

@@ -31,6 +31,9 @@ election simulator's checks:
   truncates it;
 * a follower's repair hint (its commit position) is in the leader's log.
 
+A follower whose disk write fails halts with its log unchanged and behaves as crashed
+until restarted (scenarios only).
+
 Liveness, at the end of every run (after the election simulator's check): with no new
 writes, every node applies the stable leader's whole log within ``CONVERGE_S``.
 
@@ -67,6 +70,9 @@ class LogSimConfig(SimConfig):
     # answered; a step-down (the senders cancelled) forgets the requests in flight
     forget_cancelled_sends: bool = False
     drop_after_step_down: bool = False  # mutation (fix 2 removed): a deposed leader drops never-sent entries
+    # mutation: a follower whose disk write fails keeps the entries in memory, its disk
+    # stays behind, and it keeps answering from memory (instead of halting, memory unchanged)
+    memory_before_disk: bool = False
 
 
 class LogNode(SimNode):
@@ -75,6 +81,7 @@ class LogNode(SimNode):
     def boot(self, true_now: float) -> None:
         stored: tuple[list[Entry], Position] = getattr(self, "stored", ([], ORIGIN))
         self.stored = stored
+        self.disk_broken = False  # memory_before_disk: nothing reaches the disk any more
         super().boot(true_now)
         self.log = RaftLog(entries=stored[0], commit=stored[1])
         on_applied = getattr(self.config, "vote_on_applied", False)
@@ -92,6 +99,8 @@ class LogNode(SimNode):
         self.pending: dict[Position, float] = {}  # leader: client writes and their deadlines
 
     def persist(self, marker: Position | None = None) -> None:
+        if self.disk_broken:
+            return
         self.stored = (list(self.log.entries), self.stored[1] if marker is None else marker)
 
 
@@ -105,6 +114,7 @@ class LogSimulation(Simulation):
         self.refused: set[Position] = set()  # writes answered "not applied"
         self.clients = 0
         self.campaigners: set[str] | None = None  # scenarios: only these nodes' vote requests travel
+        self.disk_fails: set[str] = set()  # scenarios: these nodes' next log write fails
         del self.stats["acknowledged"]  # the election simulator's count; commits are counted here
         self.stats.update(committed=0, not_applied=0, unknown=0, repairs=0, truncations=0)
 
@@ -300,6 +310,9 @@ class LogSimulation(Simulation):
                 f"{node.id} leads term {core.term} and got AppendEntries of that term from {source}"
             )
         try:
+            if node.id in self.disk_fails:
+                if self.write_fails(node, source, node.log.plan_accept(prev, entries, commit)):
+                    return
             result = node.log.accept(prev, entries, commit)
         except LogSafetyError as exc:
             raise Violation(f"{node.id}: {exc}") from None
@@ -311,6 +324,20 @@ class LogSimulation(Simulation):
         node.persist()
         self.apply(node)
         self.send(node.id, source, ("ae_reply", term, result.success, result.match, result.hint))
+
+    def write_fails(self, node: LogNode, source: str, plan: raft_log.Accepted) -> bool:
+        """A follower's disk write fails: it halts with its log unchanged (disk before
+        memory), and a halted node behaves as crashed. Mutated: memory takes the entries."""
+        if not plan.success or not (plan.appended or plan.truncated_to is not None):
+            return False  # nothing to write
+        self.disk_fails.discard(node.id)
+        if not getattr(self.config, "memory_before_disk", False):
+            node.up = False
+            return True
+        node.disk_broken = True
+        node.log.apply_accept(plan)
+        self.send(node.id, source, ("ae_reply", node.core.term, False, ORIGIN, node.log.commit))
+        return True
 
     def on_append_reply(
         self, node: LogNode, source: str, term: int, success: bool, match: Position, hint: Position

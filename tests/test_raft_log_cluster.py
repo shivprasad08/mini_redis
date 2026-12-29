@@ -246,3 +246,121 @@ async def test_an_append_entries_conflict_below_the_commit_halts_the_follower(pc
     assert follower.ledger.record_count == records
     halted = await cluster.command("node-b", "GET", "k")
     assert halted.startswith(b"-ERR node halted: log safety check failed (AppendEntries conflict"), halted
+
+
+# ── a node never acknowledges or acts on what it has not written (CI run 52530142990) ──
+
+
+def _append(follower, prev, entries, commit) -> replication_pb2.AppendEntriesRequest:
+    return replication_pb2.AppendEntriesRequest(
+        term=follower.election.election_epoch,
+        leader_id="node-a",
+        prev_term=prev[0],
+        prev_seq=prev[1],
+        entries=[entry_to_proto(e) for e in entries],
+        commit_term=commit[0],
+        commit_seq=commit[1],
+    )
+
+
+async def _committed_follower(cluster, node_id: str = "node-b"):
+    assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
+    follower = cluster.nodes[node_id]
+    log = follower.election.node_log
+    await _wait_until(
+        lambda: log.commit == log.last() and log.applied == log.last(), 5, f"{node_id} committed"
+    )
+    cluster.faults.block("node-a", node_id, {"AppendEntries"})  # only this test's requests reach it
+    return follower, log
+
+
+async def test_a_halted_follower_refuses_append_entries_it_could_not_persist(pcluster) -> None:  # noqa: F811
+    """A follower whose ledger failed refuses every AppendEntries before touching its
+    log. Before, it took the entries into memory, failed to persist them, and then
+    answered a request without entries (prev = those entries) with success: the leader
+    recorded entries the node never wrote as replicated, its sender went idle, and the
+    restarted node (log back at its disk) was never sent them (CI run 52530142990)."""
+    cluster = await pcluster(write_mode="quorum")
+    follower, log = await _committed_follower(cluster)
+    follower.ledger._commit.fail("fsync failed: injected")  # halts node-b
+    last, commit = log.last(), log.commit
+    entry = Entry(last[0], last[1] + 1, Write("SET", b"x", b"1"))
+    first = await follower.replica_servicer.AppendEntries(_append(follower, last, [entry], commit), None)
+    assert not first.success
+    assert log.last() == last and log.commit == commit, "nothing it could not write is in its log"
+    empty = await follower.replica_servicer.AppendEntries(_append(follower, entry.position, [], commit), None)
+    assert not empty.success, "never acknowledges an entry it does not hold durably"
+    again = await follower.replica_servicer.AppendEntries(_append(follower, last, [], commit), None)
+    assert not again.success, "a halted node behaves as crashed: it refuses even a matching request"
+
+
+class _FailingFile:
+    def __init__(self, real) -> None:
+        self._real = real
+
+    def write(self, data: bytes) -> int:
+        raise OSError(28, "No space left on device")
+
+    def __getattr__(self, name: str):
+        return getattr(self._real, name)
+
+
+async def test_a_failed_write_of_new_entries_leaves_the_followers_log_unchanged(pcluster) -> None:  # noqa: F811
+    """Persist first: a follower writes the entries (and any truncation) to its ledger
+    before its log and commit point change, so a write that fails leaves memory exactly
+    as it was; the reply is a refusal and the node halts (fail-stop)."""
+    cluster = await pcluster(write_mode="quorum")
+    follower, log = await _committed_follower(cluster)
+    last, commit, entries = log.last(), log.commit, list(log.log.entries)
+    follower.ledger._file = _FailingFile(follower.ledger._file)
+    entry = Entry(last[0], last[1] + 1, Write("SET", b"x", b"1"))
+    reply = await follower.replica_servicer.AppendEntries(
+        _append(follower, last, [entry], entry.position), None
+    )
+    assert not reply.success
+    assert (log.last(), log.commit, list(log.log.entries)) == (last, commit, entries), "memory unchanged"
+    assert follower.store.get(b"x") is None, "nothing applied"
+    halted = await cluster.command("node-b", "GET", "before")
+    assert halted.startswith(b"-ERR node halted: ledger failed (write failed: OSError"), halted
+
+
+async def test_a_halted_follower_catches_up_after_a_restart_without_a_new_write(pcluster) -> None:  # noqa: F811
+    """The never_sent rejoin stall: node-c halts, the leader commits a write with node-b,
+    node-c restarts from its disk and must catch up from the leader's retries alone."""
+    cluster = await pcluster(write_mode="quorum")
+    assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
+    node_c = cluster.nodes["node-c"]
+    log_c = node_c.election.node_log
+    await _wait_until(lambda: log_c.applied == log_c.last(), 5, "node-c applied before")
+    node_c.ledger._commit.fail("fsync failed: injected")  # node-c halts
+    assert await leader_write(cluster, "node-a", "SET", "x", "1", followers=["node-b"]) == b"+OK"
+    await asyncio.sleep(0.5)  # the leader's sender has had its exchanges with halted node-c
+    await cluster.stop("node-c")
+    await cluster.start("node-c")
+    await _wait_until(lambda: cluster.in_sync("node-c", "node-a"), 10, "restarted node-c catches up")
+    assert cluster.nodes["node-c"].store.get(b"x") == b"1"
+
+
+async def test_a_cluster_with_one_halted_node_elects_and_commits_with_the_other_two(pcluster) -> None:  # noqa: F811
+    cluster = await pcluster(write_mode="quorum")
+    assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
+    cluster.nodes["node-c"].ledger._commit.fail("fsync failed: injected")  # node-c halts
+    node_a = cluster.nodes["node-a"]
+    term = node_a.election.election_epoch
+    node_a.election.observe_higher_epoch(term + 1)  # node-a steps down: a new election, node-c refusing votes
+    await _wait_until(
+        lambda: (
+            [n for n in cluster.primaries() if n != "node-c"]
+            and cluster.nodes["node-c"].election.role != "primary"
+        ),
+        15,
+        "node-a or node-b elected",
+    )
+    leader = cluster.primaries()[0]
+    assert leader in ("node-a", "node-b") and cluster.nodes[leader].election.election_epoch > term
+    assert (
+        await leader_write(
+            cluster, leader, "SET", "after", "2", followers=[n for n in ("node-a", "node-b") if n != leader]
+        )
+        == b"+OK"
+    )

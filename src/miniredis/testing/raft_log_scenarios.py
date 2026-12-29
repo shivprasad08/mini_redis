@@ -9,7 +9,10 @@ that random faults almost never open.
   request in flight whose reply is lost, and with a second write that never left it.
   The first must stay counted as sent (fix 1: an entry counts as sent once its request
   is sent) and nothing may be dropped after the step-down (fix 2: the truncate
-  invariant); otherwise the next leader commits a write answered "not applied".
+  invariant); otherwise the next leader commits a write answered "not applied";
+* ``run_disk_failure``: a follower's disk write fails as entries arrive. It must halt
+  with its log unchanged (disk before memory); a follower that keeps them in memory
+  only acknowledges an entry it does not hold on disk, and loses it at its restart.
 """
 
 from __future__ import annotations
@@ -123,3 +126,25 @@ def run_step_down_in_flight(seed: int, **config: Any) -> dict[str, int]:
         raise Violation("n1 was not elected")
     sim.run_until(sim.t + 3, lambda: all(sim.node(n).log.applied >= x for n in ("n0", "n1", "n2", "n3")))
     return {**sim.stats, "x_applied": int(n1.log.applied >= x)}
+
+
+def run_disk_failure(seed: int, **config: Any) -> dict[str, int]:
+    """n0 sends X to n1 and n2 only (n3 and n4 cannot hear it); n2's disk write of X
+    fails. Then n0 and n1 crash, n2 restarts (from its disk) and n3 campaigns: elected
+    with n2 and n4, it lacks X, so X must not have been committed. Ends with a Violation
+    only if a rule is broken."""
+    sim = _scenario(seed, **config)
+    n0, n3 = sim.node("n0"), sim.node("n3")
+    sim.cut |= {frozenset({"n0", "n3"}), frozenset({"n0", "n4"})}
+    sim.disk_fails = {"n2"}
+    sim.client_write(n0)
+    x = n0.log.last()
+    sim.run_until(sim.t + 2, lambda: n0.log.commit >= x)
+    committed = n0.log.commit >= x
+    sim.groups = {"n0": 1, "n1": 1, "n2": 0, "n3": 0, "n4": 0}  # what n0 has in flight is lost
+    sim.run_until(sim.t + 0.1)
+    sim.node("n0").up = sim.node("n1").up = sim.node("n2").up = False
+    sim._on_restart("n2")
+    sim.cut.clear()
+    _elect(sim, "n3")  # possible: n2 and n4 lack X, so X must not be committed
+    return {**sim.stats, "x_committed": int(committed), "n3_elected": int(n3.leading != 0)}

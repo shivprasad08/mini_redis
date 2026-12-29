@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-29, on `test/primaries-sampler-race` (from `main` at 32938c4).
+Last updated: 2026-12-29, on `fix/async-fsync-batching` (from `main` at 330e7ce).
 
 ## Phases
 
@@ -211,6 +211,28 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    The same branch carries the golden case and stress notes above, committed after PR #28
    was pushed and so left out of it.
    Bully and Ring keep the P4 `Replicator` (lab modes).
+   After PR #29 (CI run 52530142990), on `fix/async-fsync-batching`, two P5 fixes:
+   - Async writes wait for the leader's own fsync outside the commit lock again (P5 had
+     moved it inside, so concurrent writes stopped sharing fsyncs: 50 leader fsyncs for 50
+     writes, against 6-7 before P5). The quorum commit wait stays under the lock (P9).
+   - Halted follower: entries are written to the ledger before the log changes, and a
+     halted node refuses AppendEntries, votes, pre-votes and heartbeats until restarted.
+     Before, a halted node took entries into memory, then answered a later empty request
+     with success: its leader stopped sending, so after a restart it did not catch up
+     (`never_sent` failure), and its acknowledgement could count toward a commit. The
+     simulator's `run_disk_failure` scenario catches the old order (mutation
+     `memory_before_disk`). See flaky_tests.md.
+   - Checks on c949ed2: stress item-a 30/30 linearizable, 0 errors
+     (`artifacts/stress/20261229-194405`); p 30/30 linearizable, 0 errors
+     (`artifacts/stress/20261229-195839`); `never_sent` 30/30 in python:3.11 and in
+     python:3.13 containers (1/30 failed on 3.11 before the fix).
+   - PR #30 CI (run 52552487518): `Deliveries.stop()` (membership/quorum.py, from PR #27)
+     spun forever on Python 3.12+ when a delivery had just finished (`gather` over finished
+     tasks completes without yielding, so the done callback that untracks the task never
+     ran). Fixed: it waits only for unfinished tasks, re-cancels, and is bounded
+     (`STOP_TIMEOUT_SECONDS`); idempotent. Other owners checked: none loops over its tracked
+     tasks like this, and their loops end on a closed flag. The silent-voter test no longer
+     assumes the COMMIT is still pending (failed on macos py3.11). See flaky_tests.md.
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
    mark transactions the node already knows).
