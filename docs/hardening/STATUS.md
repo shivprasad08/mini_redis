@@ -222,6 +222,10 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      (`never_sent` failure), and its acknowledgement could count toward a commit. The
      simulator's `run_disk_failure` scenario catches the old order (mutation
      `memory_before_disk`). See flaky_tests.md.
+   - Checks on c949ed2: stress item-a 30/30 linearizable, 0 errors
+     (`artifacts/stress/20261229-194405`); p 30/30 linearizable, 0 errors
+     (`artifacts/stress/20261229-195839`); `never_sent` 30/30 in python:3.11 and in
+     python:3.13 containers (1/30 failed on 3.11 before the fix).
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
    mark transactions the node already knows).
