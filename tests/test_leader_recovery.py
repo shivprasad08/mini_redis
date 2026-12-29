@@ -22,8 +22,10 @@ import re
 import shutil
 import socket
 import sys
-from collections.abc import Callable, Collection
+import time
+from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
+from typing import TypeVar
 
 import grpc
 import pytest
@@ -38,7 +40,8 @@ from miniredis.protocol import Command
 from miniredis.pubsub import PubSub
 from miniredis.replication.progress import EMPTY_HISTORY_DIGEST, ReplicationProgress
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer, Replicator
+from miniredis.replication.replica_servicer import ReplicaServicer
+from miniredis.replication.replicator import Replicator
 from miniredis.replication.sync import sync_state_from_primary
 from miniredis.storage import Store
 
@@ -273,6 +276,7 @@ def _free_ports(count: int, exclude: Collection[int] = ()) -> list[int]:
 # outgoing connection's ephemeral port) can take one in between. Starting a node retries
 # with fresh ports when that happens.
 PORT_ATTEMPTS = 4
+_T = TypeVar("_T")
 _ADDR_IN_USE = {errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", errno.EADDRINUSE)}
 
 
@@ -281,6 +285,21 @@ def _is_port_conflict(exc: BaseException) -> bool:
         return True
     # grpc.aio reports a failed bind as RuntimeError("Failed to bind to address ...").
     return isinstance(exc, RuntimeError) and "Failed to bind" in str(exc)
+
+
+async def start_with_port_retry(setup: Callable[[], Awaitable[_T]]) -> _T:
+    """Run *setup* again after a bind conflict, up to PORT_ATTEMPTS times. For harnesses
+    that wire nodes by hand (LocalCluster.start has its own retry): *setup* picks fresh
+    ports itself on every call (``_free_ports``) and stops whatever it started before it
+    raises, so a retry starts clean."""
+    for attempt in range(1, PORT_ATTEMPTS + 1):
+        try:
+            return await setup()
+        except Exception as exc:
+            if attempt == PORT_ATTEMPTS or not _is_port_conflict(exc):
+                raise
+            logging.getLogger(__name__).warning("bind conflict on attempt %s, new ports: %r", attempt, exc)
+    raise AssertionError("unreachable")
 
 
 class FaultInjector:
@@ -537,6 +556,14 @@ async def cluster_factory():
 VOTE_RPCS = {"PreVote", "RequestVote"}
 
 
+def election_bound(cluster: LocalCluster, node_id: str) -> float:
+    """Time for a leader to be elected under Raft, from *node_id*'s config: three election
+    rounds (each at most T_min of stickiness plus a timeout of up to T_max = 2 * T_min) plus
+    1.5 s for stalls and sync: 3 * (T_min + T_max) + 1.5 s (15 s at the default T_min)."""
+    t_min = cluster.config(node_id).raft_election_timeout_ms / 1000
+    return 3 * (t_min + 2 * t_min) + 1.5
+
+
 async def steer_election(
     cluster: LocalCluster, winner: str, timeout: float = 15, followers: list[str] | None = None
 ) -> None:
@@ -550,9 +577,11 @@ async def steer_election(
     for source, target in losers:
         cluster.faults.block(source, target, VOTE_RPCS)
     try:
-        await _wait_until(
+        await _wait_until_or_dump(
+            cluster,
             lambda: (
                 cluster.primaries() == [winner]
+                and cluster.nodes[winner].dispatcher.writes_enabled  # Raft log: its NOOP is applied
                 and all(
                     cluster.follows(n, winner) and _synced_epoch(cluster, n, winner)
                     for n in (followers if followers is not None else cluster.nodes)
@@ -574,6 +603,55 @@ async def steer_election(
 # timeouts (item (a): maybe applied), is returned to the test as it is.
 NOT_PRIMARY = b"-ERR node is not primary"
 RESTEER_LIMIT = 3  # more than this in one test is leadership churn: fail, do not retry
+
+
+def _lease(core: object) -> str:
+    deadline = getattr(core, "lease_deadline", None)
+    if deadline is None:
+        return "n/a"  # Bully/Ring: no lease
+    left = deadline - time.monotonic()  # RaftElection's clock
+    if getattr(core, "role", None) != "leader":
+        return "none (not leader)"
+    return f"valid {left:.2f}s left" if left > 0 else f"expired {-left:.2f}s ago"
+
+
+def election_state(cluster: LocalCluster) -> str:
+    """Each running node's term, role, vote, lease, log positions and whether it serves
+    writes: what a timed-out wait (election, or one inside a test) needs to be diagnosed."""
+    lines = []
+    for node_id, node in sorted(cluster.nodes.items()):
+        election = node.election
+        core = getattr(election, "core", None)
+        log = getattr(election, "node_log", None)
+        lines.append(
+            f"  {node_id}: term={getattr(core, 'term', election.election_epoch)} role={election.role} "
+            f"voted_for={getattr(core, 'voted_for', None)} leader={election.current_primary_id} "
+            f"lease={_lease(core)} "
+            f"last_log={log.last() if log is not None else None} "
+            f"commit={log.commit if log is not None else None} "
+            f"applied={log.applied if log is not None else None} "
+            f"writes_enabled={node.dispatcher.writes_enabled}"
+        )
+    return "\n".join(lines)
+
+
+async def _wait_until_or_dump(
+    cluster: LocalCluster, predicate: Callable[[], bool], timeout: float, message: str
+) -> None:
+    try:
+        await _wait_until(predicate, timeout, message)
+    except AssertionError as exc:
+        raise AssertionError(f"{exc}\n{election_state(cluster)}") from None
+
+
+async def wait_for_or_dump(
+    cluster: LocalCluster, awaitable: Awaitable[_T], timeout: float, message: str
+) -> _T:
+    """``asyncio.wait_for`` that, on timeout, fails with every node's election state."""
+    try:
+        return await asyncio.wait_for(awaitable, timeout)
+    except TimeoutError:
+        raise AssertionError(f"{message}: not within {timeout}s\n{election_state(cluster)}") from None
 
 
 async def resteer(cluster: LocalCluster, node: str, reason: str, followers: list[str] | None = None) -> None:
@@ -640,7 +718,9 @@ async def test_fresh_bootstrap_initial_primary(cluster_factory, election_algo: s
         lambda: (
             cluster.in_sync("node-b", "node-a")
             and cluster.in_sync("node-c", "node-a")
-            and cluster.nodes["node-a"].progress.snapshot().last_applied_sequence == 1
+            # the Raft log's term starts with its NOOP (entry 1)
+            and cluster.nodes["node-a"].progress.snapshot().last_applied_sequence
+            == (2 if election_algo == "raft" else 1)
         ),
         timeout=5,
         message="bootstrap write replicated",
@@ -661,6 +741,41 @@ async def test_harness_moves_a_node_off_a_port_taken_before_its_first_start(clus
         squatter.close()
     assert cluster.tcp["node-b"] != taken
     assert await cluster.command("node-b", "PING") == b"+PONG"
+
+
+async def test_start_with_port_retry_starts_again_on_fresh_ports_after_a_bind_conflict() -> None:
+    """Hand-wired harnesses (test_split_brain, test_election, test_election_comparison,
+    test_mutex_integration) start through start_with_port_retry."""
+    squatter = socket.socket()
+    squatter.bind(("127.0.0.1", 0))
+    squatter.listen()
+    taken = squatter.getsockname()[1]
+    tried: list[int] = []
+
+    async def setup() -> asyncio.Server:
+        tried.append(taken if not tried else _free_ports(1)[0])
+        return await asyncio.start_server(lambda r, w: None, "127.0.0.1", tried[-1])
+
+    try:
+        server = await start_with_port_retry(setup)
+    finally:
+        squatter.close()
+    server.close()
+    await server.wait_closed()
+    assert tried[0] == taken and len(tried) == 2
+
+
+async def test_start_with_port_retry_does_not_retry_other_errors() -> None:
+    calls = 0
+
+    async def setup() -> None:
+        nonlocal calls
+        calls += 1
+        raise ValueError("not a port conflict")
+
+    with pytest.raises(ValueError):
+        await start_with_port_retry(setup)
+    assert calls == 1
 
 
 class _ScriptedCluster:
@@ -724,6 +839,20 @@ async def test_leader_write_resteers_on_not_primary_and_fails_on_churn(monkeypat
     with pytest.raises(AssertionError, match="leadership churn: 4 re-steers"):
         for _ in range(3):
             await leader_write(churn, "node-a", "SET", "k", str(_))
+
+
+async def test_leader_write_surfaces_an_outcome_unknown_reply_and_never_resends(monkeypatch) -> None:
+    """P5: only "not primary" (nothing applied) is retried; "write outcome unknown" may
+    still be committed, so the helper returns it after one send."""
+
+    async def steer(cluster, node, **kwargs) -> None:
+        raise AssertionError("no re-steer for an outcome-unknown reply")
+
+    monkeypatch.setattr(sys.modules[__name__], "steer_election", steer)
+    unknown = b"-ERR write outcome unknown (not committed within 2s)"
+    cluster = _ScriptedCluster([unknown, b"+OK"])
+    assert await leader_write(cluster, "node-a", "SET", "k", "v") == unknown
+    assert cluster.sent == 1
 
 
 async def test_leader_write_steers_a_stepped_down_leader_back_in(cluster_factory) -> None:
@@ -825,13 +954,15 @@ async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
     assert (await cluster.command("node-a", "SET", "after", "conflict")).startswith(b"-ERR")
     assert await cluster.command("node-c", "GET", "after") == b"failover"
 
-    # Replication resumes to the rejoined node.
+    # Replication resumes to the rejoined node. Under the Raft log the term's NOOP is
+    # its entry 1, so the two writes of this term are entries 2 and 3.
+    writes = 3 if election_algo == "raft" else 2
     assert await leader_write(cluster, "node-c", "SET", "resumed", "yes") == b"+OK"
     await _wait_until(
         lambda: (
             cluster.in_sync("node-a", "node-c")
             and cluster.in_sync("node-b", "node-c")
-            and cluster.nodes["node-c"].progress.snapshot().last_applied_sequence == 2
+            and cluster.nodes["node-c"].progress.snapshot().last_applied_sequence == writes
         ),
         timeout=10,
         message="replication resumes to every replica",
@@ -844,7 +975,7 @@ async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
     for node_id in ("node-a", "node-b"):
         assert report[node_id]["status"] == "IN_SYNC", report[node_id]
         assert report[node_id]["epoch"] == failover_epoch
-        assert report[node_id]["last_applied_sequence"] == 2
+        assert report[node_id]["last_applied_sequence"] == writes
         assert report[node_id]["history_digest"] == leader_digest
     assert cluster.max_concurrent_primaries == 1
 
@@ -871,10 +1002,7 @@ async def test_fast_restart_before_failure_detection(cluster_factory, tmp_path: 
                 shutil.rmtree(item) if item.is_dir() else item.unlink()
     await cluster.start("node-a")  # well inside the followers' election timeout
 
-    # Three election rounds (each at most T_min of stickiness plus a timeout of up to
-    # T_max = 2 * T_min) plus 1.5 s for stalls and sync: 3 * (T_min + T_max) + 1.5 s.
-    t_min = cluster.config("node-b").raft_election_timeout_ms / 1000
-    deadline = 3 * (t_min + 2 * t_min) + 1.5
+    deadline = election_bound(cluster, "node-b")
 
     def settled() -> bool:
         leaders = cluster.primaries()
@@ -917,9 +1045,9 @@ async def test_rejoin_under_rpc_failures_reports_honestly(cluster_factory, tmp_p
     assert report["node-a"]["status"] == "UNREACHABLE"
 
     # Partially heal: node-a can see the leader but cannot fetch its state
-    # (neither a full snapshot nor a Merkle repair).
+    # (neither a full snapshot nor a Merkle repair, nor the Raft log's entries).
     cluster.faults.heal()
-    cluster.faults.isolate("node-a", rpcs={"SyncSnapshot", "MerkleBegin", "ReplicateWrite"})
+    cluster.faults.isolate("node-a", rpcs={"SyncSnapshot", "MerkleBegin", "ReplicateWrite", "AppendEntries"})
     await _wait_until(lambda: cluster.follows("node-a", "node-c"), 10, "node-a follows node-c")
     await asyncio.sleep(0.5)
     report = await cluster.staleness("node-c")
@@ -1009,8 +1137,10 @@ async def test_replica_restart_rejoins_and_catches_up(cluster_factory, tmp_path:
 
 
 async def test_replica_repairs_gap_stalled_lag_and_divergent_digest(cluster_factory) -> None:
-    """Each repair trigger of the reconciler re-syncs the replica from the leader."""
-    cluster = cluster_factory()
+    """Each repair trigger of the P4 reconciler re-syncs the replica from the leader.
+    Bully (lab mode) keeps them; under Raft the log's consistency check replaces them
+    (no gap or digest repair: test_append_entries.py, test_raft_log_cluster.py)."""
+    cluster = cluster_factory(election_algo="bully")
     await _bootstrap(cluster)
     assert await leader_write(cluster, "node-a", "SET", "k1", "v1") == b"+OK"
     await _wait_until(lambda: cluster.in_sync("node-b", "node-a"), 5, "k1 replicated")
@@ -1171,3 +1301,42 @@ async def test_ring_concurrent_circuits_never_lower_the_epoch() -> None:
         if replicator is not None:
             await replicator.aclose()
         await election.aclose()
+
+
+async def test_a_timed_out_election_wait_dumps_each_nodes_election_state(cluster_factory) -> None:
+    """Addition 3 (P5): a setup election wait that times out names, per node, its term,
+    role, vote and last log position, so a steering timeout can be diagnosed."""
+    cluster = cluster_factory()
+    await cluster.start("node-a", "node-b")
+    with pytest.raises(AssertionError) as failure:
+        await steer_election(cluster, "node-a", timeout=0.2, followers=["node-b", "node-c-missing"])
+    text = str(failure.value)
+    assert "timed out after 0.2s" in text
+    for node_id in ("node-a", "node-b"):
+        line = next(line for line in text.splitlines() if line.strip().startswith(f"{node_id}:"))
+        for field in (
+            "term=",
+            "role=",
+            "voted_for=",
+            "lease=",
+            "last_log=",
+            "commit=",
+            "applied=",
+            "writes_enabled=",
+        ):
+            assert field in line, (field, line)
+
+
+async def test_a_timed_out_wait_inside_a_test_dumps_each_nodes_state(cluster_factory) -> None:
+    """The waits inside tests (e.g. test_transactions' votes_collected pause) dump the same
+    state, so the next item (k)-style stall is diagnosable: the leader's lease included."""
+    cluster = cluster_factory(write_mode="quorum")
+    await _bootstrap(cluster)
+    with pytest.raises(AssertionError) as failure:
+        await wait_for_or_dump(cluster, asyncio.Event().wait(), 0.2, "the coordinator reaches its test pause")
+    text = str(failure.value)
+    assert text.startswith("the coordinator reaches its test pause: not within 0.2s")
+    leader = next(line for line in text.splitlines() if "role=primary" in line)
+    assert "lease=valid " in leader and "s left" in leader, leader
+    followers = [line for line in text.splitlines() if "role=replica" in line]
+    assert len(followers) == 2 and all("lease=none (not leader)" in line for line in followers), followers

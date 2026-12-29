@@ -4,9 +4,10 @@
 2. Background tasks stop, together; each owner first cancels its in-flight
    peer calls and waits (at most 1 s) for gRPC to deliver the cancellations
    (peer_channel.cancel_in_flight).
-3. Outbound channel owners close, together: replicator, links, lock manager,
-   election. Then the client connections close: the commands they were waiting
-   for have ended, and wait_closed() waits for them (Python 3.12+).
+3. Writes stop (the replicator is detached, as on a step-down), then outbound
+   channel owners close, together: replicator, links, lock manager, election.
+   Then the client connections close: the commands they were waiting for have
+   ended, and wait_closed() waits for them (Python 3.12+).
 4. The gRPC server stops (grace 0) and is awaited until terminated, so its
    handlers' cancelled calls are settled too. Then the election's watchers
    are stopped again: a Coordinator served during steps 2-3 may have
@@ -58,8 +59,11 @@ async def shutdown(node: MiniRedisNode) -> None:
         election.time_synchronizer.stop() if election and election.time_synchronizer else None,
         election.stop_background() if election is not None and hasattr(election, "stop_background") else None,
     )
-    # 3. Outbound channels: replication, links, locks, election.
-    replicator = node.dispatcher.replicator
+    # 3. Outbound channels: replication, links, locks, election. The write path is
+    #    taken away first, as a step-down does (detach_replicator): a write queued on
+    #    the commit lock is refused "not primary" instead of being appended to a closed
+    #    replicator, and no later write reaches the ledger closed in step 5.
+    replicator = node.dispatcher.detach_replicator()
     await run(
         replicator.aclose() if replicator is not None else None,
         node.links.close(),

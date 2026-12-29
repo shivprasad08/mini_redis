@@ -48,7 +48,10 @@ def parse(argv: list[str] | None = None) -> RunConfig:
     parser.add_argument(
         "--stress",
         action="store_true",
-        help="repeat the item (p) fault shape (see chaos.stress); no --nemesis",
+        help="repeat one fault shape (see chaos.stress); no --nemesis",
+    )
+    parser.add_argument(
+        "--stress-shape", choices=["p", "item-a"], default="p", help="with --stress: item (p) or item (a)"
     )
     parser.add_argument("--project", default="miniredis-chaos", help="container name prefix")
     parser.add_argument("--subnet-base", default="10.231", help="first two octets of the node networks")
@@ -79,6 +82,7 @@ def parse(argv: list[str] | None = None) -> RunConfig:
         preflight=not args.skip_preflight,
         subnet_base=args.subnet_base,
         stress=args.stress,
+        stress_shape=args.stress_shape,
         project=args.project,
         repo=Path(__file__).resolve().parents[4],
     )

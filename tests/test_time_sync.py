@@ -7,7 +7,8 @@ from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.protocol import Command
 from miniredis.pubsub import PubSub
 from miniredis.replication.proto import replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer, Replicator
+from miniredis.replication.replica_servicer import ReplicaServicer
+from miniredis.replication.replicator import Replicator
 from miniredis.server import finite_float
 from miniredis.storage import Store
 from miniredis.time_sync.clock import SynchronizedClock

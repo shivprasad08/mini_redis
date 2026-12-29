@@ -22,7 +22,9 @@ Endpoints (JSON):
 
 Errors: 400 invalid key/body, 404 unknown key or path, 405 wrong method,
 411/413 missing or oversized body, 503 cluster unavailable, 504 write sent but
-outcome unknown (not retried, see smart_client). The gateway only talks to
+outcome unknown: no reply, or the Raft log's ``write outcome unknown`` (the entry
+may still be committed); body ``{"error", "outcome": "unknown"}``, never retried
+(see smart_client). The gateway only talks to
 the cluster through the smart client; it has no access to storage,
 replication or election internals.
 

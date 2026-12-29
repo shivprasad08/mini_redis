@@ -36,7 +36,7 @@ gossip_interval_ms = 1000       # SWIM probe interval                           
 suspicion_timeout_ms = 5000     # SUSPECT -> DEAD after this long                     (--suspicion-timeout-ms)
 
 # ── replication and algorithms ────────────────────────────────────────────────
-write_mode = "async"            # "async" (fire-and-forget) or "quorum"               (--write-mode)
+write_mode = "quorum"           # "quorum" (commit on a majority) or "async"          (--write-mode)
 election_algo = "raft"          # or the "bully" / "ring" comparison modes (lab_mode) (--election-algo)
 raft_heartbeat_ms = 150         # Raft heartbeat H                                    (--raft-heartbeat-ms)
 raft_election_timeout_ms = 1500 # Raft minimum election timeout T_min                 (--raft-election-timeout-ms)

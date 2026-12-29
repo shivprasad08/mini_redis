@@ -17,7 +17,8 @@ just before the request is sent, the completion just after the reply is parsed.
   was sent. Reads that fail are recorded as ``fail`` too (the checker drops them).
 * ``unknown`` the request was sent but its outcome is not known: a timeout, a
   lost connection, or an error reply raised after replication had started
-  (``write not persisted``, ``applied but not durable``, ``UNCERTAIN``).
+  (``write not persisted``, ``applied but not durable``, ``UNCERTAIN``, and the
+  Raft log's ``write outcome unknown``: the entry may still be committed).
   ``complete_ts`` is ``null``.
 
 The error text is kept, so the checker can count quorum failures either way
@@ -40,7 +41,7 @@ from miniredis.testing.linearizability import FAIL, OK, UNKNOWN
 HISTORY_DIR = Path("artifacts") / "histories"
 
 # Error replies sent after the write may already have reached a replica or the store.
-UNKNOWN_ERRORS = ("not durable", "not persisted", "UNCERTAIN")
+UNKNOWN_ERRORS = ("not durable", "not persisted", "UNCERTAIN", "outcome unknown")
 
 
 def default_history_path(name: str) -> Path:

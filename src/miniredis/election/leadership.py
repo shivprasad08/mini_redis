@@ -304,10 +304,8 @@ class LeadershipMixin:
         self._role = "replica"
         self._current_primary_id = ""
         self._current_primary_address = ""
-        self._dispatcher.set_writes_enabled(False)  # type: ignore[attr-defined]
+        replicator = self._dispatcher.detach_replicator()  # type: ignore[attr-defined]
         self._write_gate.block_writes(reason)  # type: ignore[attr-defined]
-        replicator = self._dispatcher.replicator  # type: ignore[attr-defined]
-        self._dispatcher.set_replicator(None)  # type: ignore[attr-defined]
         if replicator is not None:
             await replicator.aclose()
         if self._progress is not None:  # type: ignore[attr-defined]

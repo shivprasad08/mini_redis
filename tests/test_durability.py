@@ -15,6 +15,8 @@ import asyncio
 import time
 from pathlib import Path
 
+import pytest
+
 from miniredis import ledger as ledger_module
 from miniredis.ledger import verify_file
 from tests.test_leader_recovery import _free_ports, _wait_until, leader_write
@@ -89,11 +91,11 @@ async def test_quorum_ok_means_the_leader_and_a_replica_fsynced_the_write(pclust
 
 
 async def test_single_node_a_read_can_see_a_write_an_os_crash_would_lose(tmp_path: Path) -> None:
-    """Characterization (documented): applied before durable. On a single node (and in
-    async mode) a read may return a write whose fsync has not finished; an OS crash
-    before the fsync loses it. Its writer never got +OK for it."""
+    """Characterization (documented): in async mode the leader applies an entry at its
+    append, before it is durable, so a read may return a write whose fsync has not
+    finished; an OS crash before the fsync loses it. Its writer never got +OK for it."""
     port, grpc_port = _free_ports(2)
-    node = await _single_node(tmp_path, port, grpc_port)
+    node = await _single_node(tmp_path, port, grpc_port, write_mode="async")
     try:
         assert await _cmd(port, "SET", "k", "old") == b"+OK"
         durable = node.ledger.durable_offset
@@ -119,17 +121,62 @@ async def test_single_node_a_read_can_see_a_write_an_os_crash_would_lose(tmp_pat
         await after_crash.stop()
 
 
-async def test_a_failed_fsync_halts_the_leader_until_a_restart(pcluster) -> None:  # noqa: F811
+async def test_single_node_quorum_reads_never_see_a_write_before_its_fsync(tmp_path: Path) -> None:
+    """Quorum mode (the default): an entry commits once a majority holds it durably, which on
+    a single node is the leader's own fsync, so no read sees it before then."""
+    port, grpc_port = _free_ports(2)
+    node = await _single_node(tmp_path, port, grpc_port, write_mode="quorum")
+    try:
+        assert await _cmd(port, "SET", "k", "old") == b"+OK"
+        fsync = _gate(node)
+        write = asyncio.ensure_future(_cmd(port, "SET", "k", "new"))
+        await _wait_until(fsync.entered.is_set, 5, "the fsync for SET k new starts")
+        assert await _cmd(port, "GET", "k") == b"old", "not committed before its fsync"
+        assert not write.done()
+        fsync.gate.set()
+        assert await write == b"+OK"
+        assert await _cmd(port, "GET", "k") == b"new"
+    finally:
+        await node.stop()
+
+
+@pytest.mark.parametrize("case", ["committed_first", "never_sent"])
+async def test_a_failed_fsync_halts_the_leader_until_a_restart(pcluster, case: str) -> None:  # noqa: F811
+    """Raft log (P5), one exact reply per case:
+
+    * committed_first: the followers fsync and acknowledge the entry, so it commits and is
+      applied, then the leader's own fsync fails: "write applied but not durable".
+    * never_sent: AppendEntries cannot leave the leader, then its fsync fails and it steps
+      down: "write outcome unknown". Not "not applied": the failed fsync may still have
+      left the entry on the leader's disk, and a restarted node-a holding it could win an
+      election and commit it, so "never applied" is not provable."""
     cluster = await pcluster(write_mode="quorum")
     assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
     leader = cluster.nodes["node-a"]
+    commit = leader.ledger._commit  # the Raft log's commit record is not waited for: let it settle
+    await _wait_until(lambda: commit.durable == commit.written, 5, "every record so far is fsynced")
     records, durable = leader.ledger.record_count, leader.ledger.durable_offset
+    followers = ("node-b", "node-c")
     fsync = _gate(leader)
-    fsync.error = OSError(5, "I/O error")
-    fsync.gate.set()
-
-    reply = await cluster.command("node-a", "SET", "lost", "x")
-    assert reply.startswith(b"-ERR write applied but not durable"), reply
+    if case == "never_sent":
+        for f in followers:
+            cluster.faults.block("node-a", f, {"AppendEntries"})
+        fsync.error = OSError(5, "I/O error")
+        fsync.gate.set()
+        reply = await cluster.command("node-a", "SET", "lost", "x")
+        assert reply == b"-ERR write outcome unknown (the leader stepped down)", reply
+        for f in followers:
+            cluster.faults.unblock("node-a", f, {"AppendEntries"})
+    else:
+        write = asyncio.ensure_future(cluster.command("node-a", "SET", "lost", "x", timeout=10))
+        await _wait_until(fsync.entered.is_set, 5, "the leader's fsync of SET lost starts")
+        position = leader.election.node_log.last()
+        await _wait_until(lambda: leader.election.node_log.applied >= position, 5, "committed and applied")
+        assert not write.done(), "no reply before the leader's own fsync returns"
+        fsync.error = OSError(5, "I/O error")
+        fsync.gate.set()
+        reply = await asyncio.wait_for(write, 10)
+        assert reply.startswith(b"-ERR write applied but not durable"), reply
     assert (await cluster.command("node-a", "GET", "before")).startswith(HALTED), "reads are refused"
     assert (await cluster.command("node-a", "SET", "after", "y")).startswith(HALTED), "writes are refused"
     assert leader.election.role == "replica", "the leader stepped down"
@@ -159,6 +206,9 @@ async def test_a_failed_fsync_halts_the_leader_until_a_restart(pcluster) -> None
         "node-a rejoins as a replica of the new leader",
     )
     assert restarted.election.role == "replica"
-    assert [restarted.store.get(k) for k in (b"before", b"lost", b"after")] == [b"1", b"x", b"y"], (
-        "caught up from the leader, including the write its own failed fsync left uncertain"
+    assert [restarted.store.get(k) for k in (b"before", b"after")] == [b"1", b"y"], (
+        "caught up from the leader"
     )
+    expected = b"x" if case == "committed_first" else None  # committed on the followers, or never sent
+    assert restarted.store.get(b"lost") == expected
+    assert cluster.nodes[other_leader() or "node-b"].store.get(b"lost") == expected

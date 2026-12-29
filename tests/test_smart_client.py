@@ -177,3 +177,59 @@ async def test_learned_members_are_dropped_after_they_leave() -> None:
     assert client.nodes == ["127.0.0.1:1", "10.0.0.4:6380"]
     await client.refresh_members()
     assert client.nodes == ["127.0.0.1:1"], "a learned node that LEFT is no longer polled"
+
+
+class OutcomeUnknownPrimary:
+    """A primary whose writes and EXEC answer the Raft log's outcome-unknown reply."""
+
+    REPLY = b"-ERR write outcome unknown (not committed within 2s)\r\n"
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def handle(self, reader, writer) -> None:
+        parser = CommandParser()
+        try:
+            while chunk := await reader.read(65536):
+                parser.feed(chunk)
+                while (command := parser.try_parse()) is not None:
+                    name = command.name
+                    self.sent.append(name)
+                    if name == "ROLE":
+                        body = json.dumps(
+                            {"node_id": "p", "role": "primary", "epoch": 1, "accepts_writes": True}
+                        ).encode()
+                        writer.write(b"$%d\r\n%s\r\n" % (len(body), body))
+                    elif name == "MEMBERS":
+                        writer.write(b"-ERR membership is not enabled on this node\r\n")
+                    elif name == "MULTI":
+                        writer.write(b"+OK\r\n")
+                    elif name in ("SET", "DEL") and "MULTI" in self.sent[-3:]:
+                        writer.write(b"+QUEUED\r\n")
+                    else:  # SET, DEL, EXEC
+                        writer.write(self.REPLY)
+                    await writer.drain()
+        finally:
+            writer.close()
+
+
+async def test_an_outcome_unknown_reply_is_surfaced_and_never_resent() -> None:
+    """P5: "-ERR write outcome unknown" means the entry may still be committed: the
+    client raises UncertainWriteError after one send, for writes and transactions."""
+    primary = OutcomeUnknownPrimary()
+    server = await asyncio.start_server(primary.handle, "127.0.0.1", 0)
+    address = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    try:
+        client = SmartClient([address], max_attempts=4, backoff=0.01)
+        with pytest.raises(UncertainWriteError, match="write outcome unknown"):
+            await client.set("k", "v")
+        assert primary.sent.count("SET") == 1, "never re-sent"
+        with pytest.raises(UncertainWriteError, match="write outcome unknown"):
+            await client.delete("k")
+        assert primary.sent.count("DEL") == 1
+        with pytest.raises(UncertainWriteError, match="write outcome unknown"):
+            await client.transaction([("SET", "a", "1")])
+        assert primary.sent.count("EXEC") == 1
+    finally:
+        server.close()
+        await server.wait_closed()

@@ -3,6 +3,8 @@ package miniredis.replication;
 
 service ReplicationService {
   rpc ReplicateWrite (WriteOp) returns (Ack);
+  // P5 (Raft): log replication; ReplicateWrite stays for the Bully and Ring lab modes.
+  rpc AppendEntries (AppendEntriesRequest) returns (AppendEntriesReply);
   rpc GetProgress (ProgressRequest) returns (ProgressResponse);
   rpc SyncSnapshot (SyncSnapshotRequest) returns (SyncSnapshotResponse);
   // Merkle anti-entropy: a frozen view of the primary at one replication sequence.
@@ -35,6 +37,44 @@ message WriteOp {
   bool history_check = 13;
   uint64 prev_epoch = 14;
   int64 prev_sequence = 15;
+}
+
+// P5: Raft log replication. Positions are (term, sequence in that term).
+
+message LogEntry {
+  uint64 term = 1;
+  int64 seq = 2;
+  string op_type = 3;            // SET, DEL, EXPIRE, TXN or NOOP
+  bytes key = 4;
+  bytes value = 5;
+  int64 ttl_seconds = 6;
+  int64 expiry_deadline_ms = 7;
+  string fencing_token = 8;
+}
+
+message AppendEntriesRequest {
+  uint64 term = 1;
+  string leader_id = 2;
+  uint64 prev_term = 3;          // the position right before entries, in the leader's log
+  int64 prev_seq = 4;
+  repeated LogEntry entries = 5;
+  uint64 commit_term = 6;        // the leader's commit position
+  int64 commit_seq = 7;
+  uint64 lamport_timestamp = 8;
+  bool install_snapshot = 9;     // the leader no longer holds the entries this follower needs
+  string sender_id = 10;         // M17 FIFO link stamp
+  uint64 link_seq = 11;
+  string link_incarnation = 12;
+}
+
+message AppendEntriesReply {
+  uint64 term = 1;
+  bool success = 2;
+  uint64 match_term = 3;         // success: the last position that matches the leader's log
+  int64 match_seq = 4;
+  uint64 hint_term = 5;          // refusal: the follower's commit position
+  int64 hint_seq = 6;
+  uint64 lamport_timestamp = 7;
 }
 
 message Ack {

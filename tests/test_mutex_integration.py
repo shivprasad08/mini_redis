@@ -4,7 +4,8 @@ Tests multi-node Ricart-Agrawala coordination, fencing tokens, timeouts, and cen
 """
 
 import asyncio
-import socket
+from collections.abc import Callable
+from typing import Any
 
 import grpc
 import pytest
@@ -19,6 +20,7 @@ from miniredis.mutex.service import MutexServicer
 from miniredis.protocol import Command, CommandParser, ErrorReply
 from miniredis.pubsub import PubSub
 from miniredis.storage import Store
+from tests.test_leader_recovery import _free_ports, start_with_port_retry
 
 
 def decode_resp(data: bytes):
@@ -32,10 +34,38 @@ def decode_resp(data: bytes):
     return res
 
 
-def find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        return s.getsockname()[1]
+Build = Callable[[list[str]], tuple[list[Any], list[tuple[str, MutexServicer]]]]
+
+
+async def _stop(managers: list[Any], servers: list[grpc.aio.Server]) -> None:
+    for manager in managers:
+        await manager.stop()
+    for server in servers:
+        await server.stop(grace=0)
+
+
+async def _on_fresh_ports(count: int, build: Build) -> tuple[list[str], list[Any], list[grpc.aio.Server]]:
+    """*count* fresh addresses; *build* makes the managers (to stop at the end) and the
+    servicers to serve, each at its address. After a bind conflict everything is stopped
+    and built again on new ports (shared helper: tests/test_leader_recovery.py)."""
+
+    async def setup() -> tuple[list[str], list[Any], list[grpc.aio.Server]]:
+        addresses = [f"127.0.0.1:{port}" for port in _free_ports(count)]
+        managers, served = build(addresses)
+        servers: list[grpc.aio.Server] = []
+        try:
+            for address, servicer in served:
+                server = grpc.aio.server()
+                servers.append(server)
+                mutex_pb2_grpc.add_MutexServiceServicer_to_server(servicer, server)
+                server.add_insecure_port(address)
+                await server.start()
+        except BaseException:
+            await _stop(managers, servers)
+            raise
+        return addresses, managers, servers
+
+    return await start_with_port_retry(setup)
 
 
 class DummyStreamWriter:
@@ -58,43 +88,19 @@ class TestRicartAgrawalaCluster:
     async def test_three_node_ricart_agrawala_mutual_exclusion(self):
         """Test that across 3 nodes, only one can hold the lock at a time,
         and deferred requests are granted in Lamport order upon release."""
-        port_a = find_free_port()
-        port_b = find_free_port()
-        port_c = find_free_port()
 
-        addr_a = f"127.0.0.1:{port_a}"
-        addr_b = f"127.0.0.1:{port_b}"
-        addr_c = f"127.0.0.1:{port_c}"
+        def build(addresses: list[str]):
+            peer_map = dict(zip(["node-a", "node-b", "node-c"], addresses, strict=True))
+            clocks = [LamportClock() for _ in addresses]
+            managers = [
+                RicartAgrawalaManager(node_id, peer_map, lamport_clock=clock)
+                for node_id, clock in zip(peer_map, clocks, strict=True)
+            ]
+            served = [(a, MutexServicer(m, c)) for a, m, c in zip(addresses, managers, clocks, strict=True)]
+            return managers, served
 
-        peer_map = {
-            "node-a": addr_a,
-            "node-b": addr_b,
-            "node-c": addr_c,
-        }
-
-        clock_a = LamportClock()
-        clock_b = LamportClock()
-        clock_c = LamportClock()
-
-        mgr_a = RicartAgrawalaManager("node-a", peer_map, lamport_clock=clock_a)
-        mgr_b = RicartAgrawalaManager("node-b", peer_map, lamport_clock=clock_b)
-        mgr_c = RicartAgrawalaManager("node-c", peer_map, lamport_clock=clock_c)
-
-        server_a = grpc.aio.server()
-        server_b = grpc.aio.server()
-        server_c = grpc.aio.server()
-
-        mutex_pb2_grpc.add_MutexServiceServicer_to_server(MutexServicer(mgr_a, clock_a), server_a)
-        mutex_pb2_grpc.add_MutexServiceServicer_to_server(MutexServicer(mgr_b, clock_b), server_b)
-        mutex_pb2_grpc.add_MutexServiceServicer_to_server(MutexServicer(mgr_c, clock_c), server_c)
-
-        server_a.add_insecure_port(addr_a)
-        server_b.add_insecure_port(addr_b)
-        server_c.add_insecure_port(addr_c)
-
-        await server_a.start()
-        await server_b.start()
-        await server_c.start()
+        _, managers, servers = await _on_fresh_ports(3, build)
+        mgr_a, mgr_b, mgr_c = managers
 
         try:
             # 1. Node A acquires the lock
@@ -129,33 +135,22 @@ class TestRicartAgrawalaCluster:
             assert mgr_b.get_status("res1")["state"] == LockState.RELEASED.value
 
         finally:
-            await mgr_a.stop()
-            await mgr_b.stop()
-            await mgr_c.stop()
-            await server_a.stop(grace=0)
-            await server_b.stop(grace=0)
-            await server_c.stop(grace=0)
+            await _stop(managers, servers)
 
     @pytest.mark.asyncio
     async def test_unreachable_participant_fails_acquisition_safely(self):
         """In classical Ricart-Agrawala, if a participant is dead/unreachable,
         the lock must not be granted (safety over liveness)."""
-        port_a = find_free_port()
-        port_dead = find_free_port()
 
-        addr_a = f"127.0.0.1:{port_a}"
-        addr_dead = f"127.0.0.1:{port_dead}"  # No server running here
+        def build(addresses: list[str]):
+            addr_a, addr_dead = addresses  # no server runs at addr_dead
+            mgr = RicartAgrawalaManager(
+                "node-a", {"node-a": addr_a, "node-dead": addr_dead}, rpc_timeout_seconds=0.2
+            )
+            return [mgr], [(addr_a, MutexServicer(mgr))]
 
-        peer_map = {
-            "node-a": addr_a,
-            "node-dead": addr_dead,
-        }
-
-        mgr_a = RicartAgrawalaManager("node-a", peer_map, rpc_timeout_seconds=0.2)
-        server_a = grpc.aio.server()
-        mutex_pb2_grpc.add_MutexServiceServicer_to_server(MutexServicer(mgr_a), server_a)
-        server_a.add_insecure_port(addr_a)
-        await server_a.start()
+        _, managers, servers = await _on_fresh_ports(2, build)
+        (mgr_a,) = managers
 
         try:
             with pytest.raises(RuntimeError) as exc_info:
@@ -165,8 +160,7 @@ class TestRicartAgrawalaCluster:
             # State should be reset, not stuck in WANTED or HELD
             assert mgr_a.get_status("res1")["state"] == LockState.RELEASED.value
         finally:
-            await mgr_a.stop()
-            await server_a.stop(grace=0)
+            await _stop(managers, servers)
 
 
 class TestDispatcherLockAndFencingCommands:
@@ -234,33 +228,26 @@ class TestCentralizedLockIntegration:
     async def test_replica_forwards_centralized_lock_to_primary(self):
         """Test that a replica forwards Centralized lock acquisition and release
         to the primary via gRPC MutexService."""
-        port_primary = find_free_port()
-        addr_primary = f"127.0.0.1:{port_primary}"
 
-        clock_primary = LamportClock()
-        clock_replica = LamportClock()
+        def build(addresses: list[str]):
+            (addr_primary,) = addresses
+            clock_primary = LamportClock()
+            primary = CentralizedLockManager(
+                node_id="primary-1",
+                role="primary",
+                write_gate=WriteAdmissionGate(can_serve_writes=True),
+                lamport_clock=clock_primary,
+            )
+            replica = CentralizedLockManager(
+                node_id="replica-1",
+                role="replica",
+                primary_address=addr_primary,
+                lamport_clock=LamportClock(),
+            )
+            return [replica, primary], [(addr_primary, MutexServicer(primary, clock_primary))]
 
-        gate_primary = WriteAdmissionGate(can_serve_writes=True)
-        mgr_primary = CentralizedLockManager(
-            node_id="primary-1",
-            role="primary",
-            write_gate=gate_primary,
-            lamport_clock=clock_primary,
-        )
-
-        mgr_replica = CentralizedLockManager(
-            node_id="replica-1",
-            role="replica",
-            primary_address=addr_primary,
-            lamport_clock=clock_replica,
-        )
-
-        server_primary = grpc.aio.server()
-        mutex_pb2_grpc.add_MutexServiceServicer_to_server(
-            MutexServicer(mgr_primary, clock_primary), server_primary
-        )
-        server_primary.add_insecure_port(addr_primary)
-        await server_primary.start()
+        _, managers, servers = await _on_fresh_ports(1, build)
+        mgr_replica, mgr_primary = managers
 
         try:
             # Replica acquires centralized lock from primary
@@ -273,47 +260,24 @@ class TestCentralizedLockIntegration:
             assert ok is True
             assert mgr_primary.get_status("res1")["state"] == LockState.RELEASED.value
         finally:
-            await mgr_replica.stop()
-            await mgr_primary.stop()
-            await server_primary.stop(grace=0)
+            await _stop(managers, servers)
 
 
 class TestMessageCountComparison:
     @pytest.mark.asyncio
     async def test_message_counts_ricart_vs_centralized(self):
         """Compare message counts between Ricart-Agrawala and Centralized locking."""
+
         # In a 3-node cluster:
         # Ricart-Agrawala: node A sends RequestLock to B and C (2 RPCs sent, 2 replies received).
         # When releasing with no deferred: 0 extra messages. Total = 4 messages (2 sent, 2 received).
-        port_a = find_free_port()
-        port_b = find_free_port()
-        port_c = find_free_port()
+        def build(addresses: list[str]):
+            peer_map = dict(zip(["node-a", "node-b", "node-c"], addresses, strict=True))
+            managers = [RicartAgrawalaManager(node_id, peer_map) for node_id in peer_map]
+            return managers, [(a, MutexServicer(m)) for a, m in zip(addresses, managers, strict=True)]
 
-        peer_map = {
-            "node-a": f"127.0.0.1:{port_a}",
-            "node-b": f"127.0.0.1:{port_b}",
-            "node-c": f"127.0.0.1:{port_c}",
-        }
-
-        mgr_a = RicartAgrawalaManager("node-a", peer_map)
-        mgr_b = RicartAgrawalaManager("node-b", peer_map)
-        mgr_c = RicartAgrawalaManager("node-c", peer_map)
-
-        server_a = grpc.aio.server()
-        server_b = grpc.aio.server()
-        server_c = grpc.aio.server()
-
-        mutex_pb2_grpc.add_MutexServiceServicer_to_server(MutexServicer(mgr_a), server_a)
-        mutex_pb2_grpc.add_MutexServiceServicer_to_server(MutexServicer(mgr_b), server_b)
-        mutex_pb2_grpc.add_MutexServiceServicer_to_server(MutexServicer(mgr_c), server_c)
-
-        server_a.add_insecure_port(peer_map["node-a"])
-        server_b.add_insecure_port(peer_map["node-b"])
-        server_c.add_insecure_port(peer_map["node-c"])
-
-        await server_a.start()
-        await server_b.start()
-        await server_c.start()
+        _, managers, servers = await _on_fresh_ports(3, build)
+        mgr_a = managers[0]
 
         try:
             tok = await mgr_a.acquire("res1", timeout_seconds=2.0)
@@ -326,9 +290,4 @@ class TestMessageCountComparison:
             total_ra_messages = ra_metrics["messages_sent"] + ra_metrics["messages_received"]
             assert total_ra_messages == 4
         finally:
-            await mgr_a.stop()
-            await mgr_b.stop()
-            await mgr_c.stop()
-            await server_a.stop(grace=0)
-            await server_b.stop(grace=0)
-            await server_c.stop(grace=0)
+            await _stop(managers, servers)

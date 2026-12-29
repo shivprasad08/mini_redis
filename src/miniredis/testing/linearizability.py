@@ -16,6 +16,8 @@ Operation results:
   ``quorum_error_as="unknown"`` instead treats a quorum failure (``-ERR quorum not
   reached``, ``-READONLY quorum write failed``) as ``unknown``, to show both views
   of a write a replica may have kept.
+  ``-ERR write outcome unknown (...)`` (Raft log, P5) is always ``unknown``, even when
+  recorded as ``fail``: the entry may still be committed.
 * ``unknown`` timeout or lost connection: it may take effect at any point after
   its invocation, or never. It is given an infinite return time; for a register,
   "never" is the same as "after everything else", since nothing observes it.
@@ -45,6 +47,8 @@ INF = math.inf
 OK, FAIL, UNKNOWN = "ok", "fail", "unknown"
 # Replies to a write the primary could not replicate to a quorum.
 QUORUM_ERRORS = ("quorum not reached", "quorum write failed")
+# Replies to a write that may still be committed (P5): never "not applied".
+OUTCOME_UNKNOWN_ERRORS = ("outcome unknown",)
 
 
 class _Wild:
@@ -130,6 +134,8 @@ def prepare(
         if op.op == "del" and not check_del_output and op.output is not None:
             op = replace(op, output=None)
         if op.result == FAIL and quorum_error_as == UNKNOWN and _quorum_error(op) and op.op != "get":
+            op = replace(op, result=UNKNOWN, complete_ts=INF, output=None)
+        if op.result == FAIL and op.op != "get" and any(m in op.error for m in OUTCOME_UNKNOWN_ERRORS):
             op = replace(op, result=UNKNOWN, complete_ts=INF, output=None)
         if op.result == FAIL or (op.result == UNKNOWN and op.op == "get"):
             continue

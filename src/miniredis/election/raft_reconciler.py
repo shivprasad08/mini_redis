@@ -6,6 +6,12 @@ starts an election. It only keeps a replica's state in line with the leader it
 follows: on a new leader it points clock synchronization at it, then it compares
 progress with that leader and re-synchronizes after a gap, a divergent history or
 stalled lag (``LeadershipReconciler._repair_replica_state``).
+
+With the Raft log (P5, ``raft_leader.uses_log``) the leader's AppendEntries repair a
+follower's log, so a new leader needs no snapshot and lag needs no repair: a replica
+re-synchronizes only when the leader asks for a snapshot (``install_snapshot`` sets
+the history-mismatch flag). A snapshot taken any other way could drop entries this
+follower acknowledged, which the leader may count towards a commit.
 """
 
 from __future__ import annotations
@@ -14,6 +20,7 @@ import asyncio
 import logging
 
 from miniredis.election.leadership import LeadershipReconciler, probe_peer_progress
+from miniredis.election.raft_leader import uses_log
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +48,7 @@ class RaftReconciler(LeadershipReconciler):
             self._reset_counters()
             if self._on_follow is not None:
                 await self._on_follow(leader, peer)
-            if not await self._state_syncer(peer.grpc_address):
+            if not uses_log(election) and not await self._state_syncer(peer.grpc_address):
                 return  # retried on the next round
             self._synced_leader = leader
             return
@@ -63,7 +70,8 @@ class RaftReconciler(LeadershipReconciler):
             )
             await self._state_syncer(peer.grpc_address)
             return
-        await self._repair_replica_state(leader, response)
+        if not uses_log(election):
+            await self._repair_replica_state(leader, response)
 
     async def _discover_leader(self) -> None:
         """Follow the primary with the highest term among the peers that answer."""

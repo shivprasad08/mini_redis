@@ -21,7 +21,8 @@ from miniredis.peer_channel import close_peer_channels, open_peer_channel
 from miniredis.replication.adoption import Leadership, adoption_refusal
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer, _describe_error
+from miniredis.replication.replica_servicer import ReplicaServicer
+from miniredis.replication.replicator import _describe_error
 from miniredis.storage import Store
 
 logger = logging.getLogger("miniredis.replication.replicator")  # same logger name as before the move
@@ -125,9 +126,9 @@ async def sync_state_from_primary(
     watermarks = {key.encode("utf-8"): token for key, token in resp.fencing_watermarks.items()}
     record = None
     if ledger is not None:
-        # Write-ahead checkpoint: the persisted log must describe the state we
-        # are about to install, and continue the leader's chain (adopt).
+        # Write-ahead checkpoint (it continues the leader's chain); it replaces a Raft log's uncommitted tail.
         try:
+            ledger.append_truncate(ledger.committed)
             record = ledger.append_checkpoint(
                 epoch=resp.epoch,
                 seq=resp.sequence,
@@ -387,6 +388,7 @@ async def _merkle_repair(
             record = None
             if ledger is not None:
                 try:
+                    ledger.append_truncate(ledger.committed)  # Raft: the repair replaces the uncommitted tail
                     record = ledger.append_repair(
                         epoch=begin.epoch,
                         seq=begin.sequence,

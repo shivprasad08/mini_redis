@@ -136,3 +136,29 @@ async def test_members_endpoint(gateway) -> None:
     assert all(m["status"] in ("ALIVE", "UNKNOWN") for m in body["members"])
     status, html = await http(port, "GET", "/")
     assert 'fetch("/members"' in html
+
+
+async def test_an_outcome_unknown_write_is_a_504_and_never_resent() -> None:
+    """P5: the gateway maps the Raft log's "write outcome unknown" to 504 with
+    ``"outcome": "unknown"`` (and the smart client sends it once)."""
+    from tests.test_smart_client import OutcomeUnknownPrimary
+
+    primary = OutcomeUnknownPrimary()
+    node = await asyncio.start_server(primary.handle, "127.0.0.1", 0)
+    port = _free_ports(1)[0]
+    server = await serve([f"127.0.0.1:{node.sockets[0].getsockname()[1]}"], "127.0.0.1", port)
+    try:
+        status, body = await http(port, "PUT", "/kv/k", json.dumps({"value": "v"}).encode())
+        assert status == 504 and body["outcome"] == "unknown", body
+        assert "write outcome unknown" in body["error"]
+        assert primary.sent.count("SET") == 1
+        status, body = await http(
+            port, "POST", "/txn", json.dumps({"ops": [{"op": "SET", "key": "a", "value": "1"}]}).encode()
+        )
+        assert status == 504 and body["outcome"] == "unknown", body
+        assert primary.sent.count("EXEC") == 1
+    finally:
+        server.close()
+        await server.wait_closed()
+        node.close()
+        await node.wait_closed()

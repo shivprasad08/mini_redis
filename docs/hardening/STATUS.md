@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-27, on `fix/config-change-timeouts` (from `main` at 875af69).
+Last updated: 2026-12-29, on `feat/raft-log-replication` (from `main` at 9ba1d51).
 
 ## Phases
 
@@ -13,13 +13,13 @@ Last updated: 2026-12-27, on `fix/config-change-timeouts` (from `main` at 875af6
 | P2 | Refactor for change, no behavior change (command registry, `WritePath`, one config system) | Done (PR #1) |
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
 | P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
-| P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Planned |
+| P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | In progress (`feat/raft-log-replication`) |
 | P6 | Reads and docs: linearizable reads from replicas, redirects, README startup commands (d) | Planned |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
 | P8 | Not defined yet | — |
 | P9 | Throughput: the commit lock held across the quorum round trip (f) | Planned |
 | P10 | Not defined yet | — |
-| P11 | Not defined yet | — |
+| P11 | Client request IDs with server-side deduplication (Raft §8): a write carries a client id and sequence number, the state machine answers a repeat with the first result, so a client can safely retry an outcome-unknown write (today it must not) | Planned (proposed 2026-12-29) |
 | P12 | Limits and hardening: parser limits (c, n, o), RA gather (g), FENCED_SET quorum reason (i), fsync off the event loop (k) | Planned |
 | P13–P17 | Not defined yet | — |
 
@@ -32,16 +32,16 @@ From [docs/chaos/baseline_report.md](../chaos/baseline_report.md), section 3:
 
 | Item | Summary | Fix in |
 |---|---|---|
-| (a) | A refused quorum write stays on the replicas that acked it | P5 |
+| (a) | A refused quorum write stays on the replicas that acked it | **Fixed** in P5 (`feat/raft-log-replication`) |
 | (b) | Ring election epochs come from the wall clock | **Fixed** in P4 (8746447) |
 | (c) | Unbounded parser buffer | P12 |
 | (d) | README "Three-Node Demonstration" elects node-c | P6 |
-| (e) | Async mode loses acknowledged writes on failover (by design) | P5 (quorum default) |
+| (e) | Async mode loses acknowledged writes on failover (by design) | By design; quorum is the default since P5 |
 | (f) | Quorum throughput ceiling (commit lock) | P9 |
 | (g) | Ricart–Agrawala gather returns `CancelledError` | P12 |
 | (h) | FENCED_SET on a replica returns `+OK` after a partition heals (top severity) | **Fixed** in P4 (5b35c46) |
 | (i) | Empty READONLY reason on FENCED_SET quorum failure | P12 |
-| (j) | Key locked after an unpersisted EXEC commit | P5 |
+| (j) | Key locked after an unpersisted EXEC commit | **Fixed** in P5 (`feat/raft-log-replication`) |
 | (k) | One missed probe round closes the write gate; event-loop fsync stalls | Gate part fixed under Raft in P4 (no majority monitor); P7, P12 |
 | (n) | Deeply nested arrays raise `RecursionError` | P12 |
 | (o) | Lenient length parsing | P12 |
@@ -108,7 +108,99 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    machine stay at 15 ms), starts around the membership tests with dead peers; a 10 ms
    sampler (`EpochMonitor`) adds to it. Not investigated further (grpc.aio's completion
    delivery on Windows).
-4. P5: Raft log replication (items (a), (j); quorum as the safe default).
+4. Merged (PR #27): the configuration-change fix above.
+5. `test/election-bound-setup`: the `tcluster` fixture's first election waits for the
+   derived bound 3 * (T_min + T_max) + 1.5 s (15 s) instead of 10 s. The steering-timeout
+   row stays open: in six python:3.11 full suites at once (all 1820 passed) the slowest of
+   126 setups took 2.95 s, so the earlier 10 s timeouts were a stall, not a slow election.
+6. P5: Raft log replication (items (a), (j); quorum as the safe default). Plan approved
+   2026-12-27; on `feat/raft-log-replication`. Done so far: the setup bound (5); an item (a)
+   stress shape, baseline on main 27 of 30 seeds item (a), 0 violations; replicator.py
+   split; ledger version 2 records; the pure log and its simulator (1,000 seeds, 0
+   violations; Figure 8, apply-before-commit, no-consistency-check and vote-on-applied
+   mutations caught); AppendEntries and the follower side; the leader side for quorum
+   mode (`LogReplicator`: per-follower senders, commit on a voter majority of the current
+   term, NOOP before the write gate opens, voting on the last log entry, "not applied" only
+   for an entry never transmitted, else `-ERR write outcome unknown (...)`); async mode on
+   the log (option A: the leader applies at append and replies once durable, followers
+   apply at commit, a deposed leader whose applied entries are truncated re-syncs by
+   snapshot); item (j) fixed (a TXN append that fails leaves no entry, so recovery
+   proposes it again at the same position; on `main` each retry took a new sequence the
+   ledger refused); a re-proposed TXN is applied once (live and on replay); a restart
+   keeps the uncommitted tail in the log (it was dropped in memory by `reset_state`);
+   Chandy-Lamport under the log (A1, approved 2026-12-29): the cut is consistent, not
+   equal across nodes (a follower's state plus channel is a prefix of the leader's
+   history; channels report `opened_after_link_seq` and `marker_link_seq`); re-syncs
+   under the log (B1, approved 2026-12-29): only when the leader requested one or the
+   node's own early-applied entries were truncated, AppendEntries refused meanwhile
+   (no step-down: tested), REPAIR refused on a log node unless a re-sync is pending
+   (dashboard shows "Not run: ..."); Raft no longer sends ReplicateWrite (tests that
+   cut replication block AppendEntries; P4 reconciler and REPAIR coverage kept under
+   Bully).
+   Replies: "-ERR write outcome unknown (...)" is surfaced, never resent, by the smart
+   client (`UncertainWriteError`), the gateway (504, outcome "unknown") and the
+   leader_write/leader_transaction helpers, and the checker and history recorder treat it
+   as unknown; a timed-out tcluster election wait dumps each node's term, role, vote, last
+   log position, applied position and write gate; the no-quorum goldens run on a real
+   `LogReplicator` that never sends (the provable "not applied" case, replies.json
+   unchanged). The outcome-unknown golden case is not recorded (waiting for approval).
+   Item (a): the strict xfail is replaced by a passing test (a refused quorum write is not
+   visible on any node, before or after failover); the characterization test stays for
+   Bully/Ring.
+   Quorum is the default (config, CLI, example TOML, Compose `WRITE_MODE`, README); on a
+   single node a quorum write commits at the node's own fsync, so no read sees it before
+   it is durable (tested; the read-before-durable characterization now runs in async).
+   Nightly: the item (a) recheck is removed; every quorum violation fails the job.
+   Acceptance, item (a) stress on 12692e0: 30/30 linearizable (main: 27/30 item (a)).
+   Item (p) stress on 12692e0: 27/30 "item (a) only" (`artifacts/stress/20261229-145919`):
+   a leader whose lease expired with an AppendEntries in flight forgot the send (the
+   cancelled sender left `_inflight` without counting it), dropped the entry and answered
+   "not applied"; the followers held it and the next leader committed it. Fix (approved
+   2026-12-29): entries count as transmitted once handed to the link (only `NotSent`, a
+   refusal before sending, takes it back); a stepped-down leader never drops; the truncate
+   invariant (outside AppendEntries only the leader of the entry's term truncates; else
+   fail-stop, "log safety check failed"). Tests: unit (each fix alone), in-process
+   (step-down with the entry in flight: exactly "outcome unknown"; fails on the old code),
+   simulator scenario `run_step_down_in_flight` (each fix removed: caught 20/20 seeds;
+   both checks off: the seed 1 symptom 20/20). Random seeds now give 0 "not applied"
+   (every drop came from step-downs). An AppendEntries conflict at or below the commit
+   (divergent committed histories) now halts the node too (fail-stop, nothing truncated;
+   it used to log and refuse), approved 2026-12-29. "Not applied" is now rare outside
+   tests that block AppendEntries: most failed quorum writes are "outcome unknown"
+   (client-side safe retry needs P11).
+   Acceptance on 779891b: item (p) stress 30/30 linearizable (`artifacts/stress/20261229-153951`);
+   item (a) stress 29/30 + 1 harness bind error, rerun linearizable (`20261229-155335`,
+   `20261229-160749`). Full suite: Windows 1924 passed; containers 3.11 clean, 3.12 one
+   item (k) stall (removed_participant, 20/20 alone), 3.13 one test_split_brain bind race
+   (20/20 alone). Lease step-downs vs main (9ba1d51, containers): main's 6 plus 2 on the
+   branch, both in tests that stop the leader or its followers mid-write
+   (`test_a_write_that_may_have_been_sent_is_answered_outcome_unknown`,
+   `test_stop_during_in_flight_replication_leaves_nothing_alive`). Test-only follow-ups: the
+   shared `start_with_port_retry` (split_brain, election, election_comparison,
+   mutex_integration; split_brain 20/20) and the state dump on every long wait in
+   test_transactions.py.
+   Shutdown fix (approved 2026-12-29): shutdown closed the `LogReplicator` but left it
+   installed with writes enabled, so writes queued on the commit lock proposed on the closed
+   replicator, appended an entry nobody sent, waited out the 2 s write timeout and then
+   logged a lease step-down. Shutdown step 3 now first calls `detach_replicator()` (the
+   dispatcher helper every step-down path uses too: writes disabled and replicator removed
+   in one synchronous step, before the ledger closes in step 5), and `propose` refuses a
+   closed replicator before appending (`NotLeading`, "ERR node is not primary"). Tested in
+   test_node_stop.py (queued writes answered "not primary" within 1 s, nothing appended or
+   proposed after `aclose()`, no step-down logged) and test_log_transmitted.py; each half
+   removed is caught.
+   5-node chaos rerun of the V1 run (seed 1, same six faults) on caca167: linearizable,
+   30 344 ok / 13 unknown / 16 fail (`artifacts/chaos/20261229-170456-n5-quorum-s1`;
+   baseline: violation, 22 537 / 154 / 738). Failover (`bench_failover.py`, 10 runs, raft,
+   quorum): median 2.06 s on the branch and on main. Throughput (`bench_quorum.py`, 1 and 50
+   clients, two rounds each, branch vs main 9ba1d51): inconclusive; branch 160-284 ops/s,
+   main 174-240 ops/s in the same session, and main itself gave 411 ops/s at 50 clients in
+   an earlier run, so run-to-run noise exceeds any difference. The script assumes node-a
+   leads, which Raft does not guarantee: in-memory runs often time out (on main too).
+   Bully and Ring keep the P4 `Replicator` (lab modes).
+   Known gap: a node that never saw a transaction and installs a snapshot containing it
+   would apply a later duplicate TXN entry for it (the snapshot's transaction states only
+   mark transactions the node already knows).
 
 ## Ledger fsync off the event loop: behaviour
 

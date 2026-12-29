@@ -211,35 +211,68 @@ async def _snapshot(cluster: SnapCluster, node: str) -> dict:
     return json.loads(reply)
 
 
-def assert_consistent_cut(result: dict) -> None:
-    """Every write the primary had applied at its recording point is either in a
-    replica's recorded state or in flight on primary->replica; nothing else."""
+def _history(cluster: SnapCluster, leader: str, epoch: int) -> dict[int, tuple[str, str, str]]:
+    """The leader's log entries of *epoch*, by sequence: (op, key, value)."""
+    log = cluster.nodes[leader].election.node_log.log
+    return {
+        e.seq: (e.data.op, e.data.key.decode(), e.data.value.decode()) for e in log.entries if e.term == epoch
+    }
+
+
+def _replay(history: dict[int, tuple[str, str, str]], upto: int) -> dict[str, str]:
+    keys: dict[str, str] = {}
+    for seq in range(1, upto + 1):
+        op, key, value = history[seq]
+        if op == "SET":
+            keys[key] = value
+        elif op == "DEL":
+            keys.pop(key, None)
+    return keys
+
+
+def assert_consistent_cut(result: dict, cluster: SnapCluster) -> None:
+    """Consistent-cut semantics (snapshot.py): not equal across nodes.
+
+    (a) each replica's recorded state is a prefix of the leader's history, in order and
+        never ahead of the leader's recorded state;
+    (b) each channel's state is exactly what was received after the receiver recorded
+        and sent before the sender's marker (by link position), continuing the
+        receiver's state in order;
+    (c) nothing is recorded as received that the sender had not sent: every message is
+        an entry of the leader's history at or before the leader's recorded position."""
     assert result["status"] == "COMPLETED", result.get("reason")
     nodes = result["nodes"]
     primaries = [n for n, v in nodes.items() if v["role"] == "primary"]
     assert len(primaries) == 1
-    primary = nodes[primaries[0]]
-    expected = {k: v["value"] for k, v in primary["keys"].items()}
+    leader = primaries[0]
+    primary = nodes[leader]
+    history = _history(cluster, leader, primary["epoch"])
+    top = primary["last_applied_sequence"]
+    assert {k: v["value"] for k, v in primary["keys"].items()} == _replay(history, top)
     for node_id, state in nodes.items():
         assert state["epoch"] == primary["epoch"]
-        if node_id == primaries[0]:
+        if node_id == leader:
             continue
-        keys = {k: v["value"] for k, v in state["keys"].items()}
         seq = state["last_applied_sequence"]
-        assert seq <= primary["last_applied_sequence"], "replica recorded a write the primary had not sent"
-        channel = next(c for c in result["channels"] if c["from"] == primaries[0] and c["to"] == node_id)
+        assert seq <= top, f"{node_id}: recorded a write the leader had not applied"  # (a)
+        assert {k: v["value"] for k, v in state["keys"].items()} == _replay(history, seq), (
+            f"{node_id}: recorded state is not a prefix of the leader's history"
+        )
+        channel = next(c for c in result["channels"] if c["from"] == leader and c["to"] == node_id)
         for message in channel["messages"]:
-            assert message["sequence"] == seq + 1, "channel state must continue the replica state in order"
+            assert channel["opened_after_link_seq"] < message["link_seq"] < channel["marker_link_seq"], (
+                f"{node_id}: {message} is outside the channel's window"
+            )  # (b)
+            assert message["epoch"] == primary["epoch"] and message["sequence"] == seq + 1, (
+                "channel state must continue the replica state in order"
+            )
             seq = message["sequence"]
-            if message["op"] == "SET":
-                keys[message["key"]] = message["value"]
-            elif message["op"] == "DEL":
-                keys.pop(message["key"], None)
-        assert seq == primary["last_applied_sequence"], f"{node_id}: writes lost or duplicated in the cut"
-        assert keys == expected, f"{node_id}: state + channel != primary state"
+            assert seq <= top, f"{node_id}: received an entry the leader had not applied"  # (c)
+            expected = history[seq]
+            assert (message["op"], message["key"], message["value"]) == expected, "not the leader's entry"
     for channel in result["channels"]:
-        if channel["from"] != primaries[0]:
-            assert channel["messages"] == [], "only the primary sends state-changing messages"
+        if channel["from"] != leader:
+            assert channel["messages"] == [], "only the leader sends state-changing messages"
 
 
 async def test_snapshot_of_healthy_cluster(snap_cluster) -> None:
@@ -259,12 +292,12 @@ async def test_snapshot_of_healthy_cluster(snap_cluster) -> None:
         assert state["status"] == "COMPLETE"
         assert (state["epoch"], state["last_applied_sequence"], state["history_digest"]) == (
             progress.epoch,
-            5,
+            6,  # the term's NOOP (Raft log entry 1) and the five writes
             progress.history_digest,
         )
         assert state["key_count"] == 5
     assert result["epoch"] == cluster.nodes["node-a"].election.election_epoch
-    assert_consistent_cut(result)
+    assert_consistent_cut(result, cluster)
 
     # Every node took part in this one snapshot id and released its state.
     assert json.loads(await cluster.command("node-a", "SNAPSHOT", "GET", result["snapshot_id"])) == result
@@ -274,21 +307,19 @@ async def test_snapshot_of_healthy_cluster(snap_cluster) -> None:
 
 
 async def test_in_flight_writes_are_recorded_as_channel_state(snap_cluster) -> None:
-    """node-a's writes are slow on the wire; node-c's markers reach node-b first,
-    so node-b records before those writes arrive and must capture them on a->b."""
-    cluster = await snap_cluster(latency_ms={"node-a": 150})
+    """node-a's messages are slow on the wire. After the last +OK (quorum: committed on
+    node-a), the message carrying that commit is still in flight when node-c's markers
+    make the followers record, so the entry it lets them apply is channel state."""
+    cluster = await snap_cluster(latency_ms={"node-a": 150}, write_mode="quorum")
     for i in range(3):
-        assert (
-            await leader_write(cluster, "node-a", "SET", f"k{i}", str(i)) == b"+OK"
-        )  # async: acked before delivery
-
+        assert await leader_write(cluster, "node-a", "SET", f"k{i}", str(i)) == b"+OK"
     result = await _snapshot(cluster, "node-c")
-    assert_consistent_cut(result)
-    assert result["nodes"]["node-a"]["last_applied_sequence"] == 3
+    assert_consistent_cut(result, cluster)
+    assert result["nodes"]["node-a"]["last_applied_sequence"] == 4  # the NOOP and three writes
     in_flight = {(c["from"], c["to"]): [m["sequence"] for m in c["messages"]] for c in result["channels"]}
-    assert in_flight[("node-a", "node-b")] == [1, 2, 3]
-    assert in_flight[("node-a", "node-c")] == [1, 2, 3]
-    assert result["summary"]["in_flight_messages"] == 6
+    # The follower whose acknowledgement committed entry 4 is sent the commit at once,
+    # before the +OK: that message is still on the wire when the follower records.
+    assert any(in_flight[("node-a", f)][-1:] == [4] for f in ("node-b", "node-c")), in_flight
 
 
 async def test_snapshots_during_concurrent_writes_are_consistent_cuts(snap_cluster) -> None:
@@ -314,7 +345,7 @@ async def test_snapshots_during_concurrent_writes_are_consistent_cuts(snap_clust
         writes = await task
     assert writes > 20
     for result in results:
-        assert_consistent_cut(result)
+        assert_consistent_cut(result, cluster)
     assert any(r["summary"]["in_flight_messages"] for r in results), "the test should exercise channel state"
 
 
@@ -333,7 +364,7 @@ async def test_fifo_links_keep_concurrent_writes_in_sequence(snap_cluster) -> No
         node = cluster.nodes[node_id]
         assert not node.progress.snapshot().gap_detected
         assert node.replica_servicer._link_guard.rejected == 0  # noqa: SLF001
-    assert cluster.nodes["node-a"].progress.snapshot().last_applied_sequence == 40
+    assert cluster.nodes["node-a"].progress.snapshot().last_applied_sequence == 41  # NOOP + 40
     assert not cluster.nodes["node-a"].progress.snapshot().gap_detected
 
 
@@ -365,7 +396,7 @@ async def test_snapshot_times_out_when_a_marker_is_lost(snap_cluster) -> None:
     for node in cluster.nodes.values():
         assert not node.snapshots.recording_active()
     cluster.faults.heal()
-    assert_consistent_cut(await _snapshot(cluster, "node-a"))  # later snapshots unaffected
+    assert_consistent_cut(await _snapshot(cluster, "node-a"), cluster)  # later snapshots unaffected
 
 
 async def test_snapshot_command_errors(snap_cluster) -> None:
@@ -383,5 +414,5 @@ async def test_concurrent_snapshots_are_independent(snap_cluster) -> None:
     assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
     first, second = await asyncio.gather(_snapshot(cluster, "node-a"), _snapshot(cluster, "node-b"))
     assert first["snapshot_id"] != second["snapshot_id"]
-    assert_consistent_cut(first)
-    assert_consistent_cut(second)
+    assert_consistent_cut(first, cluster)
+    assert_consistent_cut(second, cluster)

@@ -25,12 +25,12 @@ class Allowed:
 RAFT = "Raft replaces this in P4/P5; splitting it first is churn"
 
 ALLOWLIST: dict[str, Allowed] = {
-    "replication/replicator.py": Allowed(1247, RAFT, "P4/P5 (Raft log replication)"),
+    "replication/replicator.py": Allowed(593, RAFT, "P5 (Raft log replication)"),
     "election/election.py": Allowed(698, RAFT, "P4/P5 (Raft leader election)"),
     "election/ring.py": Allowed(801, RAFT + " (lab-only ring election)", "P4/P5 (Raft leader election)"),
     "election/leadership.py": Allowed(698, RAFT, "P4/P5 (Raft leader election)"),
     "ledger.py": Allowed(
-        738, "owns the on-disk ledger format; moving code is risk with no gain", "none planned"
+        732, "owns the on-disk ledger format; moving code is risk with no gain", "none planned"
     ),
     "node.py": Allowed(781, "the composition root that wires every subsystem", "none planned"),
     "snapshot.py": Allowed(

@@ -123,6 +123,15 @@ class Dispatcher:
     def replicator(self) -> Replicator | None:
         return self._write_path.replicator
 
+    def detach_replicator(self) -> Replicator | None:
+        """Give up the write path in one synchronous step (step-down, lost majority,
+        shutdown): no write is accepted after this, nothing new reaches the replicator.
+        Returns it for the caller to close."""
+        self._write_path.set_writes_enabled(False)
+        replicator = self._write_path.replicator
+        self._write_path.replicator = None
+        return replicator
+
     def halt(self, error: str) -> None:
         """Refuse every later command with *error* (ROLE excepted) until restart."""
         self.halted = error

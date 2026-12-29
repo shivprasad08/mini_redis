@@ -20,9 +20,9 @@ from miniredis.ledger import (
     LedgerWriteError,
     WriteLedger,
     record_hash,
-    replay,
     verify_file,
 )
+from miniredis.ledger_replay import replay
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.storage import Store
 

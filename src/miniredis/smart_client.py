@@ -17,7 +17,8 @@ Retry rules (``max_attempts`` total tries, exponential backoff):
   reply arrived (connection lost, timeout), the outcome is unknown: the
   server has no request-id deduplication, so the client raises
   ``UncertainWriteError`` instead of re-sending (a retry could apply the
-  write twice or overwrite a newer value).
+  write twice or overwrite a newer value). The same for the Raft log's
+  ``-ERR write outcome unknown (...)`` reply: the entry may still be committed.
 * **Transactions** (``transaction``: WATCH/MULTI/ops/EXEC on one connection)
   follow the write rules: retried elsewhere only if EXEC was definitely not
   executed (connection refused, or "not primary"/"minority" before any 2PC
@@ -40,6 +41,8 @@ logger = logging.getLogger(__name__)
 
 # Server errors meaning "this node did not apply the write; another may".
 _RETRYABLE_ERRORS = ("node is not primary", "minority partition", "READONLY", "write not applied")
+# Server errors meaning "the write may still be applied": surfaced, never re-sent (P5).
+_OUTCOME_UNKNOWN = "outcome unknown"
 
 
 class SmartClientError(Exception):
@@ -243,6 +246,8 @@ class SmartClient:
                 self.rediscoveries += 1
                 continue
             if isinstance(reply, ErrorReply):
+                if write and _OUTCOME_UNKNOWN in reply.message:
+                    raise UncertainWriteError(reply.message)
                 if any(marker in reply.message for marker in _RETRYABLE_ERRORS):
                     last, self.primary = CommandError(reply.message), None
                     self.rediscoveries += 1
@@ -298,7 +303,7 @@ class SmartClient:
             result = replies[-1]
             if isinstance(result, ErrorReply):
                 message = result.message
-                if message.startswith("UNCERTAIN"):
+                if message.startswith("UNCERTAIN") or _OUTCOME_UNKNOWN in message:
                     raise UncertainWriteError(message)
                 if "aborted:" in message:
                     txid = (

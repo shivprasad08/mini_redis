@@ -13,7 +13,7 @@ A distributed key-value store built from scratch in Python using `asyncio`, raw 
 - **Custom RESP-like Protocol**: Hand-rolled, streaming TCP wire protocol parser (no third-party protocol libraries).
 - **In-Memory Store**: Supports `GET`, `SET`, `DEL`, `EXPIRE`, `EXISTS` with lazy TTL expiration.
 - **Pub/Sub Engine**: Channel-based async message broadcasting (`SUBSCRIBE`, `PUBLISH`).
-- **Primary-Replica Replication**: **Async** and **Quorum** write modes over per-peer FIFO links, with epoch/sequence fencing, bounded async backlog and capped gRPC reconnect backoff.
+- **Primary-Replica Replication**: **Quorum** (the default) and **Async** write modes over per-peer FIFO links, with epoch/sequence fencing, bounded async backlog and capped gRPC reconnect backoff.
 - **Heartbeat & Failure Detection**: Automatic health monitoring over gRPC with configurable failure thresholds.
 - **Leader Election**: **Bully** or **Chang–Roberts Ring** election; majority required; election epochs fence stale leaders; a restarted old primary rejoins as a replica.
 - **Split-Brain Protection**: Majority monitoring and write-admission gates; a minority side refuses writes.
@@ -178,7 +178,7 @@ Every flag can also come from a TOML file (`--config path`) or an environment va
 
 ```bash
 python -m miniredis.server --config examples/cluster/node-a.toml                 # whole node from a file
-MINIREDIS_WRITE_MODE=quorum python -m miniredis.server --config examples/cluster/node-a.toml
+MINIREDIS_WRITE_MODE=async python -m miniredis.server --config examples/cluster/node-a.toml
 python -m miniredis.server --config examples/cluster/node-a.toml --port 7390     # the flag wins
 ```
 
@@ -305,6 +305,30 @@ python -m miniredis.benchmark --host 127.0.0.1 --port 6380 --mode quorum --opera
 The JSON and table report attempted, successful, and failed writes; elapsed time; throughput; mean, p50, and p99 latency; and optional post-failover verification counts.
 
 #### Async vs quorum write paths
+
+**`quorum` is the default** (`--write-mode`, `MINIREDIS_WRITE_MODE`, `write_mode`; the
+Compose file's `WRITE_MODE`). Under Raft (the default election) both modes replicate through
+the Raft log:
+
+- **`quorum`:** the leader appends the entry to its log and sends it in AppendEntries; it
+  applies the entry once a majority has it durably (the entry is committed) and replies
+  `+OK` after its own fsync. When it cannot commit in time it replies
+  `-ERR quorum not reached, write not applied` only when that is provable (the entry was
+  never sent to any peer and the leader, still leading its term, dropped it before
+  replying); otherwise `-ERR write outcome unknown (...)`, because the entry may still
+  commit. An entry counts as sent once its request is handed to the link, whatever
+  happens to it after (timeout, error, cancellation); a leader that steps down drops
+  nothing, and outside AppendEntries a node truncates its log only as the leader of the
+  entry's term; anything else, or an AppendEntries conflict at or below the commit
+  (divergent committed histories), halts it: `-ERR node halted: log safety check failed`. Clients must not
+  resend an outcome-unknown write: the smart client raises `UncertainWriteError`, and the
+  gateway answers 504 with outcome `unknown`.
+- **`async`:** the leader applies the entry when it appends it and replies after its own
+  durable append, without waiting for followers; followers apply it at commit. If a new
+  leader truncates entries the old leader had applied, the old leader re-syncs by snapshot.
+  Acknowledged writes can be lost on failover (item (e)).
+
+The rest of this section describes the P4 replicator, which Bully and Ring (lab modes) still use.
 
 Each replica is fed by one ordered link that sends one write at a time (see M17), so a replica can absorb at most about one write per round trip (plus `--simulate-latency-ms`).
 
@@ -865,11 +889,13 @@ Fencing is epoch-based and reuses the existing write gate: replicas reject write
 
 Implementation: [`src/miniredis/snapshot.py`](src/miniredis/snapshot.py) (algorithm, coordinator), [`src/miniredis/links.py`](src/miniredis/links.py) (FIFO channels), RPCs `SnapshotMarker` / `CollectSnapshot` / `ReleaseSnapshot` in [`replication.proto`](src/miniredis/replication/proto/replication.proto).
 
-**Channels.** Every ordered pair of nodes has one directed channel (3 nodes → 6 channels). Concurrent unary gRPC calls are *not* FIFO, so each node sends to each peer through one `PeerLink`: a single sender task that sends one RPC at a time and waits for its response (stop-and-wait), stamping `sender_id`, `link_incarnation` and an increasing `link_seq`. The receiver's `LinkGuard` rejects any message whose `link_seq` is not newer than the last one accepted from that sender (e.g. a late delivery of a request the sender gave up on). `ReplicateWrite` and markers share the link, so a marker always arrives after every write sent before it.
+**Channels.** Every ordered pair of nodes has one directed channel (3 nodes → 6 channels). Concurrent unary gRPC calls are *not* FIFO, so each node sends to each peer through one `PeerLink`: a single sender task that sends one RPC at a time and waits for its response (stop-and-wait), stamping `sender_id`, `link_incarnation` and an increasing `link_seq`. The receiver's `LinkGuard` rejects any message whose `link_seq` is not newer than the last one accepted from that sender (e.g. a late delivery of a request the sender gave up on). Replication messages (`AppendEntries` under Raft, `ReplicateWrite` under Bully and Ring) and markers share the link, so a marker always arrives after every message sent before it.
 
 **Algorithm.** The initiator records its local state and enqueues a marker on every outgoing link. A node receiving its first marker records its state (that channel's state is empty), sends markers and starts recording all other incoming channels; a later marker on a channel stops recording it. Recording and marker enqueueing happen in one synchronous step under the node's *commit lock* — the lock the primary holds while it sequences, sends, logs and applies a write — so the recorded state matches exactly what was sent. A node's part is complete when markers arrived on all incoming channels; the coordinator then collects every node's report.
 
-**Recorded state per node:** keys (value + absolute expiry), role, election epoch, replication epoch / last applied sequence / history digest, ledger head, Lamport time. **Channel state:** the `ReplicateWrite` messages applied after the receiver recorded and before that channel's marker.
+**Recorded state per node:** keys (value + absolute expiry), role, election epoch, replication epoch / last applied sequence / history digest, ledger head, Lamport time. **Channel state:** the writes a message on that channel caused the receiver to apply after it recorded and before that channel's marker (under the Raft log: the entries an `AppendEntries` commit let it apply). Each channel also reports `opened_after_link_seq` (the sender's last message delivered before the receiver recorded) and `marker_link_seq`; every recorded message lies strictly between them.
+
+**The cut is consistent, not equal across nodes.** Under the Raft log (P5) the leader applies an entry before any follower can (at commit; in async mode at append), and a follower learns the commit in a later message, possibly one sent after the marker. So a follower's recorded state plus its channel state is a *prefix* of the leader's history: in order, never ahead of the leader's recorded state, not necessarily all of it. What is guaranteed: no node records a message its sender had not sent, each channel's state is exactly what was received after the receiver recorded and sent before the sender's marker, and every recorded state is a prefix of the leader's history.
 
 **Result.** `COMPLETED` only if every node completed, all n·(n-1) channels received their marker, and all nodes recorded the same leadership epoch (election traffic is not a recorded channel, so a leadership change mid-snapshot gives `FAILED`). Snapshot installs on recovering replicas are deferred while a snapshot is recording.
 
@@ -909,7 +935,7 @@ Implementation: [`src/miniredis/ledger.py`](src/miniredis/ledger.py) (format, ch
 | `batch` | in the append (flushed to OS) | ledger thread, after a `--fsync-interval-ms` (2) window | after the fsync covering it | nothing acknowledged | nothing acknowledged |
 | `interval` | in the append (flushed to OS) | ledger thread, every `--fsync-interval-ms` (1000) | immediately | nothing acknowledged | up to one interval of acknowledged writes |
 
-**Read-before-durable window.** A write is applied once its record is written, before its fsync returns; only the acknowledgement waits. A read can therefore return a write that is not durable yet, and an OS crash or power loss before the fsync loses it (its writer never got `+OK`). Under quorum writes the leader appends only after a majority's replicas acknowledged, each after its own fsync, so what a read sees on the leader survives a leader crash. On a single node, and in async mode (which does not wait for replicas), a crash in that window loses a write a reader saw (`test_durability.py::test_single_node_a_read_can_see_a_write_an_os_crash_would_lose`).
+**Read-before-durable window.** A write is applied once its record is written, before its fsync returns; only the acknowledgement waits. A read can therefore return a write that is not durable yet, and an OS crash or power loss before the fsync loses it (its writer never got `+OK`). Under quorum writes (the default) the leader applies an entry only after a majority holds it durably in their logs, so what a read sees on the leader survives a leader crash; on a single node that majority is the node's own fsync, so no read sees a write before it is durable (`test_durability.py::test_single_node_quorum_reads_never_see_a_write_before_its_fsync`). In async mode the leader applies an entry at its own append, so a crash in that window loses a write a reader saw (`test_durability.py::test_single_node_a_read_can_see_a_write_an_os_crash_would_lose`).
 
 **Fail-stop on a failed fsync.** If a write or fsync fails, durability of what is on disk is unknown, so the node halts until restarted ([`fail_stop.py`](src/miniredis/fail_stop.py)): waiting writes get `-ERR write applied but not durable: ...`; every later command except `ROLE` gets `-ERR node halted: ledger failed (...); restart required` (reads too); the write path refuses before replicating; a leader steps down and, under Raft, the node never campaigns again, so another node takes over. A restart replays what is on disk and the node catches up from the leader as a replica.
 

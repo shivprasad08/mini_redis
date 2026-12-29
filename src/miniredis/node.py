@@ -45,7 +45,7 @@ from miniredis.election.raft_reconciler import RaftReconciler
 from miniredis.election.ring import RingElection
 from miniredis.health.heartbeat import FailureDetector, HealthServicer
 from miniredis.health.proto import health_pb2_grpc
-from miniredis.ledger import WriteLedger, replay
+from miniredis.ledger import WriteLedger
 from miniredis.links import LinkGuard, LinkManager
 from miniredis.logical_clock import LamportClock, set_lamport_event_logging
 from miniredis.membership.config import ConfigMember, VoterConfig, load_config
@@ -56,9 +56,10 @@ from miniredis.mutex import CentralizedLockManager, MutexServicer, RicartAgrawal
 from miniredis.mutex.proto import mutex_pb2_grpc
 from miniredis.pubsub import PubSub
 from miniredis.replication.adoption import Leadership
+from miniredis.replication.log_wiring import attach_node_log, guarded_repair, recover
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer
+from miniredis.replication.replica_servicer import ReplicaServicer
 from miniredis.replication.sync import merkle_repair_from_primary, sync_state_from_primary
 from miniredis.shutdown import shutdown
 from miniredis.snapshot import SnapshotManager
@@ -276,8 +277,8 @@ class MiniRedisNode:
             timeout_ms=config.txn_timeout_ms,
         )
         self.dispatcher.set_txn_manager(self.txn)
-        self.dispatcher.set_repair(self.merkle_report, self.repair_now, config.enable_debug_commands)
-        self.replica_servicer.attach_txn_manager(self.txn)
+        self.dispatcher.set_repair(self.merkle_report, guarded_repair(self), config.enable_debug_commands)
+        attach_node_log(self)  # and the transaction manager
         self.dispatcher.set_status_provider(self._role_status)
 
         reconciler_cls = RaftReconciler if self.raft else LeadershipReconciler
@@ -608,10 +609,8 @@ class MiniRedisNode:
         if self.ledger is not None:
             # Recover before serving anything: peers and clients must only ever
             # see the replayed state. Corruption raises and aborts the start.
-            records = self.ledger.open()
-            epoch, seq = replay(records, self.store, self.progress)
-            self.txn.restore(records)  # prepared transactions keep their keys locked
-            self.replica_servicer.reset_state(epoch, seq)
+            epoch, seq = recover(self, records := self.ledger.open())  # store, txn table and Raft log
+            self.replica_servicer.reset_state(epoch, seq, log=False)  # keep the uncommitted tail
             await self.ledger.start()
             if isinstance(self.election, RaftElection):  # terms count up from the stored epochs
                 self.election.raise_term_floor(max(epoch, self.membership.config.term))

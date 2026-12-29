@@ -15,7 +15,8 @@ from pathlib import Path
 import grpc
 import pytest
 
-from miniredis.ledger import WriteLedger, replay, verify_file
+from miniredis.ledger import WriteLedger, verify_file
+from miniredis.ledger_replay import replay
 from miniredis.merkle import LEAVES, bucket_of
 from miniredis.peer_channel import open_peer_channel
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
@@ -144,14 +145,19 @@ async def test_gap_is_repaired_by_transferring_only_differing_keys(mcluster) -> 
     await _fill(cluster, 300)
     b = cluster.nodes["node-b"]
     before = len(b.repairs)  # node-b's startup catch-up (empty store: full snapshot) is not part of this test
-    cluster.faults.block("node-a", "node-b", {"ReplicateWrite"})  # node-b misses these writes
+    cluster.faults.block("node-a", "node-b", {"AppendEntries"})  # node-b misses these writes
     missed = {"key1": "new1", "key2": "new2", "fresh1": "f1", "fresh2": "f2"}
     for key, value in missed.items():
         assert await leader_write(cluster, "node-a", "SET", key, value) == b"+OK"
     for key in ("key3", "key4"):
         assert await leader_write(cluster, "node-a", "DEL", key) == b":1"
+    # The leader's log no longer has what node-b misses (as after KEEP_ENTRIES more
+    # writes): it asks node-b to re-synchronize, and node-b repairs by Merkle diff.
+    leader_log = cluster.nodes["node-a"].election.node_log
+    await _wait_until(lambda: leader_log.applied == leader_log.last(), 5, "the leader applied the writes")
+    leader_log.log.compact(0)
     cluster.faults.heal()
-    assert await leader_write(cluster, "node-a", "SET", "trigger", "t") == b"+OK"  # arrives as a sequence gap
+    assert await leader_write(cluster, "node-a", "SET", "trigger", "t") == b"+OK"
 
     # The repair is recorded after its ledger record is durable, which can be just after in_sync.
     await _wait_until(
@@ -242,31 +248,50 @@ async def test_primary_view_is_frozen_at_one_sequence(mcluster) -> None:
 
 
 async def test_repair_during_concurrent_writes_converges(mcluster) -> None:
+    """A leader-requested re-sync while writes continue: node-b misses entries the
+    leader's log no longer has, the leader asks it to re-sync, and node-b repairs by
+    Merkle diff while the leader and node-c keep committing writes. node-b refuses
+    AppendEntries until its repair is installed, so its store stays still while it is
+    compared, and the leader neither steps down nor loses its term meanwhile."""
     cluster = await mcluster(persistent=False)
     await _fill(cluster, 100)
-    b = cluster.nodes["node-b"]
+    a, b = cluster.nodes["node-a"], cluster.nodes["node-b"]
+    term = a.election.election_epoch
     stop = asyncio.Event()
 
-    async def writer() -> None:
+    async def writer() -> int:
         i = 0
         while not stop.is_set():
             assert await leader_write(cluster, "node-a", "SET", f"w{i % 30}", str(i)) == b"+OK"
             i += 1
+        return i
 
+    cluster.faults.block("node-a", "node-b", {"AppendEntries"})
     task = asyncio.create_task(writer())
     try:
-        for _ in range(5):
-            b.store.set(b"rogue", b"x")
-            await b._sync_from(_primary_address(cluster))
+        await asyncio.sleep(0.3)
+        b.store.set(b"rogue", b"x")  # a divergence only a state transfer can repair
+        await _wait_until(lambda: a.election.node_log.applied > (term, 101), 5, "writes committed")
+        a.election.node_log.log.compact(0)  # as after KEEP_ENTRIES more writes
+        before = len(b.repairs)
+        cluster.faults.heal()
+        await _wait_until(
+            lambda: any(r["method"] == "merkle" and r["ok"] for r in b.repairs[before:]),
+            15,
+            "node-b repaired by Merkle diff while writes continue",
+        )
+        await asyncio.sleep(0.3)
     finally:
         stop.set()
-        await task
-    assert any(r["method"] == "merkle" and r["ok"] for r in b.repairs)
+        writes = await task
+    assert writes > 20
+    assert cluster.primaries() == ["node-a"] and a.election.election_epoch == term, "no step-down"
     await _wait_until(
         lambda: cluster.in_sync("node-b", "node-a") and _same_data(cluster, "node-a", "node-b"),
         15,
         "converged",
     )
+    assert b.store.get(b"rogue") is None
 
 
 async def test_keys_locked_by_an_undecided_transaction_are_not_changed(mcluster) -> None:
@@ -330,7 +355,9 @@ async def test_debug_commands_are_refused_without_the_flag(mcluster) -> None:
 
 
 async def test_repair_command_fixes_corrupted_and_dropped_keys(tmp_path: Path) -> None:
-    cluster = DebugCluster(tmp_path)
+    """Bully (lab mode): REPAIR repairs any replica on demand. Under the Raft log it runs
+    only when a re-sync is pending (test_repair_is_refused_under_the_log_unless_pending)."""
+    cluster = DebugCluster(tmp_path, election_algo="bully")
     await cluster.start(*CORE)
     try:
         await steer_election(cluster, "node-a", timeout=10)
@@ -396,6 +423,39 @@ async def test_repair_command_fixes_corrupted_and_dropped_keys(tmp_path: Path) -
             assert body["roots_match"] is True
             status, html = await http(port, "GET", "/")
             assert "data-repair" in html and '"/repair/"' in html
+        finally:
+            server.close()
+            await server.wait_closed()
+    finally:
+        await cluster.close()
+
+
+async def test_repair_is_refused_under_the_log_unless_a_resync_is_pending(tmp_path: Path) -> None:
+    """B1 (P5): a re-sync replaces the follower's log, dropping entries it acknowledged
+    that the leader may count; so REPAIR runs only when the leader requested a re-sync."""
+    from miniredis.gateway import serve
+    from miniredis.replication.log_wiring import REPAIR_NOT_PENDING
+    from tests.test_gateway import http
+    from tests.test_leader_recovery import _free_ports
+
+    cluster = DebugCluster(tmp_path)
+    await cluster.start(*CORE)
+    try:
+        await steer_election(cluster, "node-a", timeout=10)
+        await _fill(cluster, 20)
+        assert await cluster.command("node-b", "DEBUG", "CORRUPT", "key0", "bad") == b"+OK"
+        assert (
+            await cluster.command("node-b", "REPAIR") == f"-ERR REPAIR refused: {REPAIR_NOT_PENDING}".encode()
+        )
+        assert await cluster.command("node-b", "GET", "key0") == b"bad", "nothing was changed"
+        assert (await cluster.command("node-a", "REPAIR")).startswith(b"-ERR REPAIR refused: this node is")
+        port = _free_ports(1)[0]
+        server = await serve([f"127.0.0.1:{cluster.tcp[n]}" for n in CORE], "127.0.0.1", port)
+        try:
+            status, body = await http(port, "POST", "/repair/node-b")
+            assert status == 409 and REPAIR_NOT_PENDING in body["error"], body
+            status, html = await http(port, "GET", "/")
+            assert "Not run: " in html, "the dashboard shows the refusal, not an HTTP error"
         finally:
             server.close()
             await server.wait_closed()

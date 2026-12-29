@@ -10,7 +10,6 @@ for a live evaluator demo.
 from __future__ import annotations
 
 import asyncio
-import socket
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -26,9 +25,11 @@ from miniredis.health.proto import health_pb2_grpc
 from miniredis.protocol import encode_array, encode_bulk_string
 from miniredis.pubsub import PubSub
 from miniredis.replication.proto import replication_pb2_grpc
-from miniredis.replication.replicator import ReplicaServicer, Replicator
+from miniredis.replication.replica_servicer import ReplicaServicer
+from miniredis.replication.replicator import Replicator
 from miniredis.server import run_server
 from miniredis.storage import Store
+from tests.test_leader_recovery import _free_ports, start_with_port_retry
 
 
 def _make_command(*args: bytes) -> bytes:
@@ -52,7 +53,7 @@ class NodeHandle:
     election: BullyElection
     majority_monitor: ClusterMajorityMonitor
     grpc_server: grpc.aio.Server
-    tcp_server: asyncio.AbstractServer
+    tcp_server: asyncio.AbstractServer | None
     failure_detector: FailureDetector | None = None
 
     async def start_background(self) -> None:
@@ -72,8 +73,9 @@ class NodeHandle:
         if self.dispatcher.replicator is not None:
             await self.dispatcher.replicator.aclose()
         await self.election.aclose()
-        self.tcp_server.close()
-        await self.tcp_server.wait_closed()
+        if self.tcp_server is not None:
+            self.tcp_server.close()
+            await self.tcp_server.wait_closed()
         await self.grpc_server.stop(grace=0)
 
 
@@ -128,20 +130,11 @@ def _split_address(address: str) -> tuple[str, int]:
     return host, int(port_text)
 
 
-def _free_local_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _make_node_infos() -> dict[str, NodeInfo]:
+    ids = ("node-a", "node-b", "node-c", "node-d", "node-e")
+    ports = iter(_free_ports(2 * len(ids)))  # one call: no port handed out twice
     return {
-        node_id: NodeInfo(
-            node_id,
-            f"127.0.0.1:{_free_local_port()}",
-            f"127.0.0.1:{_free_local_port()}",
-        )
-        for node_id in ("node-a", "node-b", "node-c", "node-d", "node-e")
+        node_id: NodeInfo(node_id, f"127.0.0.1:{next(ports)}", f"127.0.0.1:{next(ports)}") for node_id in ids
     }
 
 
@@ -183,11 +176,6 @@ async def _start_node(
     )
     replication_pb2_grpc.add_ReplicationServiceServicer_to_server(ReplicaServicer(store), grpc_server)
     election_pb2_grpc.add_ElectionServiceServicer_to_server(election.servicer, grpc_server)
-    grpc_port = grpc_server.add_insecure_port(info.grpc_address)
-    if grpc_port == 0:
-        raise RuntimeError(f"failed to bind gRPC server to {info.grpc_address}")
-    await grpc_server.start()
-
     majority_monitor = ClusterMajorityMonitor(
         node_id=node_id,
         peer_health_addresses={peer_id: peer.grpc_address for peer_id, peer in peers.items()},
@@ -227,15 +215,7 @@ async def _start_node(
         )
         dispatcher.set_replicator(replicator)
 
-    tcp_host, tcp_port = _split_address(info.tcp_address)
-    tcp_server = await run_server(
-        host=tcp_host,
-        port=tcp_port,
-        handler=dispatcher.handle_command,
-        on_disconnect=dispatcher.handle_disconnect,
-    )
-
-    return NodeHandle(
+    handle = NodeHandle(
         node_id=node_id,
         role=role,
         info=info,
@@ -244,9 +224,24 @@ async def _start_node(
         election=election,
         majority_monitor=majority_monitor,
         grpc_server=grpc_server,
-        tcp_server=tcp_server,
+        tcp_server=None,
         failure_detector=failure_detector,
     )
+    try:  # bind last; a failed bind (e.g. a port taken since it was picked) leaves nothing behind
+        if grpc_server.add_insecure_port(info.grpc_address) == 0:
+            raise RuntimeError(f"Failed to bind gRPC server to {info.grpc_address}")
+        await grpc_server.start()
+        tcp_host, tcp_port = _split_address(info.tcp_address)
+        handle.tcp_server = await run_server(
+            host=tcp_host,
+            port=tcp_port,
+            handler=dispatcher.handle_command,
+            on_disconnect=dispatcher.handle_disconnect,
+        )
+    except BaseException:
+        await handle.stop()
+        raise
+    return handle
 
 
 async def _start_cluster(partition: PartitionHarness) -> dict[str, NodeHandle]:
@@ -257,6 +252,19 @@ async def _start_cluster(partition: PartitionHarness) -> dict[str, NodeHandle]:
     }
 
     handles: dict[str, NodeHandle] = {}
+    try:
+        return await _start_nodes(partition, node_infos, peers, handles)
+    except BaseException:
+        await _stop_cluster(handles)
+        raise
+
+
+async def _start_nodes(
+    partition: PartitionHarness,
+    node_infos: dict[str, NodeInfo],
+    peers: dict[str, PeerEndpoint],
+    handles: dict[str, NodeHandle],
+) -> dict[str, NodeHandle]:
     for node_id, info in node_infos.items():
         role = "primary" if node_id == "node-a" else "replica"
         primary_node_id = "node-a" if node_id != "node-a" else None
@@ -293,10 +301,14 @@ async def _stop_cluster(handles: dict[str, NodeHandle]) -> None:
 
 
 async def _partition_majority_cluster() -> tuple[dict[str, NodeHandle], PartitionHarness]:
-    node_infos = _make_node_infos()
-    partition = PartitionHarness(node_infos)
-    handles = await _start_cluster(partition)
-    return handles, partition
+    """Five nodes on fresh ports; a bind conflict restarts the whole cluster on new ports
+    (every node is configured with every other's address, so no single node can move)."""
+
+    async def setup() -> tuple[dict[str, NodeHandle], PartitionHarness]:
+        partition = PartitionHarness(_make_node_infos())
+        return await _start_cluster(partition), partition
+
+    return await start_with_port_retry(setup)
 
 
 @pytest.mark.asyncio
