@@ -64,8 +64,45 @@ async def test_slow_fsyncs_do_not_stall_the_loop_or_cost_the_leader_its_lease(pc
     assert cluster.nodes["node-a"].election.election_epoch == term, "no new election"
 
 
+def _entry_ends(node) -> dict[tuple[int, int], int]:
+    """Each log entry's end offset in *node*'s ledger, as it is written."""
+    ledger, ends = node.ledger, {}
+    append = ledger._append
+
+    def recording(payload):
+        record = append(payload)
+        if payload["kind"] == "op":
+            ends[(payload["epoch"], payload["seq"])] = record.end_offset
+        return record
+
+    ledger._append = recording
+    return ends
+
+
+def _acks(node) -> list[tuple[tuple[int, int], int]]:
+    """Each successful AppendEntries reply *node* sends: (position matched, durable offset then)."""
+    servicer, acks = node.replica_servicer, []
+    reply = servicer._append_reply
+
+    async def recording(success, match=(0, 0), hint=(0, 0)):
+        if success:
+            acks.append((match, node.ledger._commit.durable))
+        return await reply(success, match, hint)
+
+    servicer._append_reply = recording
+    return acks
+
+
 async def test_quorum_ok_means_the_leader_and_a_replica_fsynced_the_write(pcluster) -> None:  # noqa: F811
+    """+OK means the entry was durable on the leader and on a replica before each counted
+    it: node-b's ack for the SET left with the entry's end offset already fsynced. (Not
+    "everything node-b wrote is durable": the commit marker it writes on learning the
+    commit is not waited for, and it can be written before the client reads +OK: macOS
+    py3.11, CI run 52569123657, durable 703 = the entry's end, written 893 = the marker.)"""
     cluster = await pcluster(write_mode="quorum")
+    a, b, c = (cluster.nodes[n] for n in ("node-a", "node-b", "node-c"))
+    ends = {node.node_id: _entry_ends(node) for node in (a, b, c)}
+    b_acks = _acks(b)
     replicas = {n: _gate(cluster.nodes[n]) for n in ("node-b", "node-c")}
     write = asyncio.ensure_future(cluster.command("node-a", "SET", "k", "1", timeout=10))
     await _wait_until(lambda: all(f.entered.is_set() for f in replicas.values()), 5, "replica fsyncs start")
@@ -73,9 +110,13 @@ async def test_quorum_ok_means_the_leader_and_a_replica_fsynced_the_write(pclust
     assert not write.done(), "no +OK while no replica has fsynced the write"
     replicas["node-b"].gate.set()
     assert await asyncio.wait_for(write, 5) == b"+OK"
-    b, c = cluster.nodes["node-b"].ledger._commit, cluster.nodes["node-c"].ledger._commit
-    assert b.durable == b.written, "node-b fsynced it before its ack"
-    assert c.durable < c.written, "node-c has not: one replica plus the leader is the majority"
+    entry = max(ends["node-a"])
+    assert a.ledger._commit.durable >= ends["node-a"][entry], "the leader fsynced it before its +OK"
+    first_ack = next(durable for match, durable in b_acks if match >= entry)
+    assert first_ack >= ends["node-b"][entry], "node-b fsynced it before its ack"
+    assert c.ledger._commit.durable < ends["node-c"][entry], (
+        "node-c has not: node-b and the leader are the majority"
+    )
     replicas["node-c"].gate.set()
 
     # The leader's own fsync is waited for too, even with every replica durable.

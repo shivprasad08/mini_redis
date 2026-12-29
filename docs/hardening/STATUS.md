@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-29, on `fix/async-fsync-batching` (from `main` at 330e7ce).
+Last updated: 2026-12-29, on `test/quorum-fsync-offsets` (from `main` at 35bcce3).
 
 ## Phases
 
@@ -233,6 +233,10 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      (`STOP_TIMEOUT_SECONDS`); idempotent. Other owners checked: none loops over its tracked
      tasks like this, and their loops end on a closed flag. The silent-voter test no longer
      assumes the COMMIT is still pending (failed on macos py3.11). See flaky_tests.md.
+   - Main CI after PR #30 (run 52569123657, macos py3.11): the quorum durability test
+     asserted that everything node-b had written was durable at +OK; node-b's commit
+     marker (not waited for) can be written by then. Instrumented: the entry was durable
+     at node-b's ack in every run. Test-only fix on `test/quorum-fsync-offsets`.
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
    mark transactions the node already knows).
