@@ -341,7 +341,7 @@ python -m miniredis.testing.linearizability_report artifacts/chaos/<run>/history
 - **Stress mode** (`python -m miniredis.testing.chaos.stress --runs 30`): repeats one fault shape, link
   latency and then the primary paused or isolated, with consecutive seeds on up to 8 clusters at once,
   and counts the violations. It is the before/after check for election changes: run the same command on
-  both commits. A violation caused only by a refused quorum write (item (a)) is counted separately.
+  both commits. `--reads any` sends GETs to every node (P6 linearizable reads). A violation caused only by a refused quorum write (item (a)) is counted separately.
   Writes `artifacts/stress/<time>/stress.md`; exits 0 when no run is a violation, inconclusive or failed.
 - **Checker** (`miniredis.testing.linearizability`): WGL search with memoization over a per-key
   register; unknown results (timeouts) may take effect later or never; a key that exhausts its

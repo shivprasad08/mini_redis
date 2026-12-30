@@ -14,7 +14,7 @@ Last updated: 2026-12-30, on `feat/p6-reads-redirects-sessions` (from `main` at 
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
 | P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Done (PR #28, merged 2026-12-29) |
-| P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | In progress (plan approved 2026-12-30): milestones A (reads), B (redirects) and C (sessions) committed; final acceptance runs next |
+| P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | In progress (plan approved 2026-12-30): Done on the branch (milestones A, B, C committed; final acceptance passed 2026-12-30); awaiting push and PR |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
 | P8 | Not defined yet | — |
 | P9 | Throughput: the commit lock held across the quorum round trip (f) | Planned |
@@ -396,6 +396,23 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      failover retry (a double apply) and in random runs (tables differ or double apply).
    - Security: client ids are guessable; sessions must be bound to authenticated
      clients (P13).
+   - Committed 7448643 (milestone C approved 2026-12-30 with the in-flight cap and the
+     no-op documentation).
+   Final P6 acceptance on 7448643 (2026-12-30):
+   - Read simulator 1,000 seeds lease mode and 1,000 readindex mode: 0 violations
+     (lease 39,089 / ReadIndex 15,437 / follower 238,101 reads; readindex mode 51,981 /
+     123,857). Session simulator 1,000 seeds plus 200 with a 1.5 s TTL: 0 violations
+     (101,403 requests answered, 1,082 unknown outcomes retried, 455 expiries of which
+     82 after an unknown outcome; duplicate entries reaching apply-time dedup do not
+     occur under random faults: covered by the scripted scenario and cluster tests).
+   - Stress, 30 seeds each, image 4bd957cd1b1d: p shape `--reads any` 30/30
+     linearizable, 0 violation, 0 inconclusive, 0 error (`artifacts/stress/20261230-102246`);
+     item-a 30/30, 0 item (a) only (`20261230-103637`); p 30/30 (`20261230-105058`).
+     The stress runner gained `--reads primary|any`.
+   - Containers (single process, coverage, leak check): python:3.11, 3.12, 3.13 each
+     2183 passed, 4 skipped, exit 0; 0 leak-check failures (3.11: one Ring item (r)
+     non-strict xfail did not xpass).
+   - Gate: lint ok; 2183 passed, 4 skipped, 10 xfailed, 2 xpassed.
 
 ## Ledger fsync off the event loop: behaviour
 
