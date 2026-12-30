@@ -303,7 +303,15 @@ def _append(follower, prev, entries, commit) -> replication_pb2.AppendEntriesReq
     )
 
 
+# A 4.5 s lease for the tests that only need one committed write before they talk to a
+# follower directly: with the default (1 s) a loaded runner can stall node-a past its
+# lease while that write is in flight, and its outcome is then unknown, never retried
+# (CI run 52604547982, windows py3.11). node-a's first timeout is 20-40% of this.
+STEADY_LEADER_TIMEOUT_MS = 5000
+
+
 async def _committed_follower(cluster, node_id: str = "node-b"):
+    assert cluster.raft_election_timeout_ms == STEADY_LEADER_TIMEOUT_MS
     assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
     follower = cluster.nodes[node_id]
     log = follower.election.node_log
@@ -320,7 +328,7 @@ async def test_a_halted_follower_refuses_append_entries_it_could_not_persist(pcl
     answered a request without entries (prev = those entries) with success: the leader
     recorded entries the node never wrote as replicated, its sender went idle, and the
     restarted node (log back at its disk) was never sent them (CI run 52530142990)."""
-    cluster = await pcluster(write_mode="quorum")
+    cluster = await pcluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
     follower, log = await _committed_follower(cluster)
     follower.ledger._commit.fail("fsync failed: injected")  # halts node-b
     last, commit = log.last(), log.commit
@@ -349,7 +357,7 @@ async def test_a_failed_write_of_new_entries_leaves_the_followers_log_unchanged(
     """Persist first: a follower writes the entries (and any truncation) to its ledger
     before its log and commit point change, so a write that fails leaves memory exactly
     as it was; the reply is a refusal and the node halts (fail-stop)."""
-    cluster = await pcluster(write_mode="quorum")
+    cluster = await pcluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
     follower, log = await _committed_follower(cluster)
     last, commit, entries = log.last(), log.commit, list(log.log.entries)
     follower.ledger._file = _FailingFile(follower.ledger._file)

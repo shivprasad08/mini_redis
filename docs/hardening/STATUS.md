@@ -261,6 +261,15 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      errors (seeds 4, 5, 29 never started: ports in use; `20261230-010726`), rerun
      linearizable (`20261230-013624`, `20261230-013901`). 0 violations. See
      flaky_tests.md.
+   - PR CI on that branch (run 52604547982): lint failed on 4 mypy errors in the
+     simulator's link model (Optional positions; `min(position, *firsts)` typed as
+     returning an int, though with at least one `first` it always returned a position,
+     and only under the `drop_withdrawn_batch` mutation). Fixed with exact types, no
+     `type: ignore`; the simulator tests catch what they did before. Missed locally
+     because the gate ran only ruff and the venv's mypy was older than CI's: the gate now
+     runs CI's lint job exactly. windows py3.11: a lease step-down during the setup write
+     of `test_a_failed_write_of_new_entries...`; those two tests now use a 5 s election
+     timeout (test-only). See flaky_tests.md.
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
    mark transactions the node already knows).

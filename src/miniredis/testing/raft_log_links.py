@@ -36,8 +36,8 @@ class Request:
     target: str
     term: int  # the leadership it belongs to
     message: tuple[Any, ...]
-    first: Position | None  # the entries it carries (None: none)
-    last: Position | None
+    first: Position  # the entries it carries (ORIGIN, ORIGIN: none)
+    last: Position
     start: float  # when the link starts it, unless withdrawn
     started: bool = False
     withdrawn: bool = False
@@ -64,9 +64,9 @@ class LinkQueue:
         link = (node.id, peer)
         free = max([r.start for r in self._pending.values() if (r.source, r.target) == link], default=0.0)
         start = max(self.sim.t, free) + self.slow.get(link, LINK_START_S)
-        first, last = (entries[0].position, entries[-1].position) if entries else (None, None)
+        first, last = (entries[0].position, entries[-1].position) if entries else (ORIGIN, ORIGIN)
         request = Request(next(self._ids), node.id, peer, node.leading, message, first, last, start)
-        if last is not None:
+        if entries:
             self.requests.setdefault(node.id, []).append(request)
             sent = node.carried if self._mutated("forget_cancelled_sends") else node.sent
             sent[peer] = max(sent.get(peer, ORIGIN), last)
@@ -85,7 +85,7 @@ class LinkQueue:
         if not node.up or node.leading != request.term:
             return  # crashed, or cancelled with its sender at the step-down: never sent
         request.started = True
-        if request.last is not None:
+        if request.last > ORIGIN:
             node.handed[request.target] = max(node.handed.get(request.target, ORIGIN), request.last)
         self.sim.send(request.source, request.target, (*request.message, rid))
 
@@ -114,7 +114,7 @@ class LinkQueue:
         node.sent.update(left)
         self.sim.stats["withdrawn"] += len(taken)
         if taken and self._mutated("drop_withdrawn_batch"):
-            return min(position, *(r.first for r in taken))
+            return min([position, *(r.first for r in taken)])  # a position, never an index
         return position
 
     def check_delivery(self, rid: int) -> None:

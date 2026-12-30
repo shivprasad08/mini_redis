@@ -362,6 +362,7 @@ class LocalCluster:
         write_mode: str = "async",
         extra_node_ids: tuple[str, ...] = (),
         data_dir: Path | None = None,
+        raft_election_timeout_ms: int | None = None,
     ) -> None:
         # One _free_ports() call for every node, extra ones included: separate calls can
         # hand out a port that an earlier call already released to another node.
@@ -373,6 +374,8 @@ class LocalCluster:
         self.write_mode = write_mode
         # Restarts then exercise the persisted ledger, term and vote (in-memory nodes forget them).
         self.data_dir = data_dir
+        # Raft's minimum election timeout (the lease is 0.5 s shorter); None: the default.
+        self.raft_election_timeout_ms = raft_election_timeout_ms
         self.faults = FaultInjector({f"127.0.0.1:{self.grpc[nid]}": nid for nid in NODE_IDS})
         self.nodes: dict[str, MiniRedisNode] = {}
         self.max_concurrent_primaries = 0
@@ -384,6 +387,11 @@ class LocalCluster:
 
     def config(self, node_id: str) -> NodeConfig:
         is_primary = node_id == "node-a"
+        timeouts = (
+            {}
+            if self.raft_election_timeout_ms is None
+            else {"raft_election_timeout_ms": self.raft_election_timeout_ms}
+        )
         return NodeConfig(
             node_id=node_id,
             host="127.0.0.1",
@@ -403,6 +411,7 @@ class LocalCluster:
             reconcile_interval_seconds=0.2,
             rpc_filter=self.faults.filter_for(node_id),
             data_dir=str(self.data_dir / node_id) if self.data_dir is not None else None,
+            **timeouts,
         )
 
     async def start(self, *node_ids: str) -> None:
