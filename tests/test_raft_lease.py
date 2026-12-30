@@ -270,7 +270,9 @@ async def test_a_write_that_finds_the_lease_expired_steps_the_leader_down_at_onc
     assert election.role == "replica" and not node_a.dispatcher.writes_enabled, "stepped down at once"
     assert election.core.reason == "leader lease expired"
     assert node_a.progress.snapshot().last_applied_sequence == applied_before, "nothing applied"
-    assert await cluster.command("node-a", "GET", "k") == b"$-1"
+    assert node_a.store.get(b"k") is None, "nothing applied"
+    # P6: a deposed node with no leader known serves no read from its own state.
+    assert await cluster.command("node-a", "GET", "k") == b"-TRYAGAIN no leader elected yet"
 
     election._ticker = asyncio.create_task(election._tick_loop())
     cluster.faults.heal()

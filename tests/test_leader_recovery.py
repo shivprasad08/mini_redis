@@ -25,7 +25,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import grpc
 import pytest
@@ -363,6 +363,7 @@ class LocalCluster:
         extra_node_ids: tuple[str, ...] = (),
         data_dir: Path | None = None,
         raft_election_timeout_ms: int | None = None,
+        read_consistency: str | None = None,
     ) -> None:
         # One _free_ports() call for every node, extra ones included: separate calls can
         # hand out a port that an earlier call already released to another node.
@@ -376,6 +377,8 @@ class LocalCluster:
         self.data_dir = data_dir
         # Raft's minimum election timeout (the lease is 0.5 s shorter); None: the default.
         self.raft_election_timeout_ms = raft_election_timeout_ms
+        # "lease" (the default) or "readindex"; None: the config default.
+        self.read_consistency = read_consistency
         self.faults = FaultInjector({f"127.0.0.1:{self.grpc[nid]}": nid for nid in NODE_IDS})
         self.nodes: dict[str, MiniRedisNode] = {}
         self.max_concurrent_primaries = 0
@@ -387,11 +390,11 @@ class LocalCluster:
 
     def config(self, node_id: str) -> NodeConfig:
         is_primary = node_id == "node-a"
-        timeouts = (
-            {}
-            if self.raft_election_timeout_ms is None
-            else {"raft_election_timeout_ms": self.raft_election_timeout_ms}
-        )
+        overrides: dict[str, Any] = {}
+        if self.raft_election_timeout_ms is not None:
+            overrides["raft_election_timeout_ms"] = self.raft_election_timeout_ms
+        if self.read_consistency is not None:
+            overrides["read_consistency"] = self.read_consistency
         return NodeConfig(
             node_id=node_id,
             host="127.0.0.1",
@@ -411,7 +414,7 @@ class LocalCluster:
             reconcile_interval_seconds=0.2,
             rpc_filter=self.faults.filter_for(node_id),
             data_dir=str(self.data_dir / node_id) if self.data_dir is not None else None,
-            **timeouts,
+            **overrides,
         )
 
     async def start(self, *node_ids: str) -> None:
@@ -1080,8 +1083,11 @@ async def test_rejoin_under_rpc_failures_reports_honestly(cluster_factory, tmp_p
     report = await cluster.staleness("node-c")
     # Reachable now, but missing the post-failover write: never IN_SYNC.
     assert report["node-a"]["status"] not in ("IN_SYNC", "UNREACHABLE"), report["node-a"]
-    assert await cluster.command("node-a", "GET", "before") == b"failover", "replayed from its own ledger"
-    assert await cluster.command("node-a", "GET", "k") == b"$-1", "history not synced yet"
+    store_a = cluster.nodes["node-a"].store
+    assert store_a.get(b"before") == b"failover", "replayed from its own ledger"
+    assert store_a.get(b"k") is None, "history not synced yet"
+    # P6: it cannot apply up to the leader's read index, so it serves no stale read.
+    assert (await cluster.command("node-a", "GET", "k")).startswith(b"-TRYAGAIN read not confirmed")
     assert not cluster.in_sync("node-a", "node-c")
 
     cluster.faults.heal()

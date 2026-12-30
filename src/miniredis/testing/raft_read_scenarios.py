@@ -1,0 +1,97 @@
+"""Scripted scenarios for the read simulator (``raft_read_sim``, P6): the windows that
+random faults almost never open. Three nodes, no random faults, no loss, no client
+reads or writes but the scenario's; n0 leads first.
+
+* ``run_deposed_lease``: n0's link to n2 is cut, so n2 campaigns; as it starts, n0's
+  link to n1 is cut too, and n0 is alone with a lease from n1's latest acknowledgement.
+  With leader stickiness n1 grants no vote while that lease holds, so n2 is elected only
+  after it ends (and n0 has stepped down). Without stickiness n2 is elected at once and
+  commits Y while n0's lease holds: a lease read at n0 misses Y, while a ReadIndex read
+  at n0 is refused (no majority acknowledges its round), unless it skips the round;
+* ``run_unlearned_commit``: n0 commits X with n1 (n2 is cut off) and is cut off before
+  n1 learns that X is committed. n1 is elected: until its NOOP is applied its commit is
+  behind X, so a read it serves before then misses X.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from miniredis.testing.raft_read_sim import ReadSimConfig, ReadSimulation
+from miniredis.testing.raft_sim import Violation
+
+
+def _scenario(seed: int, **config: Any) -> ReadSimulation:
+    sim = ReadSimulation(
+        seed, ReadSimConfig(nodes=3, faults=False, loss=0.0, read_every_s=math.inf, **config)
+    )
+    sim.quiet_until = math.inf
+    for node_id in sim.ids:
+        sim.at(sim.rng.uniform(0, sim.config.tick_s), "tick", node_id)
+    sim.campaigners = {"n0"}
+    sim.await_leader(0.0)
+    n0 = sim.node("n0")
+    if not sim.run_until(sim.t + 3, lambda: all(sim.node(n).log.applied == n0.log.last() for n in sim.ids)):
+        raise Violation("the first leader's NOOP was not applied everywhere")
+    return sim
+
+
+def _commit_write(sim: ReadSimulation, node_id: str, within_s: float = 2.0) -> bool:
+    node = sim.node(node_id)
+    sim.client_write(node)
+    x = node.log.last()
+    return sim.run_until(sim.t + within_s, lambda: node.log.commit >= x)
+
+
+def run_deposed_lease(seed: int, **config: Any) -> dict[str, int]:
+    sim = _scenario(seed, **config)
+    n0, n2 = sim.node("n0"), sim.node("n2")
+    sim.cut.add(frozenset({"n0", "n2"}))
+    sim.campaigners = {"n2"}
+    cut_at = n2.now(sim.t)
+
+    def campaigning() -> bool:  # a pre-vote round started since the cut (granted or not)
+        started = n2.core._round
+        return started is not None and started[2] > cut_at
+
+    if not sim.run_until(sim.t + 6, campaigning):
+        raise Violation("n2 did not campaign")
+    sim.cut.add(frozenset({"n0", "n1"}))
+    elected = sim.run_until(sim.t + 8, lambda: n2.leading != 0 and n2.ready)
+    committed = elected and _commit_write(sim, "n2")
+    lease_at_n0 = int(n0.core.lease_valid(n0.now(sim.t)))
+    before = sim.stats["lease"] + sim.stats["read_index"]
+    sim.client_read(n0)  # a Violation here: n0 served a read that misses n2's write
+    sim.run_until(sim.t + 2.5)
+    return {
+        **sim.stats,
+        "n2_elected": int(elected),
+        "y_committed": int(committed),
+        "n0_lease_valid": lease_at_n0,
+        "n0_served": sim.stats["lease"] + sim.stats["read_index"] - before,
+    }
+
+
+def run_unlearned_commit(seed: int, **config: Any) -> dict[str, int]:
+    sim = _scenario(seed, **config)
+    n0, n1 = sim.node("n0"), sim.node("n1")
+    sim.cut.add(frozenset({"n0", "n2"}))
+    if not _commit_write(sim, "n0"):
+        raise Violation("n0 did not commit X with n1")
+    sim.cut.add(frozenset({"n0", "n1"}))  # n0's commit notice to n1 is lost
+    x = n0.log.commit
+    unlearned = int(n1.log.commit < x)
+    sim.campaigners = {"n1"}
+    if not sim.run_until(sim.t + 8, lambda: n1.leading != 0):
+        raise Violation("n1 was not elected")
+    behind = int(n1.log.commit < x and not n1.ready)
+    before = sim.stats["lease"] + sim.stats["read_index"]
+    sim.client_read(n1)  # a Violation here: n1 served a read that misses X
+    sim.run_until(sim.t + 2.5)
+    return {
+        **sim.stats,
+        "x_unlearned": unlearned,
+        "n1_behind_at_election": behind,
+        "n1_served": sim.stats["lease"] + sim.stats["read_index"] - before,
+    }

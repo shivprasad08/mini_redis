@@ -1,4 +1,4 @@
-"""Raft's gRPC side: the servicer for RequestVote and LeaderHeartbeat, and the
+"""Raft's gRPC side: the servicer for RequestVote, LeaderHeartbeat and ReadIndex, and the
 client calls the leader and candidates make (``miniredis.election.raft``)."""
 
 from __future__ import annotations
@@ -44,12 +44,15 @@ async def send_heartbeat(
     leader_tcp_address: str,
     clock: LamportClock,
     wait_s: float,
+    commit: tuple[int, int] = (0, 0),
 ) -> HeartbeatReply | None:
     request = election_pb2.LeaderHeartbeatRequest(
         term=term,
         leader_id=leader_id,
         leader_tcp_address=leader_tcp_address,
         lamport_timestamp=await clock.tick(),
+        commit_term=commit[0],
+        commit_seq=commit[1],
     )
     try:
         reply = await asyncio.wait_for(stub.LeaderHeartbeat(request), wait_s)
@@ -92,8 +95,23 @@ class RaftServicer(election_pb2_grpc.ElectionServiceServicer):
         clock = self._election._lamport_clock
         await clock.receive(request.lamport_timestamp)
         reply = await self._election.on_heartbeat(
-            Heartbeat(int(request.term), request.leader_id), request.leader_tcp_address
+            Heartbeat(int(request.term), request.leader_id),
+            request.leader_tcp_address,
+            (int(request.commit_term), int(request.commit_seq)),
         )
         return election_pb2.LeaderHeartbeatReply(
             term=reply.term, success=reply.success, lamport_timestamp=await clock.tick()
         )
+
+    async def ReadIndex(self, request, context: grpc.aio.ServicerContext) -> election_pb2.ReadIndexReply:
+        """P6: a follower's linearizable read asks this node (the leader) for a read index."""
+        del context
+        clock = self._election._lamport_clock
+        await clock.receive(request.lamport_timestamp)
+        reads = self._election.reads
+        if reads is None:
+            reply = election_pb2.ReadIndexReply(term=self._election.core.term, ok=False, error="no Raft log")
+        else:
+            reply = await reads.on_read_index(request)
+        reply.lamport_timestamp = await clock.tick()
+        return reply
