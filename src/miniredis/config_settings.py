@@ -147,6 +147,15 @@ SETTINGS: tuple[Setting, ...] = (
         "Raft lease = T_min minus this margin (clock drift and scheduling delay); H must be at most lease/5",
     ),
     Setting(
+        "raft_first_election_timeout_ms",
+        "--raft-first-election-timeout-ms",
+        "int",
+        None,
+        "The --role primary node's first Raft election timeout, drawn from [x, 2x] "
+        "(default: 0.2-0.4 x T_min); a bias towards it leading a new cluster",
+        optional=True,
+    ),
+    Setting(
         "read_consistency",
         "--read-consistency",
         "str",

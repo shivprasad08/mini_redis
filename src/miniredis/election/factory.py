@@ -25,6 +25,9 @@ PRIMARY_FIRST_TIMEOUT_FRACTION = (0.2, 0.4)
 def raft_timings(config: NodeConfig) -> RaftTimings:
     t_min = config.raft_election_timeout_ms / 1000.0
     low, high = PRIMARY_FIRST_TIMEOUT_FRACTION
+    if config.raft_first_election_timeout_ms is not None:  # set explicitly: [x, 2x]
+        first = config.raft_first_election_timeout_ms / 1000.0
+        low, high = first / t_min, 2 * first / t_min
     timings = RaftTimings(
         heartbeat_s=config.raft_heartbeat_ms / 1000.0,
         election_timeout_s=t_min,

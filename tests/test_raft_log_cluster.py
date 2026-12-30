@@ -19,6 +19,7 @@ from miniredis.replication.raft_log import Entry
 from tests.test_durability import _gate
 from tests.test_leader_recovery import (  # noqa: F401
     NODE_IDS,
+    PRODUCTION_RAFT_TIMING,
     STEADY_LEADER_TIMEOUT_MS,
     _free_ports,
     _wait_until,
@@ -188,7 +189,7 @@ async def test_a_follower_refusing_entries_while_it_resyncs_causes_no_step_down(
     """B1: while a re-sync is pending a follower refuses AppendEntries (its log is about
     to be replaced). Refusals are not term changes: the leader keeps its lease and term,
     no node campaigns, and writes still commit with the other follower."""
-    cluster = raft_cluster(write_mode="quorum")
+    cluster = raft_cluster(write_mode="quorum", raft_timing=PRODUCTION_RAFT_TIMING)
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
     lead = cluster.nodes[leader]

@@ -10,7 +10,7 @@ import pytest
 
 from miniredis.node import MiniRedisNode
 from tests.grpc_objects import channel_target, live_grpc
-from tests.test_leader_recovery import NODE_IDS, LocalCluster, _bootstrap
+from tests.test_leader_recovery import NODE_IDS, PRODUCTION_RAFT_TIMING, LocalCluster, _bootstrap
 
 
 @pytest.fixture
@@ -69,7 +69,7 @@ async def test_stop_refuses_writes_queued_behind_an_uncommitted_one(clusters, ca
     """Shutdown takes the write path away before it closes the replicator: writes queued on
     the commit lock are answered "not primary" at once, nothing is appended after the
     replicator closes, and no lease step-down follows."""
-    cluster: LocalCluster = clusters(write_mode="quorum")
+    cluster: LocalCluster = clusters(write_mode="quorum", raft_timing=PRODUCTION_RAFT_TIMING)
     await _bootstrap(cluster)
     leader = cluster.nodes["node-a"]
     replicator = leader.dispatcher.replicator

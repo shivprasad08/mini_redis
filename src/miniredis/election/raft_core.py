@@ -65,6 +65,8 @@ class RaftTimings:
             raise ValueError("drift margin must be positive and below the election timeout")
         if self.heartbeat_s * 5 > self.lease_s:
             raise ValueError(f"heartbeat {self.heartbeat_s}s must be at most lease/5 ({self.lease_s / 5}s)")
+        if self.first_timeout_s is not None and not 0 < self.first_timeout_s[0] <= self.first_timeout_s[1]:
+            raise ValueError("the first election timeout must be positive")
 
 
 @dataclass(frozen=True)

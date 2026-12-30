@@ -142,7 +142,13 @@ async def _start_like_the_readme(
                     ) from None
             node = nodes[config.node_id] = MiniRedisNode(config)  # stopped below even if start fails
             await node.start()
-        await _wait_until(agreed, 15, "all three nodes agree on one primary")
+        # A person types the README's commands later: the leader's term's first entry (its
+        # NOOP) is applied by then, so it serves writes (else "-TRYAGAIN leader not ready yet").
+        await _wait_until(
+            lambda: agreed() and nodes[primaries()[0]].dispatcher.writes_enabled,
+            15,
+            "all three nodes agree on one primary, which serves writes",
+        )
         if then is not None:
             await then(nodes, ports)  # the README's next steps, with the nodes running
         return primaries()[0]

@@ -24,6 +24,7 @@ import socket
 import sys
 import time
 from collections.abc import Awaitable, Callable, Collection
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -47,6 +48,41 @@ from miniredis.storage import Store
 
 logger = logging.getLogger(__name__)
 NODE_IDS = ("node-a", "node-b", "node-c")
+
+
+@dataclass(frozen=True)
+class RaftTiming:
+    """Raft's heartbeat H, minimum election timeout T_min (timeouts are drawn from
+    [T_min, 2 T_min]) and drift margin; the lease is T_min - margin and H <= lease / 5.
+    node-a (--role primary) times out first: from [x, 2x] for a first timeout x, else
+    from 20-40% of T_min."""
+
+    election_timeout_ms: int
+    heartbeat_ms: int
+    drift_margin_ms: int
+    first_election_timeout_ms: int | None = None
+
+    @property
+    def lease_ms(self) -> int:
+        return self.election_timeout_ms - self.drift_margin_ms
+
+
+_CONFIG_DEFAULTS = NodeConfig()
+# The production defaults (config.py): T_min 1.5 s, H 150 ms, margin 500 ms, lease 1 s.
+# Tests that measure lease, election, stickiness or failover timing ask for these.
+PRODUCTION_RAFT_TIMING = RaftTiming(
+    _CONFIG_DEFAULTS.raft_election_timeout_ms,
+    _CONFIG_DEFAULTS.raft_heartbeat_ms,
+    _CONFIG_DEFAULTS.raft_drift_margin_ms,
+)
+# Every other in-process test cluster: T_min 4 s, H 300 ms, margin 1 s, so a 3 s lease;
+# node-a's first timeout stays 300-600 ms, so a cluster's first election is not slower.
+# All nodes of an in-process cluster share one event loop, and a loaded Windows runner
+# stalled it past the 1 s lease: the leader stepped down mid-test (setup writes with an
+# unknown outcome, lost leadership, slow repairs; CI runs 52690729000 and 52699756972).
+TEST_RAFT_TIMING = RaftTiming(
+    election_timeout_ms=4000, heartbeat_ms=300, drift_margin_ms=1000, first_election_timeout_ms=300
+)
 
 
 class _Ctx:
@@ -365,6 +401,7 @@ class LocalCluster:
         raft_election_timeout_ms: int | None = None,
         read_consistency: str | None = None,
         follower_reads: bool | None = None,
+        raft_timing: RaftTiming = TEST_RAFT_TIMING,
     ) -> None:
         # One _free_ports() call for every node, extra ones included: separate calls can
         # hand out a port that an earlier call already released to another node.
@@ -376,7 +413,9 @@ class LocalCluster:
         self.write_mode = write_mode
         # Restarts then exercise the persisted ledger, term and vote (in-memory nodes forget them).
         self.data_dir = data_dir
-        # Raft's minimum election timeout (the lease is 0.5 s shorter); None: the default.
+        # Raft timing (TEST_RAFT_TIMING unless a test measures timing); a given
+        # raft_election_timeout_ms replaces its T_min alone.
+        self.raft_timing = raft_timing
         self.raft_election_timeout_ms = raft_election_timeout_ms
         # "lease" (the default) or "readindex"; None: the config default.
         self.read_consistency = read_consistency
@@ -392,9 +431,7 @@ class LocalCluster:
 
     def config(self, node_id: str) -> NodeConfig:
         is_primary = node_id == "node-a"
-        overrides: dict[str, Any] = {}
-        if self.raft_election_timeout_ms is not None:
-            overrides["raft_election_timeout_ms"] = self.raft_election_timeout_ms
+        overrides: dict[str, Any] = self.raft_overrides()
         if self.read_consistency is not None:
             overrides["read_consistency"] = self.read_consistency
         if self.follower_reads is not None:
@@ -420,6 +457,16 @@ class LocalCluster:
             data_dir=str(self.data_dir / node_id) if self.data_dir is not None else None,
             **overrides,
         )
+
+    def raft_overrides(self) -> dict[str, int | None]:
+        """The Raft timing every node of this cluster is configured with."""
+        timing = self.raft_timing
+        return {
+            "raft_election_timeout_ms": self.raft_election_timeout_ms or timing.election_timeout_ms,
+            "raft_heartbeat_ms": timing.heartbeat_ms,
+            "raft_drift_margin_ms": timing.drift_margin_ms,
+            "raft_first_election_timeout_ms": timing.first_election_timeout_ms,
+        }
 
     async def start(self, *node_ids: str) -> None:
         restarted = [nid for nid in node_ids if nid in self._started]
@@ -575,9 +622,21 @@ VOTE_RPCS = {"PreVote", "RequestVote"}
 def election_bound(cluster: LocalCluster, node_id: str) -> float:
     """Time for a leader to be elected under Raft, from *node_id*'s config: three election
     rounds (each at most T_min of stickiness plus a timeout of up to T_max = 2 * T_min) plus
-    1.5 s for stalls and sync: 3 * (T_min + T_max) + 1.5 s (15 s at the default T_min)."""
+    1.5 s for stalls and sync: 3 * (T_min + T_max) + 1.5 s (15 s at the production T_min,
+    37.5 s at TEST_RAFT_TIMING's)."""
     t_min = cluster.config(node_id).raft_election_timeout_ms / 1000
     return 3 * (t_min + 2 * t_min) + 1.5
+
+
+def election_scale(cluster: Any) -> float:
+    """How much longer this cluster's elections take than with the production T_min: a
+    wait written for the production timing (e.g. steer_election's timeout) is scaled by
+    it. 1 for a cluster without a config (a scripted fake)."""
+    config = getattr(cluster, "config", None)
+    if config is None:
+        return 1.0
+    t_min = config(NODE_IDS[0]).raft_election_timeout_ms
+    return max(1.0, t_min / PRODUCTION_RAFT_TIMING.election_timeout_ms)
 
 
 async def steer_election(
@@ -588,7 +647,9 @@ async def steer_election(
     *winner* may campaign meanwhile (the others' vote requests are dropped), so a test
     that needs a known leader gets it without depending on timeouts. Bully and Ring
     send no PreVote/RequestVote, so for them this only waits. *followers* defaults to
-    every other running node."""
+    every other running node. *timeout* is for the production timing, scaled by
+    election_scale (the winner may have to wait out its own election timeout)."""
+    timeout *= election_scale(cluster)
     losers = [(n, t) for n in cluster.nodes if n != winner for t in cluster.faults.node_ids()]
     for source, target in losers:
         cluster.faults.block(source, target, VOTE_RPCS)
@@ -1441,7 +1502,7 @@ async def test_a_timed_out_election_wait_dumps_each_nodes_election_state(cluster
     with pytest.raises(AssertionError) as failure:
         await steer_election(cluster, "node-a", timeout=0.2, followers=["node-b", "node-c-missing"])
     text = str(failure.value)
-    assert "timed out after 0.2s" in text
+    assert f"timed out after {0.2 * election_scale(cluster)}s" in text, "scaled to this cluster's T_min"
     for node_id in ("node-a", "node-b"):
         line = next(line for line in text.splitlines() if line.strip().startswith(f"{node_id}:"))
         for field in (

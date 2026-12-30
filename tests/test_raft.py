@@ -24,11 +24,13 @@ from miniredis.election.raft_core import (
 from miniredis.election.raft_state import STATE_FILE, RaftStateStore
 from tests.test_leader_recovery import (  # noqa: F401
     NODE_IDS,
+    PRODUCTION_RAFT_TIMING,
     STEADY_LEADER_TIMEOUT_MS,
     LocalCluster,
     _wait_until,
     assert_one_primary_observed,
     cluster_factory,
+    election_scale,
     setup_write,
 )
 
@@ -203,6 +205,8 @@ def _settled(cluster: LocalCluster) -> str | None:
 
 
 async def wait_for_leader(cluster: LocalCluster, timeout: float = 15) -> str:
+    """*timeout* is for the production timing, scaled by election_scale."""
+    timeout *= election_scale(cluster)
     await _wait_until(lambda: _settled(cluster) is not None, timeout, "one leader followed by every node")
     return _settled(cluster)  # type: ignore[return-value]
 
@@ -259,7 +263,7 @@ async def test_an_isolated_follower_does_not_inflate_the_term(raft_cluster) -> N
     """Pre-vote: a follower cut off from the leader keeps campaigning, but no majority
     pre-votes for it (the others hear from the leader), so its term never moves and
     the leader is not disturbed when it comes back."""
-    cluster = raft_cluster()
+    cluster = raft_cluster(raft_timing=PRODUCTION_RAFT_TIMING)
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
     lonely = next(n for n in NODE_IDS if n != leader)

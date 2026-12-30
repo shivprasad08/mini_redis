@@ -35,6 +35,7 @@ from miniredis.protocol import Command
 from miniredis.pubsub import PubSub
 from miniredis.storage import Store
 from tests.test_leader_recovery import (
+    PRODUCTION_RAFT_TIMING,
     REFUSED,
     FaultInjector,
     LocalCluster,
@@ -75,6 +76,7 @@ class MemberCluster(LocalCluster):
                 gossip_interval_ms=100,
                 suspicion_timeout_ms=600,
                 data_dir=str(self.data_dir / "node-d") if self.data_dir else None,
+                **self.raft_overrides(),
             )
         config = super().config(node_id)
         config.gossip_interval_ms = 100
@@ -586,8 +588,12 @@ async def test_learner_takes_part_in_locks_and_snapshots(mcluster) -> None:
         "node-a", "node-d", {"GetProgress"}
     )  # primary cannot confirm catch-up: stays a learner
     await cluster.start("node-d")
+    # Every core node, not only node-a: a snapshot marker from node-d reaching a node that
+    # does not list it yet fails the snapshot (item (q), P7).
     await _wait_until(
-        lambda: "node-d" in cluster.nodes["node-a"].membership.config.learners, 10, "node-d is a learner"
+        lambda: all("node-d" in cluster.nodes[n].membership.config.learners for n in CORE),
+        10,
+        "node-d is a learner on every core node",
     )
     assert cluster.voters("node-a") == set(CORE) and cluster.nodes["node-a"].membership.config.majority == 2
 
@@ -617,7 +623,9 @@ async def test_ring_is_rebuilt_from_the_committed_voters(mcluster) -> None:
 
 @pytest.mark.parametrize("election_algo", ["raft", "bully"])
 async def test_four_voters_need_three_to_elect(mcluster, election_algo: str) -> None:
-    cluster = await mcluster(election_algo=election_algo)
+    cluster = await mcluster(
+        election_algo=election_algo, raft_timing=PRODUCTION_RAFT_TIMING
+    )  # sleep(3) below
     await _join_d(cluster)
     assert cluster.nodes["node-a"].membership.config.majority == 3
     await cluster.stop("node-a")
