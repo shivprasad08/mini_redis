@@ -26,7 +26,7 @@ A distributed key-value store built from scratch in Python using `asyncio`, raw 
 - **Gossip Membership & Dynamic Join/Leave**: SWIM gossip (ALIVE/SUSPECT/DEAD/LEFT); a versioned voter configuration changed one node at a time; `MEMBERS`, `LEAVE`, `LEAVE <node-id>`.
 - **Atomic Multi-Key Transactions (2PC)**: `MULTI`/`EXEC`/`WATCH` over two-phase commit with cooperative termination after a coordinator crash; `TXSTATUS`.
 - **Merkle-Tree Anti-Entropy Repair**: A re-sync compares hash trees and transfers only differing buckets, with full-snapshot fallback; `MERKLE`, `REPAIR`. Under Raft the log keeps followers in sync, so a re-sync (and `REPAIR`) runs only when the leader requests one.
-- **Smart Client, HTTP Gateway & Dashboard**: Primary discovery, leader redirects (`-LEADER <node-id> <host:port>`, also followed by the CLI) and safe retries; REST endpoints and a live control-center dashboard.
+- **Smart Client, HTTP Gateway & Dashboard**: Primary discovery, leader redirects (`-LEADER <node-id> <host:port>`, also followed by the CLI) and safe retries; client sessions (`SESSION OPEN`, `REQ`) make retried writes exactly-once on the Raft log; REST endpoints and a live control-center dashboard.
 - **Consistent Hashing Sharding**: Client-side key routing across multiple primary nodes with 150 virtual nodes per physical node.
 - **Docker Compose Cluster** and **AWS (Terraform) deployment**.
 
@@ -353,7 +353,7 @@ python -m miniredis.testing.linearizability_report artifacts/chaos/<run>/history
 
 ---
 
-## P6 — Linearizable Reads and Leader Redirects
+## P6 — Linearizable Reads, Leader Redirects and Client Sessions
 
 **Linearizable reads in quorum mode only.** In `async` mode the leader applies a write when
 it appends it, before a majority holds it, so a read there (on the leader or a follower) can
@@ -425,6 +425,56 @@ retry `-TRYAGAIN` after a backoff. The CLI follows `-LEADER` and stays connected
 `--no-redirect` shows the raw reply, and `--node <node-id>=<host:port>` says where a node is
 reachable from the client (inside Docker the redirect carries the container's address).
 Bully and Ring (lab modes) keep `-ERR node is not primary`.
+
+### Client sessions (exactly-once writes)
+
+A write whose outcome the client does not know (no reply, or `-ERR write outcome unknown`) may
+still be committed, so re-sending it as a plain write could apply it twice. With a session
+(Raft dissertation §6.3) the client retries it with the same request id and the cluster applies
+it at most once:
+
+```text
+SESSION OPEN                         -> "<term>.<seq>"   the client id: its log entry's position
+REQ <client-id> <seq> <ack> SET k v  -> the reply of SET k v
+```
+
+`SESSION OPEN` goes through the log, so every node knows the session. Each `REQ` is one log entry
+carrying the client id, `seq`, `ack` (every reply up to it was received) and the wrapped `SET`,
+`DEL` or `EXPIRE` (key and value in base64: any bytes). Every node applies it to the same session
+table: a new `seq` applies the write and caches its reply; a `seq` already applied returns the
+cached reply, byte for byte, and applies nothing. The table is replicated state: it survives
+failover and restart, and snapshots, checkpoints and Merkle repairs carry it.
+
+| Reply | Meaning |
+|---|---|
+| `-ERR session expired` | Unknown or expired session: nothing applied. A session never opens implicitly |
+| `-ERR request already applied, reply discarded` | `seq` at or below the acknowledged one, or its reply was evicted |
+| `-ERR REQ supports SET, DEL and EXPIRE only` | Anything else inside `REQ` (`GET`, `MULTI`, `FENCED_SET`, ...) |
+| `-ERR sessions require the Raft log` | Bully and Ring (lab modes) have no sessions |
+
+Limits: a session expires after 1 hour without requests, at most 10,000 sessions (opening one
+more evicts the least recently active) and 64 cached replies per session. Expiry uses the log's
+own clock (the largest leader timestamp applied), so every node expires the same sessions at the
+same entry; a leader whose clock runs ahead can expire sessions early, which only refuses later
+requests. The smart client and the HTTP gateway open a session first and retry an
+unknown-outcome `SET`/`DEL`/`EXPIRE` with its `seq`; `-ERR session expired` after an unknown
+outcome is raised as `UncertainWriteError` (the old session cannot tell whether the write was
+applied). They keep at most 64 `seq`s of a session outstanding (a newer write queues), so the
+server never evicts a reply they may still retry. A request answered without a log entry (`DEL`
+or `EXPIRE` of a missing key: `:0`) is not recorded: nothing was applied, and a retry may take
+effect at any point before the client's final reply, which is still linearizable. Out of scope for now: `MULTI`/`EXEC` (an unknown transaction outcome is still raised,
+not retried) and `FENCED_SET` (a lab-mode lock write, retried by its lock holder with a new token).
+
+**Security note:** client ids are log positions, so they are guessable. Until sessions are
+bound to authenticated clients (P13), a client that guesses another's id and `seq` can read that
+request's cached reply or exhaust its session.
+
+Checked by the session simulator (`python -m miniredis.testing.raft_session_sim --runs 200`:
+clients retry unknown outcomes across faults and failovers; no node applies a request twice and a
+duplicate gets its first reply), a scripted failover retry, and the mutation that keeps the
+dedup table only on the leader (caught as a double apply), plus cluster tests
+(`tests/test_sessions.py`): exactly once across a failover with non-UTF-8 and CRLF bytes, a
+leader clock 2 h ahead, eviction, restart, snapshot and Merkle repair.
 
 ---
 

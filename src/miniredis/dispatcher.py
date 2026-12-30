@@ -31,6 +31,8 @@ Supported commands
 * ``TXSTATUS [txid]``          → bulk string (JSON transaction metrics / one transaction's state per node)
 * ``MERKLE``                   → bulk string (JSON: Merkle root, bucket count, last repair)
 * ``REPAIR``                   → bulk string (JSON repair statistics); replicas only
+* ``SESSION OPEN``             → bulk string client id (P6 client sessions, Raft log only)
+* ``REQ id seq ack SET|DEL|EXPIRE ...`` → the wrapped command's reply, applied at most once
 * ``DEBUG CORRUPT key value`` / ``DEBUG DROP key`` → change only the local store (no replication,
   no ledger record); only with ``--enable-debug-commands`` (demo of anti-entropy repair)
 
@@ -105,6 +107,8 @@ class Dispatcher:
         self._store = store
         self._pubsub = pubsub
         self._write_path = WritePath(replicator, writes_enabled, write_gate, progress)
+        if clock is not None:
+            self._write_path.wall_clock = clock  # client session entries' at_ms (P6)
         self._clock = clock
         self._lock_manager = lock_manager
         self._snapshot_manager = None  # SnapshotManager | None (M17)

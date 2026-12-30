@@ -1469,6 +1469,44 @@
    "reply": "$72\r\n{\"role\": \"primary\", \"epoch\": 1, \"node_id\": \"n1\", \"accepts_writes\": true}\r\n"
   }
  ],
+ "sessions_without_raft_log": [
+  {
+   "conn": "a",
+   "command": [
+    "SESSION",
+    "OPEN"
+   ],
+   "reply": "-ERR sessions require the Raft log\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "REQ",
+    "1.1",
+    "1",
+    "0",
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-ERR sessions require the Raft log\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "SESSION"
+   ],
+   "reply": "-ERR wrong number of arguments for 'SESSION' command\r\n"
+  },
+  {
+   "conn": "a",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$-1\r\n"
+  }
+ ],
  "set_arity_and_options": [
   {
    "conn": "a",

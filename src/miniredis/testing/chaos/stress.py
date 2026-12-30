@@ -138,7 +138,7 @@ async def one(seed: int, slot: int, args: argparse.Namespace, out: Path) -> Outc
     await python(
         log, "miniredis.testing.chaos", "--stress", "--no-build", "--nemesis", "none",
         "--seed", str(seed), "--duration", str(args.duration), "--budget", str(args.budget),
-        "--stress-shape", args.shape, "--nodes", str(SHAPE_NODES[args.shape]),
+        "--stress-shape", args.shape, "--nodes", str(SHAPE_NODES[args.shape]), "--reads", args.reads,
         "--out", str(runs), "--project", f"miniredis-stress{slot}", "--subnet-base", f"10.{231 + slot}",
     )  # fmt: skip
     verdicts = sorted(runs.glob("*/verdict.json"))
@@ -159,7 +159,7 @@ async def stress(args: argparse.Namespace, out: Path, version: str) -> int:
         await docker("build", "-q", "-t", IMAGE, str(REPO))
     image = (await docker("image", "inspect", "-f", "{{.Id}}", IMAGE)).strip()
     header = (
-        f"Stress runs ({args.shape} shape, {SHAPE_NODES[args.shape]} nodes), seeds {args.first_seed}-{args.first_seed + args.runs - 1}, {args.duration:.0f} s each, "
+        f"Stress runs ({args.shape} shape, {SHAPE_NODES[args.shape]} nodes, reads at {args.reads}), seeds {args.first_seed}-{args.first_seed + args.runs - 1}, {args.duration:.0f} s each, "
         f"{args.parallel} at a time; commit {version}, image {image[7:19]}"
     )
     print(header, flush=True)
@@ -197,6 +197,9 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
         "--duration", type=float, default=130.0, help="workload seconds per run (default 130)"
     )
     parser.add_argument("--budget", type=float, default=60.0, help="checker seconds per key")
+    parser.add_argument(
+        "--reads", choices=["primary", "any"], default="primary", help="where GETs go (P6: any node)"
+    )
     parser.add_argument("--out", type=Path, default=Path("artifacts") / "stress")
     parser.add_argument("--no-build", action="store_true", help=f"reuse the {IMAGE} image")
     args = parser.parse_args(argv)

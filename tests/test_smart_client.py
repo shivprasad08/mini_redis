@@ -119,6 +119,9 @@ class FlakyPrimary:
         elif name == "MEMBERS":  # membership discovery (gossip feature), not a read
             writer.write(b"-ERR membership is not enabled on this node\r\n")
             await writer.drain()
+        elif name == "SESSION":  # no Raft log (Bully, Ring): plain writes, never re-sent
+            writer.write(b"-ERR sessions require the Raft log\r\n")
+            await writer.drain()
         elif name == "SET":
             self.writes += 1
         elif name == "GET":
@@ -173,12 +176,19 @@ async def test_learned_members_are_dropped_after_they_leave() -> None:
 
 
 class OutcomeUnknownPrimary:
-    """A primary whose writes and EXEC answer the Raft log's outcome-unknown reply."""
+    """A primary whose writes and EXEC answer the Raft log's outcome-unknown reply.
+    Without *sessions* it refuses SESSION OPEN (no Raft log: the client sends plain
+    writes); with them it opens session 7.1 and answers each REQ from *req_replies*
+    (the outcome-unknown reply once they run out), recording every REQ's arguments."""
 
     REPLY = b"-ERR write outcome unknown (not committed within 2s)\r\n"
 
-    def __init__(self) -> None:
+    def __init__(self, sessions: bool = False, req_replies: list[bytes] | None = None) -> None:
         self.sent: list[str] = []
+        self.sessions = sessions
+        self.req_replies = list(req_replies or [])
+        self.reqs: list[list[bytes]] = []
+        self.opened = 0
 
     async def handle(self, reader, writer) -> None:
         parser = CommandParser()
@@ -195,6 +205,14 @@ class OutcomeUnknownPrimary:
                         writer.write(b"$%d\r\n%s\r\n" % (len(body), body))
                     elif name == "MEMBERS":
                         writer.write(b"-ERR membership is not enabled on this node\r\n")
+                    elif name == "SESSION" and not self.sessions:
+                        writer.write(b"-ERR sessions require the Raft log\r\n")
+                    elif name == "SESSION":
+                        self.opened += 1
+                        writer.write(b"$%d\r\n7.%d\r\n" % (len(b"7.%d" % self.opened), self.opened))
+                    elif name == "REQ":
+                        self.reqs.append(command.args)
+                        writer.write(self.req_replies.pop(0) if self.req_replies else self.REPLY)
                     elif name == "MULTI":
                         writer.write(b"+OK\r\n")
                     elif name in ("SET", "DEL") and "MULTI" in self.sent[-3:]:
@@ -207,8 +225,9 @@ class OutcomeUnknownPrimary:
 
 
 async def test_an_outcome_unknown_reply_is_surfaced_and_never_resent() -> None:
-    """P5: "-ERR write outcome unknown" means the entry may still be committed: the
-    client raises UncertainWriteError after one send, for writes and transactions."""
+    """P5: "-ERR write outcome unknown" means the entry may still be committed: without
+    sessions (a cluster that refuses SESSION OPEN) the client raises UncertainWriteError
+    after one send, for writes and transactions."""
     primary = OutcomeUnknownPrimary()
     server = await asyncio.start_server(primary.handle, "127.0.0.1", 0)
     address = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
@@ -246,7 +265,7 @@ async def test_a_redirect_uses_the_address_this_client_knows_for_that_node(monke
     client prefers the one it reaches that node id at (learned from ROLE)."""
     from miniredis.protocol import ErrorReply
 
-    client = SmartClient(["127.0.0.1:7001", "127.0.0.1:7002"], max_attempts=3, backoff=0.01)
+    client = SmartClient(["127.0.0.1:7001", "127.0.0.1:7002"], max_attempts=3, backoff=0.01, sessions=False)
     client.addresses["node-a"] = "127.0.0.1:7001"
     client.primary = "127.0.0.1:7002"
     sent: list[str] = []
@@ -267,7 +286,7 @@ async def test_tryagain_is_retried_after_the_backoff(monkeypatch) -> None:
     or read, so reads and writes are retried."""
     from miniredis.protocol import ErrorReply
 
-    client = SmartClient(["127.0.0.1:7001"], max_attempts=4, backoff=0.01)
+    client = SmartClient(["127.0.0.1:7001"], max_attempts=4, backoff=0.01, sessions=False)
     client.primary = "127.0.0.1:7001"
     replies = [
         ErrorReply("TRYAGAIN no leader elected yet"),
@@ -302,13 +321,14 @@ async def test_a_transaction_refused_by_a_follower_is_replayed_whole_on_the_lead
 
 
 async def test_an_unknown_outcome_after_a_redirect_is_surfaced_not_retried(monkeypatch) -> None:
-    """Only pre-apply refusals (-LEADER, -TRYAGAIN, "not primary") are retried. A write
-    the leader answers "outcome unknown" may still be committed: raised after one send
-    to the leader, for single commands and transactions (request ids: milestone C)."""
+    """Without sessions only pre-apply refusals (-LEADER, -TRYAGAIN, "not primary") are
+    retried. A write the leader answers "outcome unknown" may still be committed: raised
+    after one send to the leader, for single commands and transactions (with sessions,
+    see test_sessions.py: a single write is re-sent with its request id)."""
     from miniredis.protocol import ErrorReply
 
     follower, leader = "127.0.0.1:7002", "127.0.0.1:7001"
-    client = SmartClient([leader, follower], max_attempts=5, backoff=0.01)
+    client = SmartClient([leader, follower], max_attempts=5, backoff=0.01, sessions=False)
     client.addresses["node-a"] = leader
     unknown = ErrorReply("ERR write outcome unknown (not committed within 2s)")
     sent: list[str] = []

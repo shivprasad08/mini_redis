@@ -140,7 +140,8 @@ async def test_members_endpoint(gateway) -> None:
 
 async def test_an_outcome_unknown_write_is_a_504_and_never_resent() -> None:
     """P5: the gateway maps the Raft log's "write outcome unknown" to 504 with
-    ``"outcome": "unknown"`` (and the smart client sends it once)."""
+    ``"outcome": "unknown"`` (and, on a cluster without sessions, the smart client
+    sends it once)."""
     from tests.test_smart_client import OutcomeUnknownPrimary
 
     primary = OutcomeUnknownPrimary()

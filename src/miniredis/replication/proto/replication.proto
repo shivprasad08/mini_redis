@@ -136,6 +136,8 @@ message SyncSnapshotResponse {
   uint64 log_epoch = 11;      // P4: the source's log position at the snapshot point
   int64 log_sequence = 12;
   uint64 term = 13;           // P4: the source's current term
+  repeated ClientSession sessions = 14;  // P6: the client session table at the snapshot point
+  int64 session_clock_ms = 15;           // P6: the session table's log clock
 }
 
 // M17 Chandy-Lamport snapshot messages. Markers travel on the same FIFO link as
@@ -204,6 +206,21 @@ message MerkleBeginResponse {
   uint64 log_epoch = 14;      // P4: the source's log position at sequence S
   int64 log_sequence = 15;
   uint64 term = 16;           // P4: the source's current term
+  repeated ClientSession sessions = 17;  // P6: the client session table at sequence S
+  int64 session_clock_ms = 18;
+}
+
+// P6: one client session (miniredis.sessions): exactly-once state carried by snapshots.
+message ClientSession {
+  string client_id = 1;       // "<term>.<seq>" of its SESSION entry
+  int64 last_active_ms = 2;   // on the session table's log clock
+  int64 lowest_kept = 3;      // sequence numbers below this have no cached reply
+  repeated CachedReply replies = 4;
+}
+
+message CachedReply {
+  int64 seq = 1;
+  bytes reply = 2;            // the RESP reply, byte for byte
 }
 
 // A transaction as the snapshot source knows it, so an installing replica can

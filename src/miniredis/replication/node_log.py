@@ -38,6 +38,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from miniredis import sessions
 from miniredis.ledger import LedgerRecord, unb64
 from miniredis.ledger_log import NOOP
 from miniredis.mutex.protocol import FencingWatermarkError
@@ -45,6 +46,7 @@ from miniredis.replication.raft_log import ORIGIN, Accepted, Entry, LogSafetyErr
 
 logger = logging.getLogger(__name__)
 
+SESSION_OPS = (sessions.SESSION_OP, sessions.REQ_OP)
 KEEP_ENTRIES = 10_000  # applied entries kept in memory to repair followers; older ones need a snapshot
 
 
@@ -257,7 +259,13 @@ class NodeLog:
             self._record(entry)  # a re-proposed transaction: applied once already
         else:
             try:
-                outcome = fn(entry)
+                if entry.data.op in SESSION_OPS:  # the table decides; fn applies a new request
+                    write: Write = entry.data
+                    outcome = sessions.apply_entry(
+                        self.store, entry.position, write.op, write.key, write.value, lambda: fn(entry)
+                    )
+                else:
+                    outcome = fn(entry)
             except Exception as exc:
                 error = exc
             self._record(entry)
@@ -304,6 +312,8 @@ class NodeLog:
             store.apply_ops(ops)
             if self.txn_manager is not None:
                 self.txn_manager.on_applied(write.key.decode(), ops)
+        elif write.op in SESSION_OPS:
+            sessions.apply_entry(store, entry.position, write.op, write.key, write.value)
         elif write.op not in (NOOP, "TXN"):
             logger.error("Entry %s has an unknown operation %r; skipped", entry.position, write.op)
         self._record(entry)

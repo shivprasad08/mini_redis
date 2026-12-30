@@ -6,8 +6,10 @@ case starts a real in-process 3-node cluster in quorum mode (Raft election and l
 dirs), steers node-a in as the leader, and sends commands over TCP to the leader, a
 follower, or a node that knows no leader. The replies are compared byte for byte with
 tests/golden/raft_replies.json, after normalization of what differs between runs:
-ports become ``<tcp:node-x>``, and ROLE's and READMODE's volatile values (terms,
-sequences, Merkle root, staleness) become placeholders (bulk lengths are recomputed).
+ports become ``<tcp:node-x>``, ROLE's and READMODE's volatile values (terms,
+sequences, Merkle root, staleness) become placeholders (bulk lengths are recomputed), and
+the client id SESSION OPEN returns becomes ``<client-id>``. A step's ``<client-id>``
+argument is the id the case's latest SESSION OPEN returned.
 
 Regenerate only for an intended, approved change:
 
@@ -35,6 +37,7 @@ GOLDEN = Path(
 )
 UPDATE = os.environ.get("MINIREDIS_UPDATE_GOLDEN") == "1"
 TOKEN = "1:5:2:n1"
+CLIENT = "<client-id>"
 STEADY_MS = 5000  # election timeout: no lease step-down on a loaded machine while a case runs
 VOLATILE = {
     "epoch": "<term>",
@@ -124,9 +127,37 @@ CASES: dict[str, Case] = {
         on("node-b", ["GET", "k"], ["READMODE", "STALE", "60000"], ["GET", "k"]),
         setup=k_on_node_b_then_block_read_index,
     ),
+    "raft_sessions": Case(
+        on(
+            "node-a",
+            ["SESSION", "OPEN"],
+            ["REQ", CLIENT, "1", "0", "SET", "k", "v"],
+            ["REQ", CLIENT, "1", "0", "SET", "k", "v"],
+            ["REQ", CLIENT, "2", "1", "DEL", "k"],
+            ["REQ", CLIENT, "2", "1", "DEL", "k"],
+            ["REQ", CLIENT, "3", "2", "SET", "k", "w", "EX", "100"],
+            ["REQ", CLIENT, "4", "3", "EXPIRE", "k", "200"],
+            ["REQ", CLIENT, "1", "0", "SET", "k", "v"],
+            ["GET", "k"],
+            ["REQ", "9.9", "1", "0", "SET", "k", "v"],
+            ["REQ", CLIENT, "5", "4", "GET", "k"],
+            ["REQ", CLIENT, "5", "4", "FENCED_SET", "fk", "v", TOKEN],
+            ["REQ", CLIENT, "5", "4", "MULTI"],
+            ["REQ", CLIENT, "5", "4", "NOSUCH", "k"],
+            ["REQ", CLIENT, "5", "4", "SET", "k"],
+            ["REQ", CLIENT, "5", "5", "SET", "k", "v"],
+            ["REQ", CLIENT, "five", "4", "SET", "k", "v"],
+            ["REQ", CLIENT, "5", "4"],
+            ["SESSION", "CLOSE"],
+            ["SESSION"],
+        )
+        + on("node-b", ["SESSION", "OPEN"], ["REQ", CLIENT, "5", "4", "SET", "k", "v"])
+    ),
     "raft_no_leader": Case(
         on(
             "node-a",
+            ["SESSION", "OPEN"],
+            ["REQ", "1.1", "1", "0", "SET", "k", "v"],
             ["SET", "k", "v"],
             ["DEL", "k"],
             ["GET", "k"],
@@ -160,8 +191,10 @@ async def _read_reply(reader: asyncio.StreamReader) -> bytes:
     return line
 
 
-def _normalize(reply: bytes, cluster: LocalCluster) -> str:
+def _normalize(reply: bytes, cluster: LocalCluster, client: str = "") -> str:
     text = reply.decode("latin-1")
+    if client and text == f"${len(client)}\r\n{client}\r\n":
+        return f"${len(CLIENT)}\r\n{CLIENT}\r\n"
     for node in NODE_IDS:
         text = text.replace(f"127.0.0.1:{cluster.tcp[node]}", f"<tcp:{node}>")
         text = text.replace(f"127.0.0.1:{cluster.grpc[node]}", f"<grpc:{node}>")
@@ -182,16 +215,20 @@ async def run_case(case: Case, cluster: LocalCluster) -> list[dict[str, Any]]:
         await case.setup(cluster)
     connections: dict[tuple[str, str], tuple[asyncio.StreamReader, asyncio.StreamWriter]] = {}
     transcript: list[dict[str, Any]] = []
+    client = ""  # the latest SESSION OPEN's client id
     try:
-        for node, conn, args in case.steps:
+        for node, conn, command in case.steps:
+            args = [client if a == CLIENT else a for a in command]
             if (node, conn) not in connections:
                 connections[node, conn] = await asyncio.open_connection("127.0.0.1", cluster.tcp[node])
             reader, writer = connections[node, conn]
             writer.write(_encode(args))
             await writer.drain()
             reply = await _read_reply(reader)
+            if command == ["SESSION", "OPEN"] and reply.startswith(b"$"):
+                client = reply.split(b"\r\n")[1].decode()
             transcript.append(
-                {"node": node, "conn": conn, "command": args, "reply": _normalize(reply, cluster)}
+                {"node": node, "conn": conn, "command": command, "reply": _normalize(reply, cluster, client)}
             )
     finally:
         for _, writer in connections.values():

@@ -369,6 +369,29 @@
    "node": "node-a",
    "conn": "c1",
    "command": [
+    "SESSION",
+    "OPEN"
+   ],
+   "reply": "-TRYAGAIN no leader elected yet\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "1.1",
+    "1",
+    "0",
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-TRYAGAIN no leader elected yet\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
     "SET",
     "k",
     "v"
@@ -436,6 +459,283 @@
     "ROLE"
    ],
    "reply": "$301\r\n{\"node_id\": \"node-a\", \"role\": \"replica\", \"epoch\": \"<term>\", \"primary\": null, \"replication_epoch\": \"<term>\", \"last_applied_sequence\": \"<seq>\", \"gap_detected\": false, \"established\": true, \"last_repair\": null, \"merkle_root\": \"<merkle>\", \"accepts_writes\": false, \"leader_id\": null, \"leader_address\": null}\r\n"
+  }
+ ],
+ "raft_sessions": [
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "SESSION",
+    "OPEN"
+   ],
+   "reply": "$11\r\n<client-id>\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "1",
+    "0",
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "1",
+    "0",
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "2",
+    "1",
+    "DEL",
+    "k"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "2",
+    "1",
+    "DEL",
+    "k"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "3",
+    "2",
+    "SET",
+    "k",
+    "w",
+    "EX",
+    "100"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "4",
+    "3",
+    "EXPIRE",
+    "k",
+    "200"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "1",
+    "0",
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-ERR request already applied, reply discarded\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$1\r\nw\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "9.9",
+    "1",
+    "0",
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-ERR session expired\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "5",
+    "4",
+    "GET",
+    "k"
+   ],
+   "reply": "-ERR REQ supports SET, DEL and EXPIRE only\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "5",
+    "4",
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1"
+   ],
+   "reply": "-ERR REQ supports SET, DEL and EXPIRE only\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "5",
+    "4",
+    "MULTI"
+   ],
+   "reply": "-ERR REQ supports SET, DEL and EXPIRE only\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "5",
+    "4",
+    "NOSUCH",
+    "k"
+   ],
+   "reply": "-ERR REQ supports SET, DEL and EXPIRE only\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "5",
+    "4",
+    "SET",
+    "k"
+   ],
+   "reply": "-ERR wrong number of arguments for 'SET' command\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "5",
+    "5",
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-ERR REQ needs 0 <= ack < seq\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "five",
+    "4",
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-ERR REQ <client-id> <seq> <ack>: seq and ack must be integers\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "5",
+    "4"
+   ],
+   "reply": "-ERR wrong number of arguments for 'REQ' command\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "SESSION",
+    "CLOSE"
+   ],
+   "reply": "-ERR unknown SESSION subcommand (expected SESSION OPEN)\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "SESSION"
+   ],
+   "reply": "-ERR wrong number of arguments for 'SESSION' command\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "SESSION",
+    "OPEN"
+   ],
+   "reply": "-LEADER node-a <tcp:node-a>\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "REQ",
+    "<client-id>",
+    "5",
+    "4",
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-LEADER node-a <tcp:node-a>\r\n"
   }
  ]
 }

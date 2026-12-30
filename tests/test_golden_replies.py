@@ -35,7 +35,8 @@ from miniredis.replication.progress import ReplicationProgress
 from miniredis.storage import Store
 from miniredis.txn.manager import TxnManager
 
-GOLDEN = Path(__file__).parent / "golden" / "replies.json"
+# MINIREDIS_GOLDEN_REPLIES=<path>: record or compare elsewhere (a candidate to review first).
+GOLDEN = Path(os.environ.get("MINIREDIS_GOLDEN_REPLIES") or Path(__file__).parent / "golden" / "replies.json")
 UPDATE = os.environ.get("MINIREDIS_UPDATE_GOLDEN") == "1"
 NOW = 1_000.0  # dispatcher and store clock (seconds)
 WALL = 1_700_000_000.0  # time.time() while a case runs (txn timestamps)
@@ -423,6 +424,10 @@ CASES: dict[str, Case] = {
         [["MEMBERS", "x"], ["MEMBERS"], ["LEAVE", "a", "b"], ["LEAVE"], ["LEAVE", "node-d"]],
     ),
     "leave_refused": Case({"membership": "refuse"}, [["LEAVE"]]),
+    # P6 client sessions need the Raft log (tests/test_golden_raft.py has them on a cluster)
+    "sessions_without_raft_log": Case(
+        {}, [["SESSION", "OPEN"], ["REQ", "1.1", "1", "0", "SET", "k", "v"], ["SESSION"], ["GET", "k"]]
+    ),
     # LOCK / UNLOCK
     "locks_disabled": Case({}, [["LOCK", "r"], ["UNLOCK", "r"]]),
     "locks": Case(

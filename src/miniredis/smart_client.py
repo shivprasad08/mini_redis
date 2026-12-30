@@ -10,15 +10,24 @@ Retry rules (``max_attempts`` total tries, exponential backoff):
 
 * **Reads** (GET/EXISTS) are idempotent: any connection failure or
   not-primary reply triggers rediscovery and a retry.
-* **Writes** (SET/DEL/EXPIRE) are retried only when the server *definitely*
+* **Writes** (SET/DEL/EXPIRE) are re-sent freely when the server *definitely*
   did not apply them: the connection could not be opened (nothing sent), or
   the server answered "not primary" / "minority partition" / "READONLY" /
-  "quorum not reached, write not applied". If the request was sent but no
-  reply arrived (connection lost, timeout), the outcome is unknown: the
-  server has no request-id deduplication, so the client raises
-  ``UncertainWriteError`` instead of re-sending (a retry could apply the
-  write twice or overwrite a newer value). The same for the Raft log's
-  ``-ERR write outcome unknown (...)`` reply: the entry may still be committed.
+  "quorum not reached, write not applied".
+* **Sessions** (P6, Raft log clusters): the client opens a session (``SESSION
+  OPEN``) and sends each SET/DEL/EXPIRE as ``REQ <client-id> <seq> <ack> ...``.
+  A write whose outcome is unknown (sent but no reply, or ``-ERR write outcome
+  unknown (...)``) is retried with the *same* seq, so the server applies it at
+  most once and answers a duplicate with the first reply. ``-ERR session
+  expired`` on a first attempt (nothing applied) opens a new session and sends
+  again; after an unknown outcome it raises ``UncertainWriteError`` (the old
+  session cannot tell whether the write was applied). A cluster without the
+  Raft log (Bully, Ring) answers ``SESSION OPEN`` with an error: the client then
+  sends plain writes, and an unknown outcome raises ``UncertainWriteError``
+  without a retry (a re-sent plain write could apply twice). ``sessions=False``
+  does the same on any cluster. At most 64 seqs of a session are outstanding (its
+  newest seq is at most 64 past its oldest unanswered one); more writes queue, so
+  the server never evicts a reply this client may still retry.
 * **Redirects** (P6, Raft log nodes): ``-LEADER <node-id> <host:port>`` (nothing
   applied) sends the request to that leader at once, at the address this client already
   uses for that node id if it knows one (ROLE ``node_id``; the redirect carries the
@@ -45,6 +54,15 @@ from typing import Any
 
 from miniredis.protocol import CommandParser, ErrorReply, encode_array, encode_bulk_string
 from miniredis.redirect import parse_leader
+from miniredis.sessions import WRAPPABLE
+from miniredis.smart_client_sessions import (  # noqa: F401  (re-exported)
+    ClusterUnavailableError,
+    CommandError,
+    SessionWrites,
+    SmartClientError,
+    UncertainWriteError,
+    _NotApplied,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,33 +72,14 @@ _RETRYABLE_ERRORS = ("node is not primary", "minority partition", "READONLY", "w
 _OUTCOME_UNKNOWN = "outcome unknown"
 
 
-class SmartClientError(Exception):
-    """Base class for smart-client failures."""
-
-
-class ClusterUnavailableError(SmartClientError):
-    """No reachable node currently accepts the request."""
-
-
-class UncertainWriteError(SmartClientError):
-    """A write was sent but its outcome is unknown; it was not retried."""
-
-
-class CommandError(SmartClientError):
-    """The server rejected the command (not a routing problem)."""
-
-
-class _NotApplied(Exception):
-    """Internal: definitely not applied, safe to retry elsewhere."""
-
-
-class SmartClient:
+class SmartClient(SessionWrites):
     def __init__(
         self,
         nodes: Sequence[str],
         timeout: float = 2.0,
         max_attempts: int = 4,
         backoff: float = 0.2,
+        sessions: bool = True,
     ) -> None:
         if not nodes:
             raise ValueError("at least one node address (host:port) is required")
@@ -93,6 +92,7 @@ class SmartClient:
         self.rediscoveries = 0
         self.redirects = 0  # -LEADER replies followed
         self.addresses: dict[str, str] = {}  # node id -> the address this client reaches it at
+        self._init_sessions(sessions)
 
     # ── low level ────────────────────────────────────────────────────
 
@@ -247,6 +247,11 @@ class SmartClient:
 
     async def execute(self, *args: str | bytes, write: bool) -> Any:
         raw = [a if isinstance(a, bytes) else str(a).encode() for a in args]
+        if write and self.sessions and raw[0].decode(errors="replace").upper() in WRAPPABLE:
+            return await self._session_write(raw)
+        return await self._send(raw, write)
+
+    async def _send(self, raw: list[bytes], write: bool) -> Any:
         last: Exception | None = None
         redirected = False
         for attempt in range(self.max_attempts):

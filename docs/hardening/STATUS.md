@@ -14,14 +14,15 @@ Last updated: 2026-12-30, on `feat/p6-reads-redirects-sessions` (from `main` at 
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
 | P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Done (PR #28, merged 2026-12-29) |
-| P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | In progress (plan approved 2026-12-30): milestones A (reads) and B (redirects) committed; C (sessions) next |
+| P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | In progress (plan approved 2026-12-30): milestones A (reads), B (redirects) and C (sessions) committed; final acceptance runs next |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
 | P8 | Not defined yet | — |
 | P9 | Throughput: the commit lock held across the quorum round trip (f) | Planned |
 | P10 | Not defined yet | — |
 | P11 | Client request IDs with server-side deduplication (Raft §8): a write carries a client id and sequence number, the state machine answers a repeat with the first result, so a client can safely retry an outcome-unknown write (today it must not) | Merged into P6 (milestone C, approved 2026-12-30) |
 | P12 | Limits and hardening: parser limits (c, n, o), RA gather (g), FENCED_SET quorum reason (i), fsync off the event loop (k) | Planned |
-| P13–P17 | Not defined yet | — |
+| P13 | Authentication; bind client sessions to authenticated clients (P6 client ids are guessable log positions) | Not planned yet (noted 2026-12-30) |
+| P14–P17 | Not defined yet | — |
 
 Only the scopes above are recorded in the repo (baseline report, test reasons, TODO tags).
 The undefined phases are left blank on purpose rather than guessed.
@@ -352,6 +353,49 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    - Read latency (`scripts/bench_reads.py`, reported only, one event loop, 6,000 reads
      each, `artifacts/bench/reads-20261230-083442.json`): p50 / p99 lease 0.24 / 1.85 ms,
      ReadIndex 0.27 / 4.68 ms, follower 1.53 / 5.73 ms, stale 0.36 / 1.81 ms.
+   Milestone C (client sessions), design approved 2026-12-30 with four conditions (binary
+   safety, clock skew, guessable ids noted for P13, FENCED_SET outside REQ):
+   - `miniredis/sessions.py`: the replicated `SessionTable` (on the store, so replay,
+     snapshots, checkpoints and repairs reach it). Encoded in the existing entry fields
+     (no new ledger record version): `op="SESSION"` (value `{"at_ms"}`; the client id is
+     the entry's position `"<term>.<seq>"`) and `op="REQ"` (key = client id, value = JSON
+     with seq, ack, at_ms and the wrapped write, key and value in base64). Applied by
+     `node_log` (leader and followers) and `ledger_replay`; the ledger accepts the two ops
+     in version 2 entries (`ledger_log.LOG_OPS`) and an optional `"sessions"` field on
+     checkpoint and repair records. Expiry uses the log clock (largest at_ms applied).
+   - `WritePath.commit`: a REQ (contextvar set by the REQ command around the wrapped
+     SET/DEL/EXPIRE handler) is checked against the table before the command's own checks
+     (a retried DEL gets its cached `:1`, not `:0`), then proposed as a REQ entry.
+   - Wire: new commands `SESSION OPEN`, `REQ`; new replies `-ERR session expired`,
+     `-ERR request already applied, reply discarded`, `-ERR REQ supports SET, DEL and
+     EXPIRE only` (also FENCED_SET, MULTI), `-ERR sessions require the Raft log`
+     (Bully/Ring), plus argument errors. No existing reply changed.
+     replication.proto: `ClientSession`, `CachedReply`; `SyncSnapshotResponse` fields
+     14-15 and `MerkleBeginResponse` fields 17-18 (`sessions`, `session_clock_ms`).
+   - Smart client (and the gateway through it) opens a session and retries an
+     unknown-outcome SET/DEL/EXPIRE with the same seq; `-ERR session expired` after an
+     unknown outcome raises `UncertainWriteError`; on a first attempt it opens a new
+     session. A cluster that refuses SESSION OPEN gets plain writes (never re-sent on an
+     unknown outcome, as before). Transactions unchanged (out of scope). At most 64 seqs
+     of a session outstanding (newest at most 64 past the oldest unanswered; more writes
+     queue), so the server never evicts a reply the client may retry (tested; the test
+     fails without the window). Session code split into `smart_client_sessions.py`.
+   - Not recording requests answered without an entry (DEL/EXPIRE of a missing key) is
+     correct and documented in `WritePath._session_check`: nothing was applied, and a
+     retry may take effect at any point before the client's final reply.
+   - Approved 2026-12-30: the golden files (`raft_sessions` case, two steps in
+     `raft_no_leader`, `sessions_without_raft_log` in replies.json; no existing reply
+     changed), recorded from the reviewed candidates (reproduced 10/10).
+   - Tests: `tests/test_sessions.py` (table rules; cluster replies; exactly once across a
+     failover with non-UTF-8 and CRLF key and value; a new leader's clock +2 h: retry
+     refused, never applied twice, on every node; eviction; restart, full snapshot and
+     Merkle repair carry the table; smart client and gateway retries, also end to end
+     across a real failover). Session simulator `testing/raft_session_sim.py`
+     (`tests/test_raft_session_sim.py`): 60 random seeds (20 with a 1.5 s TTL) 0
+     violations; the unreplicated-dedup mutation caught on 20/20 seeds in a scripted
+     failover retry (a double apply) and in random runs (tables differ or double apply).
+   - Security: client ids are guessable; sessions must be bound to authenticated
+     clients (P13).
 
 ## Ledger fsync off the event loop: behaviour
 

@@ -32,6 +32,7 @@ from collections.abc import Callable
 from typing import Any
 
 from miniredis.mutex.protocol import FencingToken, FencingWatermarkError
+from miniredis.sessions import SessionTable
 
 # Type alias for a clock function — enables deterministic testing
 # without monkey-patching ``time.monotonic`` globally.
@@ -55,6 +56,7 @@ class Store:
         self._expiries: dict[bytes, float] = {}
         self._clock: ClockFn = clock or time.monotonic
         self._fencing_watermarks: dict[bytes, Any] = {}
+        self.sessions = SessionTable()  # P6 client sessions: replicated with the keyspace
         # WATCH support: a per-key change counter plus a generation bumped when
         # the whole keyspace is replaced (snapshot install).
         self._versions: dict[bytes, int] = {}
