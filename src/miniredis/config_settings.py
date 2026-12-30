@@ -147,6 +147,23 @@ SETTINGS: tuple[Setting, ...] = (
         "Raft lease = T_min minus this margin (clock drift and scheduling delay); H must be at most lease/5",
     ),
     Setting(
+        "read_consistency",
+        "--read-consistency",
+        "str",
+        "lease",
+        "P6 linearizable reads: lease (a leader serves under its lease, else ReadIndex) or "
+        "readindex (always confirm leadership with a heartbeat round first)",
+        choices=("lease", "readindex"),
+    ),
+    Setting(
+        "follower_reads",
+        "--follower-reads",
+        "bool",
+        True,
+        "P6: a follower serves linearizable GET/EXISTS through a read index from the leader; "
+        "--no-follower-reads redirects them to the leader (-LEADER) instead",
+    ),
+    Setting(
         "data_dir",
         "--data-dir",
         "str",

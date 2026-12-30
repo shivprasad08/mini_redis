@@ -11,6 +11,9 @@ service ElectionService {
 	// RequestVote with pre_vote set; it changes no state on the voter.
 	rpc RequestVote (VoteRequest) returns (VoteReply);
 	rpc LeaderHeartbeat (LeaderHeartbeatRequest) returns (LeaderHeartbeatReply);
+	// P6: a follower's linearizable read asks the leader for a read index
+	// (dissertation §6.4); it serves once it has applied up to that position.
+	rpc ReadIndex (ReadIndexRequest) returns (ReadIndexReply);
 }
 
 message ElectionMessage {
@@ -90,10 +93,29 @@ message LeaderHeartbeatRequest {
 	string leader_id = 2;
 	string leader_tcp_address = 3;
 	uint64 lamport_timestamp = 4;
+	uint64 commit_term = 5;     // P6: the leader's commit position (a follower's staleness bound)
+	int64 commit_seq = 6;
 }
 
 message LeaderHeartbeatReply {
 	uint64 term = 1;
 	bool success = 2;
 	uint64 lamport_timestamp = 3;
+}
+
+message ReadIndexRequest {
+	uint64 term = 1;            // the requester's current term
+	string requester_id = 2;
+	uint64 lamport_timestamp = 3;
+}
+
+message ReadIndexReply {
+	uint64 term = 1;
+	bool ok = 2;                // false: not the leader, or leadership not confirmed in time
+	uint64 commit_term = 3;     // the read index: the leader's commit position, confirmed
+	int64 commit_seq = 4;
+	string leader_id = 5;       // when not ok: the leader this node knows, if any
+	string leader_address = 6;  // its client (TCP) address
+	string error = 7;           // when not ok: why
+	uint64 lamport_timestamp = 8;
 }

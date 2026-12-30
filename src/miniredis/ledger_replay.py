@@ -16,6 +16,8 @@ from typing import Any
 from miniredis.ledger import LedgerRecord, unb64
 from miniredis.ledger_log import LOG_VERSION, NOOP
 from miniredis.mutex.protocol import FencingWatermarkError
+from miniredis.sessions import REQ_OP, SESSION_OP
+from miniredis.sessions import apply_entry as apply_session_entry
 
 Position = tuple[int, int]
 
@@ -114,6 +116,7 @@ def apply_entry(p: dict[str, Any], store: Any, progress: Any = None) -> None:
                 [(unb64(k), unb64(v), d / 1000.0 if d else None) for k, v, d in p["items"]],
                 {unb64(k): t for k, t in p["watermarks"].items()},
             )
+        store.sessions.restore(p.get("sessions"))
         if progress is not None:
             progress.restore_from_snapshot(
                 epoch=epoch, sequence=seq, history_digest=p["digest"], role="replica"
@@ -142,6 +145,8 @@ def apply_entry(p: dict[str, Any], store: Any, progress: Any = None) -> None:
             store.expire_at(key, expires_at)
         else:
             store.expire(key, ttl)
+    elif p["op"] in (SESSION_OP, REQ_OP):
+        apply_session_entry(store, (epoch, seq), p["op"], key, value)
     elif p["op"] != NOOP:
         raise ValueError(f"unknown operation {p['op']!r}")
     if progress is not None:

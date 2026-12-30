@@ -5,11 +5,11 @@ It runs the real ``RaftCore`` (elections, the lease) and the real ``RaftLog``
 fault model of the election simulator (``raft_sim``: drifting clocks, message delay
 and loss, partitions, cut links, crashes and restarts, stalls). Around them it models
 what the node adds: a new leader appends a NOOP and takes client writes only once that
-is applied; the leader keeps one AppendEntries in flight per follower (at most 16 entries, resent
-after 100 ms without an answer, the follower's commit position as the repair hint)
-while the follower lags, and sends one on every heartbeat;
-entries are durable when appended, the commit position when applied (the commit
-marker), so a restart applies the log up to its marker and keeps the rest uncommitted.
+is applied; the leader keeps one AppendEntries in flight per follower (at most 16 entries,
+resent after 100 ms without an answer, the follower's commit position as the repair hint)
+while the follower lags, and sends one on every heartbeat; entries are durable when
+appended, the commit position when applied (the commit marker), so a restart applies the
+log up to its marker and keeps the rest uncommitted.
 
 A request is handed to the link to its follower, which sends it shortly after, in
 order (``raft_log_links``). A client write that is not committed within 2 s is answered
@@ -35,8 +35,7 @@ election simulator's checks:
   truncates it;
 * a follower's repair hint (its commit position) is in the leader's log.
 
-A follower whose disk write fails halts with its log unchanged and behaves as crashed
-until restarted (scenarios only).
+A follower whose disk write fails halts, its log unchanged, as if crashed until restarted (scenarios only).
 
 Liveness, at the end of every run (after the election simulator's check): with no new
 writes, every node applies the stable leader's whole log within ``CONVERGE_S``.
@@ -236,9 +235,13 @@ class LogSimulation(Simulation):
                 self.applied_order.append(position)
             if node.leading and entry.data == NOOP and position[0] == node.leading:
                 node.ready = True
+            self.applied_entry(node, entry)  # the state machine (raft_session_sim); before the reply
             if node.pending.pop(position, None) is not None:
                 self.stats["committed"] += 1
         node.persist(node.log.commit)
+
+    def applied_entry(self, node: LogNode, entry: Entry) -> None:
+        """A node applied *entry* (its client's write while it is in ``node.pending``)."""
 
     def advance(self, node: LogNode) -> None:
         """The leader's commit after a change to its log or its followers' matches."""

@@ -6,11 +6,12 @@ import asyncio
 import re
 import time
 import types
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
 
+from miniredis import cli_client
 from miniredis.cluster import ClusterMajorityMonitor, WriteAdmissionGate
 from miniredis.config import load_config
 from miniredis.dispatcher import Dispatcher, pubsub_message_framer
@@ -66,28 +67,46 @@ async def _ring_proposal(monkeypatch, current_epoch: int, clock_behind_s: int) -
     return proposals[0]
 
 
-def _readme_commands(start: str, end: str) -> list[list[str]]:
+def _readme_commands(start: str, end: str, prefix: str = "python -m miniredis.server ") -> list[list[str]]:
     text = README.read_text(encoding="utf-8")
     section = text[text.index(start) : text.index(end)]
-    prefix = "python -m miniredis.server "
     return [line.split(prefix, 1)[1].split() for line in section.splitlines() if line.startswith(prefix)]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="item (d): in the README's Three-Node Demonstration node-b and node-c know each "
-    "other, form a majority before node-a starts and elect one of themselves (Raft: whichever "
-    "times out first; Bully: node-c), so the README's next step (cli_client --port 6380, SET) "
-    "reaches a replica (README)",
-)
-async def test_d_readme_three_node_demonstration_makes_node_a_primary() -> None:
+async def test_d_readme_three_node_demonstration_reaches_the_leader(monkeypatch, capsys) -> None:
+    """Item (d), fixed in P6. node-b and node-c know each other and elect one of themselves
+    before node-a starts (Raft: whichever times out first), so node-a, which the README's
+    CLI step talks to, is a follower. It redirects (-LEADER) and the CLI follows: the
+    README's SETs, STALENESS and GET reach the leader."""
+    cli = _readme_commands("#### 2. Perform Writes", "#### 3. Simulate", "python -m miniredis.cli_client ")
+    require(cli == [["--port", "6380"]], f"the README's CLI step changed: {cli}")
+    lines = ["SET k1 v1", "SET k2 v2", "SET k3 v3", "STALENESS", "GET k1"]
+
+    async def typed(prompt: str) -> str:
+        if not lines:
+            raise EOFError
+        await asyncio.sleep(0)
+        return lines.pop(0)
+
+    monkeypatch.setattr(cli_client, "async_input", typed)
+
+    async def run_cli(nodes: dict[str, MiniRedisNode], ports: dict[str, str]) -> None:
+        await cli_client.run_client("127.0.0.1", int(ports["6380"]))
+        await asyncio.sleep(0.1)  # the read loop prints the last reply
+
     with known_item_setup("item (d): start the nodes like the README"):
-        primary = await _start_like_the_readme()
-    assert primary == "node-a"
+        primary = await _start_like_the_readme(then=run_cli)
+    out = capsys.readouterr().out
+    assert primary in ("node-b", "node-c")
+    assert f"-> redirected to leader {primary} at 127.0.0.1:" in out, out
+    printed = out.splitlines()
+    assert printed.count("OK") == 3 and printed[-1] == "v1", out
+    assert f'"primary_node_id": "{primary}"' in out, out
 
 
-async def _start_like_the_readme() -> str:
+async def _start_like_the_readme(
+    then: Callable[[dict[str, MiniRedisNode], dict[str, str]], Awaitable[None]] | None = None,
+) -> str:
     """Start the nodes in the README's order. node-a starts only once node-b and node-c
     have elected one of themselves, the state a person reaches before opening terminal 3; without
     that wait a slow start could let node-a join first (XPASS(strict), CI run 49337982349)."""
@@ -124,6 +143,8 @@ async def _start_like_the_readme() -> str:
             node = nodes[config.node_id] = MiniRedisNode(config)  # stopped below even if start fails
             await node.start()
         await _wait_until(agreed, 15, "all three nodes agree on one primary")
+        if then is not None:
+            await then(nodes, ports)  # the README's next steps, with the nodes running
         return primaries()[0]
     finally:
         await asyncio.gather(*(n.stop() for n in nodes.values()), return_exceptions=True)

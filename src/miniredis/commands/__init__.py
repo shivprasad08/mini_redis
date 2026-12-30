@@ -3,7 +3,17 @@
 See :mod:`miniredis.commands.registry` for the ``@command`` decorator.
 """
 
-from miniredis.commands import cluster, debug, locks, pubsub, server, strings, txn  # noqa: F401  (registration)
+from miniredis.commands import (  # noqa: F401  (registration)
+    cluster,
+    debug,
+    locks,
+    pubsub,
+    reads,
+    server,
+    sessions,
+    strings,
+    txn,
+)
 from miniredis.commands.registry import CommandSpec, all_commands, command, lookup
 
 # Commands that run immediately inside MULTI instead of being queued.

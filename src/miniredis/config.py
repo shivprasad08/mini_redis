@@ -39,6 +39,7 @@ WriteMode = Literal["async", "quorum"]
 ElectionAlgo = Literal["raft", "bully", "ring"]
 MutexAlgo = Literal["ricart-agrawala", "centralized"]
 FsyncPolicy = Literal["always", "batch", "interval"]
+ReadConsistency = Literal["lease", "readindex"]
 
 
 @dataclass
@@ -63,6 +64,10 @@ class NodeConfig:
     raft_heartbeat_ms: int = 150
     raft_election_timeout_ms: int = 1500
     raft_drift_margin_ms: int = 500
+    # P6: linearizable reads; "lease" serves a leader's reads under its lease, else
+    # ReadIndex; "readindex" always confirms leadership with a heartbeat round.
+    read_consistency: ReadConsistency = "lease"
+    follower_reads: bool = True  # P6: False redirects a follower's GET/EXISTS to the leader
     reconcile_interval_seconds: float = 1.0
     # Test hook for simulating network faults: (rpc_name, target_address) -> allowed.
     rpc_filter: Callable[[str, str], bool] | None = None
@@ -255,6 +260,8 @@ def node_config_from_settings(values: Mapping[str, Any]) -> NodeConfig:
         raft_heartbeat_ms=values["raft_heartbeat_ms"],
         raft_election_timeout_ms=values["raft_election_timeout_ms"],
         raft_drift_margin_ms=values["raft_drift_margin_ms"],
+        read_consistency=values["read_consistency"],
+        follower_reads=values["follower_reads"],
         data_dir=data_dir,
         fsync_policy=values["fsync_policy"],
         fsync_interval_ms=values["fsync_interval_ms"],

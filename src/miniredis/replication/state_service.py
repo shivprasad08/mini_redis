@@ -97,6 +97,8 @@ class ReplicaStateService:
             for key, token in self._store.fencing_watermarks().items()
         }
         txn_states = self._txn_snapshot_states()  # same synchronous step as the state
+        sessions = self._store.sessions.messages(replication_pb2)  # P6: and the session table
+        session_clock_ms = self._store.sessions.clock_ms
 
         resp_ts = await self._lamport_clock.tick()
         log_lamport_event(
@@ -120,6 +122,8 @@ class ReplicaStateService:
             log_epoch=snap.log_epoch if snap is not None else 0,
             log_sequence=snap.log_sequence if snap is not None else 0,
             term=term,
+            sessions=sessions,
+            session_clock_ms=session_clock_ms,
         )
 
     # ── Merkle anti-entropy (primary side) ───────────────────────────
@@ -156,6 +160,7 @@ class ReplicaStateService:
         hashes = self._store.merkle.hashes()
         data = {key: (value, merkle_expiry_ms(exp)) for key, value, exp in self._store.snapshot_items()}
         txn_states = self._txn_snapshot_states()
+        sessions = self._store.sessions.messages(replication_pb2)
         session_id = uuid.uuid4().hex
         while len(self._merkle_sessions) >= MERKLE_MAX_SESSIONS:
             self._merkle_sessions.pop(next(iter(self._merkle_sessions)))
@@ -184,6 +189,8 @@ class ReplicaStateService:
             log_epoch=snap.log_epoch if snap else 0,
             log_sequence=snap.log_sequence if snap else 0,
             term=term,
+            sessions=sessions,
+            session_clock_ms=self._store.sessions.clock_ms,
         )
 
     async def MerkleNodes(self, request, context: _AbortingContext) -> replication_pb2.MerkleNodesResponse:

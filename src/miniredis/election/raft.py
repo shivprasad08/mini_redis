@@ -51,6 +51,7 @@ NOT_PRIMARY = "node is not primary"
 
 class RaftElection(LeadershipMixin):
     node_log: Any = None  # NodeLog: replicate through the Raft log (P5, raft_leader.py)
+    reads: Any = None  # RaftReads: linearizable reads (P6, raft_reads.py), with a node_log
     """Raft election for one node, with the same interface as BullyElection."""
 
     algorithm = "raft"
@@ -302,11 +303,14 @@ class RaftElection(LeadershipMixin):
             sent_at = self._loop_time()
             stub = self._stubs.get(peer)
             if stub is not None and self._allowed("LeaderHeartbeat", peer):
+                commit = self.node_log.commit if self.node_log is not None else (0, 0)
                 answer = await send_heartbeat(
-                    stub, term, self._node_id, self._tcp_address, self._lamport_clock, 2 * interval
+                    stub, term, self._node_id, self._tcp_address, self._lamport_clock, 2 * interval, commit
                 )
                 if answer is not None:
                     self._core.on_heartbeat_reply(peer, answer, sent_at, self._loop_time())
+                    if self.reads is not None:
+                        self.reads.on_ack()  # P6: a ReadIndex may be waiting for this round
                 if self._core.role != LEADER:
                     self._spawn_apply()
                     return
@@ -325,10 +329,14 @@ class RaftElection(LeadershipMixin):
         await self._apply()
         return reply
 
-    async def on_heartbeat(self, request: Heartbeat, leader_tcp_address: str) -> HeartbeatReply:
+    async def on_heartbeat(
+        self, request: Heartbeat, leader_tcp_address: str, commit: tuple[int, int] = (0, 0)
+    ) -> HeartbeatReply:
         if leader_tcp_address:
             self._leader_addresses[request.leader_id] = leader_tcp_address
         reply = self._core.on_heartbeat(request, self._loop_time())
+        if reply.success and self.node_log is not None:
+            self.node_log.heard(commit, self._loop_time())  # P6: the staleness bound
         await self._apply()
         return reply
 

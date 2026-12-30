@@ -1,16 +1,15 @@
 """
 Persistent hash-chained write log (M20).
 
-Every committed mutation is appended to ``<data-dir>/ledger.jsonl`` *before*
-it is applied to the in-memory store (write-ahead), and the store is rebuilt
-from the log when the node restarts.
+Every committed mutation is appended to ``<data-dir>/ledger.jsonl`` *before* it is applied
+to the in-memory store (write-ahead), and the store is rebuilt from the log when the node restarts.
 
 Record format (version 1)
 ─────────────────────────
 Version 2 records (Raft log entries, ``commit`` and ``truncate``, P5) are described
 in ``ledger_log.py``; replay is in ``ledger_replay.py``.
 
-One JSON object per line, terminated by ``\\n``. Two kinds:
+One JSON object per line, terminated by ``\\n``:
 
 ``op`` — one replicated write::
 
@@ -42,8 +41,9 @@ committed transaction whose effects arrived inside an installed snapshot::
      "watermarks":{<b64 key>:<token>},"prev":<hex>,"hash":<hex>}
 
 A ``null`` value is a deletion. Replaying the log up to a repair record and then
-applying its changes yields exactly the leader's state at (E, S); like a
-checkpoint, the chain head afterwards is ``adopt`` when present.
+applying its changes yields exactly the leader's state at (E, S); like a checkpoint,
+the chain head afterwards is ``adopt`` when present. Both records carry the client
+session table as ``"sessions"`` once it was used (P6, ``miniredis.sessions``).
 
 ``epoch``/``seq`` are the authoritative leadership epoch and per-epoch
 replication sequence; ``deadline_ms`` is the absolute expiry deadline on the
@@ -62,9 +62,8 @@ hashed, so replicas applying the same operation stream build identical chains �
 but ``txn`` records (2PC bookkeeping) are node-local, so once transactions ran,
 heads match only after a node adopts the leader's head (checkpoint / repair).
 
-Ordering rules checked on replay and by VERIFY: within an epoch sequences are
-contiguous (S, S+1, ...); a newer epoch restarts at sequence 1; a checkpoint
-may not move to an older epoch.
+Ordering rules checked on replay and by VERIFY: within an epoch sequences are contiguous
+(S, S+1, ...); a newer epoch restarts at sequence 1; a checkpoint may not move to an older epoch.
 
 Durability policies (``--fsync``)
 ──────────────────────────────────
@@ -78,10 +77,9 @@ written before it started.
              record. Survives process and OS crashes for every acknowledged write.
 ``batch``    the same, but the fsync waits ``fsync_interval_ms`` (default 2 ms)
              first, so more records share it.
-``interval`` acknowledgements do not wait; fsync every ``fsync_interval_ms``
-             (default 1000 ms) in the background; acks do not wait. Survives a
-             process crash (data is in the OS page cache); an OS crash or power
-             loss can lose up to one interval of acknowledged writes.
+``interval`` acknowledgements do not wait; fsync every ``fsync_interval_ms`` (default
+             1000 ms) in the background. Survives a process crash (data is in the OS
+             page cache); an OS crash or power loss can lose an interval of writes.
 
 Read-before-durable window: a write is applied as soon as its record is written,
 before the fsync returns; only its acknowledgement waits. A read can therefore see a
@@ -247,7 +245,7 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
     expected_fields = {"op": _OP_FIELDS, "checkpoint": _CHECKPOINT_FIELDS, "repair": _REPAIR_FIELDS}.get(kind)
     if expected_fields is None:
         raise LedgerCorruptionError(line_no, f"unknown record kind {kind!r}")
-    if set(payload) != expected_fields:
+    if set(payload) - ({"sessions"} if kind != "op" else set()) != expected_fields:
         raise LedgerCorruptionError(line_no, f"fields {sorted(payload)} do not match a {kind} record")
     if record_hash(payload) != claimed:
         raise LedgerCorruptionError(line_no, "hash does not match record content (modified record)")
@@ -261,7 +259,7 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
 
     if kind == "op":
         if payload["op"] not in OPS and not (
-            version == ledger_log.LOG_VERSION and payload["op"] == ledger_log.NOOP
+            version == ledger_log.LOG_VERSION and payload["op"] in ledger_log.LOG_OPS
         ):
             raise LedgerCorruptionError(line_no, f"unknown operation {payload['op']!r}")
         if state.records and epoch < state.epoch:
@@ -644,6 +642,7 @@ class WriteLedger:
         adopt_head: str,
         items: list[tuple[bytes, bytes, float | None]],
         watermarks: dict[bytes, str],
+        sessions: dict[str, Any] | None = None,
     ) -> LedgerRecord:
         payload = {
             "v": FORMAT_VERSION,
@@ -656,7 +655,7 @@ class WriteLedger:
             "watermarks": {b64(k): str(t) for k, t in watermarks.items()},
             "prev": self._state.head,
         }
-        return self._append(payload)
+        return self._append({**payload, **({"sessions": sessions} if sessions else {})})
 
     def append_repair(
         self,
@@ -667,6 +666,7 @@ class WriteLedger:
         adopt_head: str,
         changes: list[tuple[bytes, bytes | None, float | None]],
         watermarks: dict[bytes, str],
+        sessions: dict[str, Any] | None = None,
     ) -> LedgerRecord:
         """Write-ahead record of a Merkle repair: the changed keys and the adopted head."""
         payload = {
@@ -683,7 +683,7 @@ class WriteLedger:
             "watermarks": {b64(k): str(t) for k, t in watermarks.items()},
             "prev": self._state.head,
         }
-        return self._append(payload)
+        return self._append({**payload, **({"sessions": sessions} if sessions else {})})
 
     def _append(self, payload: dict[str, Any]) -> LedgerRecord:
         """Validate, write and flush one record; its fsync follows on the ledger's thread.

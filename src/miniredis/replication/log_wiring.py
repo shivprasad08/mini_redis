@@ -1,7 +1,8 @@
 """Wiring a node's Raft log (P5): kept out of ``node.py``, which is at its size budget.
 
 ``attach_node_log`` gives a Raft node its ``NodeLog`` (the follower's AppendEntries
-servicer and the leader's ``LogReplicator`` share it); ``recover`` replays the
+servicer and the leader's ``LogReplicator`` share it) and its linearizable reads
+(``RaftReads``, P6); ``recover`` replays the
 ledger at startup: committed entries into the store, the uncommitted tail into
 the log, and only committed records to the transaction manager; ``guarded_repair``
 is REPAIR under the log: a re-sync replaces the log, so only a pending one runs
@@ -16,8 +17,10 @@ from typing import Any
 
 from miniredis import fail_stop
 from miniredis.election.raft import RaftElection
+from miniredis.election.raft_reads import RaftReads
 from miniredis.ledger import LedgerRecord
 from miniredis.ledger_replay import replay_log
+from miniredis.redirect import LeaderHint
 from miniredis.replication.node_log import NodeLog
 
 
@@ -30,6 +33,17 @@ def attach_node_log(node: Any) -> None:
     log.on_safety_violation = lambda reason: fail_stop.halt(node, reason, cause="log safety check failed")
     node.replica_servicer.attach_node_log(log)
     node.election.node_log = log
+    election = node.election
+    hint = LeaderHint(node.node_id, lambda: (election.current_primary_id, election.current_primary_address))
+    node.dispatcher.write_path.leader_hint = hint  # P6: -LEADER / -TRYAGAIN instead of "not primary"
+    reads = RaftReads(
+        election,
+        log,
+        consistency=node._config.read_consistency,
+        redirect=None if node._config.follower_reads else hint.reply,
+    )
+    election.reads = reads
+    node.dispatcher.set_reads(reads)  # P6: linearizable GET and EXISTS
 
 
 REPAIR_NOT_PENDING = (

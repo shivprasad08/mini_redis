@@ -35,7 +35,7 @@ async def staleness(d: Dispatcher, command: Command, writer: asyncio.StreamWrite
         return encode_error("ERR wrong number of arguments for 'STALENESS' command")
 
     if not d.writes_enabled:
-        return encode_error("ERR STALENESS must be run on the primary node")
+        return d.write_path.not_primary("ERR STALENESS must be run on the primary node")
 
     if d.replicator is None:
         # Primary with no replica configuration — return local-only report.
@@ -139,6 +139,9 @@ def role(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) -> bytes
     else:
         status = {"role": "primary" if d.writes_enabled else "replica"}
     status["accepts_writes"] = d.writes_enabled and d.write_gate.can_serve_writes
+    hint = d.write_path.leader_hint
+    if hint is not None:  # Raft log node (P6): the leader it knows, for clients to follow
+        status["leader_id"], status["leader_address"] = hint.current()
     return encode_bulk_string(json.dumps(status).encode("utf-8"))
 
 

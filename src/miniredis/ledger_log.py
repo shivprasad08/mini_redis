@@ -7,7 +7,8 @@ version 2 records, checked here and read by ``ledger_replay.replay``:
 
 ``op`` (``"v":2``) — one log entry, with the fields of a version 1 ``op``. It is
 uncommitted until a ``commit`` record covers it. ``"op":"NOOP"`` is the entry a new
-leader appends at the start of its term (Raft §5.4.2); it changes no key::
+leader appends at the start of its term (Raft §5.4.2); it changes no key. ``"SESSION"``
+and ``"REQ"`` are client session entries (P6, ``miniredis.sessions``)::
 
     {"v":2,"kind":"op","epoch":T,"seq":S,"op":...,"key":...,...,"prev":<hex>,"hash":<hex>}
 
@@ -41,6 +42,7 @@ from typing import Any
 
 LOG_VERSION = 2
 NOOP = "NOOP"
+LOG_OPS = (NOOP, "SESSION", "REQ")  # entry-only operations (NOOP: P5; client sessions: P6)
 _COMMIT_FIELDS = {"v", "kind", "epoch", "seq", "prev"}
 _TRUNCATE_FIELDS = {"v", "kind", "epoch", "seq", "adopt", "prev"}
 

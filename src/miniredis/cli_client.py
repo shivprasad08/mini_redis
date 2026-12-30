@@ -67,6 +67,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from collections.abc import Callable
 from typing import Any
 
 from miniredis.protocol import (
@@ -76,6 +77,9 @@ from miniredis.protocol import (
     encode_array,
     encode_bulk_string,
 )
+from miniredis.redirect import parse_leader
+
+MAX_REDIRECTS = 3  # -LEADER hops followed for one command
 
 # ── Response formatting ─────────────────────────────────────────────
 
@@ -125,6 +129,7 @@ async def read_loop(
     reader: asyncio.StreamReader,
     response_ready: asyncio.Event,
     label: str = "",
+    intercept: Callable[[Any], bool] | None = None,
 ) -> None:
     """Continuously read from the server and print responses.
 
@@ -134,7 +139,8 @@ async def read_loop(
     safe to show the next prompt.
 
     *label* is an optional prefix (e.g. ``"[node-a]"``) prepended to
-    each printed response in sharded mode.
+    each printed response in sharded mode. *intercept* may take a response
+    instead of printing it (it returns True): a redirect the REPL follows.
     """
     parser = CommandParser()
 
@@ -152,7 +158,8 @@ async def read_loop(
                     response = parser.try_parse_response()
                     if response is CommandParser._INCOMPLETE:
                         break  # Need more data
-                    print(f"{label}{format_resp(response)}")
+                    if intercept is None or not intercept(response):
+                        print(f"{label}{format_resp(response)}")
                     response_ready.set()
                 except ProtocolError as e:
                     print(f"{label}(protocol error) {e}")
@@ -175,15 +182,16 @@ async def async_input(prompt: str) -> str:
     return await loop.run_in_executor(None, input, prompt)
 
 
-# Commands whose first argument is the key used for shard routing.
-_KEY_COMMANDS = frozenset({"GET", "SET", "DEL", "EXPIRE", "EXISTS"})
-
-
 # ── Single-server REPL ──────────────────────────────────────────────
 
 
-async def run_client(host: str, port: int) -> None:
-    """Connect to a single server and run the REPL loop."""
+async def run_client(
+    host: str, port: int, redirect: bool = True, nodes: dict[str, tuple[str, int]] | None = None
+) -> None:
+    """Connect to a single server and run the REPL loop. With *redirect* a
+    ``-LEADER <node-id> <host:port>`` reply (P6) is followed: the command is sent again
+    to that leader (at ``nodes[node-id]`` if given, the address as seen from here) and
+    the REPL stays connected to it."""
     print(f"Connecting to {host}:{port}...")
     try:
         reader, writer = await asyncio.open_connection(host, port)
@@ -195,8 +203,19 @@ async def run_client(host: str, port: int) -> None:
 
     response_ready = asyncio.Event()
     response_ready.set()  # nothing pending yet, first prompt can show immediately
+    leader: list[tuple[str, str, int]] = []  # the -LEADER reply to follow, if any
 
-    read_task = asyncio.create_task(read_loop(reader, response_ready))
+    def intercept(response: Any) -> bool:
+        named = parse_leader(response.message) if redirect and isinstance(response, ErrorReply) else None
+        if named is None:
+            return False
+        node_id, address = named
+        target_host, target_port = (nodes or {}).get(node_id) or _split_address(address)
+        leader.append((node_id, target_host, target_port))
+        response_ready.set()
+        return True
+
+    read_task = asyncio.create_task(read_loop(reader, response_ready, intercept=intercept))
 
     try:
         while True:
@@ -222,18 +241,38 @@ async def run_client(host: str, port: int) -> None:
 
             encoded = encode_array([encode_bulk_string(arg.encode("utf-8")) for arg in parts])
 
-            response_ready.clear()
-            writer.write(encoded)
-            try:
-                await writer.drain()
-            except ConnectionError:
-                print("Connection lost while sending data.")
-                break
-
-            try:
-                await asyncio.wait_for(response_ready.wait(), timeout=2.0)
-            except TimeoutError:
-                pass  # don't hang forever if the server never replies
+            for hop in range(MAX_REDIRECTS + 1):
+                leader.clear()
+                response_ready.clear()
+                writer.write(encoded)
+                try:
+                    await writer.drain()
+                except ConnectionError:
+                    print("Connection lost while sending data.")
+                    return
+                try:
+                    await asyncio.wait_for(response_ready.wait(), timeout=2.0)
+                except TimeoutError:
+                    pass  # don't hang forever if the server never replies
+                if not leader:
+                    break
+                node_id, target_host, target_port = leader[0]
+                if hop == MAX_REDIRECTS:
+                    print(f"(error) LEADER {node_id}: gave up after {MAX_REDIRECTS} redirects")
+                    break
+                try:
+                    new_reader, new_writer = await asyncio.open_connection(target_host, target_port)
+                except OSError:
+                    print(
+                        f"(error) LEADER {node_id} {target_host}:{target_port}: not reachable from here "
+                        f"(pass --node {node_id}=HOST:PORT)"
+                    )
+                    break
+                print(f"-> redirected to leader {node_id} at {target_host}:{target_port}")
+                read_task.cancel()
+                writer.close()
+                reader, writer = new_reader, new_writer
+                read_task = asyncio.create_task(read_loop(reader, response_ready, intercept=intercept))
 
     except KeyboardInterrupt:
         pass
@@ -243,110 +282,12 @@ async def run_client(host: str, port: int) -> None:
         await writer.wait_closed()
 
 
-# ── Sharded REPL ────────────────────────────────────────────────────
-
-
-async def run_sharded_client(shards: dict[str, tuple[str, int]]) -> None:
-    """Connect to multiple shard servers and route commands by key.
-
-    *shards* is a dict mapping ``node_id`` → ``(host, port)``.
-    """
-    from miniredis.sharding.hashring import ConsistentHashRing
-
-    ring = ConsistentHashRing()
-    connections: dict[str, tuple[asyncio.StreamReader, asyncio.StreamWriter]] = {}
-    read_tasks: list[asyncio.Task] = []
-    # One event per shard so we can wait for the correct shard's reply.
-    shard_events: dict[str, asyncio.Event] = {}
-
-    # Build the ring and open connections.
-    for node_id, (host, port) in shards.items():
-        ring.add_node(node_id)
-        print(f"Connecting to shard {node_id} at {host}:{port}...")
-        try:
-            reader, writer = await asyncio.open_connection(host, port)
-        except ConnectionRefusedError:
-            print(f"Could not connect to shard {node_id} at {host}:{port}. Is it running?")
-            # Clean up already-opened connections.
-            for _, (_, w) in connections.items():
-                w.close()
-            sys.exit(1)
-        connections[node_id] = (reader, writer)
-        ev = asyncio.Event()
-        ev.set()
-        shard_events[node_id] = ev
-        label = f"mini-redis[{node_id}]> "
-        read_tasks.append(asyncio.create_task(read_loop(reader, ev, label)))
-
-    # Order-preserving list of node_ids so we have a "default" shard.
-    ordered_nodes = list(shards.keys())
-    default_node = ordered_nodes[0]
-
-    print(f"Connected to {len(shards)} shards. Type 'help' for commands, 'quit' to exit.")
-
-    try:
-        while True:
-            try:
-                line = await async_input("mini-redis> ")
-            except EOFError:
-                break
-
-            line = line.strip()
-            if not line:
-                continue
-
-            parts = line.split()
-            cmd_name = parts[0].upper()
-
-            if cmd_name in ("QUIT", "EXIT"):
-                break
-            elif cmd_name == "HELP":
-                print("Supported commands: GET, SET, DEL, EXPIRE, EXISTS, SUBSCRIBE, PUBLISH, PING")
-                print("Client commands: quit, exit, help")
-                print(f"Shards: {', '.join(ordered_nodes)}")
-                continue
-
-            # Decide which shard gets this command.
-            if cmd_name in _KEY_COMMANDS and len(parts) >= 2:
-                key = parts[1]
-                target_node = ring.get_node(key)
-                if target_node is None:
-                    print("(error) No shards available on the ring.")
-                    continue
-            else:
-                # Non-key commands (PING, SUBSCRIBE, PUBLISH) go to
-                # the first shard — they aren't naturally key-shardable.
-                target_node = default_node
-
-            reader, writer = connections[target_node]
-            ev = shard_events[target_node]
-
-            encoded = encode_array([encode_bulk_string(arg.encode("utf-8")) for arg in parts])
-
-            ev.clear()
-            writer.write(encoded)
-            try:
-                await writer.drain()
-            except ConnectionError:
-                print(f"Connection lost to shard {target_node}.")
-                break
-
-            try:
-                await asyncio.wait_for(ev.wait(), timeout=2.0)
-            except TimeoutError:
-                pass
-
-    except KeyboardInterrupt:
-        pass
-    finally:
-        for task in read_tasks:
-            task.cancel()
-        for _, (_, writer) in connections.items():
-            writer.close()
-            await writer.wait_closed()
-
-
 # ── CLI entry point ──────────────────────────────────────────────────
+
+
+def _split_address(address: str) -> tuple[str, int]:
+    host, port = address.rsplit(":", 1)
+    return host, int(port)
 
 
 def _parse_shard(value: str) -> tuple[str, str, int]:
@@ -391,6 +332,18 @@ def main() -> None:
             "Example: --shard node-a=127.0.0.1:6380 --shard node-b=127.0.0.1:6381"
         ),
     )
+    parser.add_argument(
+        "--no-redirect",
+        action="store_true",
+        help="Show -LEADER replies instead of following them to the leader (single-server mode).",
+    )
+    parser.add_argument(
+        "--node",
+        action="append",
+        default=[],
+        metavar="NODE_ID=HOST:PORT",
+        help="Where to reach a node from here when following a redirect (e.g. Docker port mappings). Repeatable.",
+    )
     args = parser.parse_args()
 
     try:
@@ -400,9 +353,12 @@ def main() -> None:
             for raw in args.shard:
                 node_id, host, port = _parse_shard(raw)
                 shards[node_id] = (host, port)
+            from miniredis.cli_sharded import run_sharded_client
+
             asyncio.run(run_sharded_client(shards))
         else:
-            asyncio.run(run_client(args.host, args.port))
+            nodes = {node_id: (host, port) for node_id, host, port in map(_parse_shard, args.node)}
+            asyncio.run(run_client(args.host, args.port, redirect=not args.no_redirect, nodes=nodes))
     except KeyboardInterrupt:
         print("\nExiting.")
 

@@ -25,7 +25,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import grpc
 import pytest
@@ -363,6 +363,8 @@ class LocalCluster:
         extra_node_ids: tuple[str, ...] = (),
         data_dir: Path | None = None,
         raft_election_timeout_ms: int | None = None,
+        read_consistency: str | None = None,
+        follower_reads: bool | None = None,
     ) -> None:
         # One _free_ports() call for every node, extra ones included: separate calls can
         # hand out a port that an earlier call already released to another node.
@@ -376,6 +378,9 @@ class LocalCluster:
         self.data_dir = data_dir
         # Raft's minimum election timeout (the lease is 0.5 s shorter); None: the default.
         self.raft_election_timeout_ms = raft_election_timeout_ms
+        # "lease" (the default) or "readindex"; None: the config default.
+        self.read_consistency = read_consistency
+        self.follower_reads = follower_reads  # None: the config default (on)
         self.faults = FaultInjector({f"127.0.0.1:{self.grpc[nid]}": nid for nid in NODE_IDS})
         self.nodes: dict[str, MiniRedisNode] = {}
         self.max_concurrent_primaries = 0
@@ -387,11 +392,13 @@ class LocalCluster:
 
     def config(self, node_id: str) -> NodeConfig:
         is_primary = node_id == "node-a"
-        timeouts = (
-            {}
-            if self.raft_election_timeout_ms is None
-            else {"raft_election_timeout_ms": self.raft_election_timeout_ms}
-        )
+        overrides: dict[str, Any] = {}
+        if self.raft_election_timeout_ms is not None:
+            overrides["raft_election_timeout_ms"] = self.raft_election_timeout_ms
+        if self.read_consistency is not None:
+            overrides["read_consistency"] = self.read_consistency
+        if self.follower_reads is not None:
+            overrides["follower_reads"] = self.follower_reads
         return NodeConfig(
             node_id=node_id,
             host="127.0.0.1",
@@ -411,7 +418,7 @@ class LocalCluster:
             reconcile_interval_seconds=0.2,
             rpc_filter=self.faults.filter_for(node_id),
             data_dir=str(self.data_dir / node_id) if self.data_dir is not None else None,
-            **timeouts,
+            **overrides,
         )
 
     async def start(self, *node_ids: str) -> None:
@@ -605,12 +612,29 @@ async def steer_election(
             cluster.faults.unblock(source, target, VOTE_RPCS)
 
 
-# A write refused with exactly this reply was refused by the admission gate before
+# A write refused with one of these replies was refused by the admission gate before
 # anything was replicated, logged or applied (WritePath.refusal, checked in plan()
 # under the commit lock, and in EXEC before the transaction starts), so it is safe to
 # send again. Every other reply, including quorum failures, lost connections and
 # timeouts (item (a): maybe applied), is returned to the test as it is.
-NOT_PRIMARY = b"-ERR node is not primary"
+NOT_PRIMARY = b"-ERR node is not primary"  # Bully and Ring
+# A Raft log node redirects instead (P6, miniredis.redirect).
+NOT_LEADER = (
+    b"-LEADER ",
+    b"-TRYAGAIN no leader elected yet",
+    b"-TRYAGAIN leader not ready yet",
+    b"-TRYAGAIN node is shutting down",
+)
+
+
+REFUSED = (b"-ERR", *NOT_LEADER)  # a refused write, on any election algorithm
+
+
+def refused_not_leader(reply: bytes) -> bool:
+    """The write was refused because this node is not the ready leader (nothing applied)."""
+    return reply == NOT_PRIMARY or reply.startswith(NOT_LEADER)
+
+
 RESTEER_LIMIT = 3  # more than this in one test is leadership churn: fail, do not retry
 
 
@@ -712,10 +736,10 @@ async def leader_write(
     cluster: LocalCluster, node: str, *args: str, followers: list[str] | None = None
 ) -> bytes:
     """Send a write to *node*, the leader the test steered in. Retried only after
-    ``NOT_PRIMARY`` (nothing applied), with *node* steered back in first."""
+    a not-leader refusal (nothing applied), with *node* steered back in first."""
     for _ in range(RESTEER_LIMIT + 1):
         reply = await cluster.command(node, *args)
-        if reply != NOT_PRIMARY:
+        if not refused_not_leader(reply):
             return reply
         await resteer(cluster, node, f"{' '.join(args[:2])} refused: not primary", followers)
     raise AssertionError(f"{node} still refuses {args[:2]} as not primary after re-steering")
@@ -855,20 +879,29 @@ async def test_leader_write_returns_every_other_reply_without_retrying(monkeypat
     assert cluster.sent == 1
 
 
-async def test_leader_write_resteers_on_not_primary_and_fails_on_churn(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        NOT_PRIMARY,
+        b"-LEADER node-b 127.0.0.1:6381",
+        b"-TRYAGAIN no leader elected yet",
+        b"-TRYAGAIN leader not ready yet",
+    ],
+)
+async def test_leader_write_resteers_on_not_primary_and_fails_on_churn(monkeypatch, caplog, refusal) -> None:
     steered: list[str] = []
 
     async def steer(cluster, node, **kwargs) -> None:
         steered.append(node)
 
     monkeypatch.setattr(sys.modules[__name__], "steer_election", steer)
-    cluster = _ScriptedCluster([NOT_PRIMARY, NOT_PRIMARY, b"+OK"])
+    cluster = _ScriptedCluster([refusal, refusal, b"+OK"])
     with caplog.at_level(logging.WARNING, logger=__name__):
         assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
     assert steered == ["node-a", "node-a"] and cluster.sent == 3
     assert "re-steer 2: node-a (term 4) stepped down" in caplog.text
 
-    churn = _ScriptedCluster([NOT_PRIMARY])
+    churn = _ScriptedCluster([refusal])
     with pytest.raises(AssertionError, match="leadership churn: 4 re-steers"):
         for _ in range(3):
             await leader_write(churn, "node-a", "SET", "k", str(_))
@@ -893,7 +926,7 @@ async def test_leader_write_steers_a_stepped_down_leader_back_in(cluster_factory
     await _bootstrap(cluster)
     node_a = cluster.nodes["node-a"]
     node_a.election.observe_higher_epoch(node_a.election.election_epoch + 1)  # steps down at once
-    assert await cluster.command("node-a", "SET", "k", "v") == NOT_PRIMARY
+    assert refused_not_leader(await cluster.command("node-a", "SET", "k", "v"))
     assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
     assert len(cluster._resteers["log"]) == 1
     assert cluster.primaries() == ["node-a"]
@@ -907,7 +940,7 @@ async def test_isolated_configured_primary_never_self_promotes(cluster_factory) 
     for _ in range(30):
         await asyncio.sleep(0.05)
         assert cluster.nodes["node-a"].election.role == "replica"
-    assert (await cluster.command("node-a", "SET", "k", "v")).startswith(b"-ERR")
+    assert (await cluster.command("node-a", "SET", "k", "v")).startswith(REFUSED)
 
     await cluster.start("node-b")
     await steer_election(cluster, "node-a", timeout=10)  # once a majority is reachable
@@ -978,7 +1011,7 @@ async def test_old_primary_restart_rejoins_as_replica_and_catches_up(
     assert await cluster.command("node-a", "GET", "after") == b"failover"
 
     # 7. The returning node cannot accept primary writes.
-    assert (await cluster.command("node-a", "SET", "after", "conflict")).startswith(b"-ERR")
+    assert (await cluster.command("node-a", "SET", "after", "conflict")).startswith(REFUSED)
     assert await cluster.command("node-c", "GET", "after") == b"failover"
 
     # Replication resumes to the rejoined node. Under the Raft log the term's NOOP is
@@ -1067,7 +1100,7 @@ async def test_rejoin_under_rpc_failures_reports_honestly(cluster_factory, tmp_p
     for _ in range(30):
         await asyncio.sleep(0.05)
         assert cluster.nodes["node-a"].election.role == "replica"
-    assert (await cluster.command("node-a", "SET", "k", "conflict")).startswith(b"-ERR")
+    assert (await cluster.command("node-a", "SET", "k", "conflict")).startswith(REFUSED)
     report = await cluster.staleness("node-c")
     assert report["node-a"]["status"] == "UNREACHABLE"
 
@@ -1080,8 +1113,11 @@ async def test_rejoin_under_rpc_failures_reports_honestly(cluster_factory, tmp_p
     report = await cluster.staleness("node-c")
     # Reachable now, but missing the post-failover write: never IN_SYNC.
     assert report["node-a"]["status"] not in ("IN_SYNC", "UNREACHABLE"), report["node-a"]
-    assert await cluster.command("node-a", "GET", "before") == b"failover", "replayed from its own ledger"
-    assert await cluster.command("node-a", "GET", "k") == b"$-1", "history not synced yet"
+    store_a = cluster.nodes["node-a"].store
+    assert store_a.get(b"before") == b"failover", "replayed from its own ledger"
+    assert store_a.get(b"k") is None, "history not synced yet"
+    # P6: it cannot apply up to the leader's read index, so it serves no stale read.
+    assert (await cluster.command("node-a", "GET", "k")).startswith(b"-TRYAGAIN read not confirmed")
     assert not cluster.in_sync("node-a", "node-c")
 
     cluster.faults.heal()
@@ -1099,7 +1135,7 @@ async def test_partitioned_primary_cannot_resume_after_heal(cluster_factory) -> 
     await _bootstrap(cluster)
     cluster.faults.isolate("node-a")
     await steer_election(cluster, "node-c", followers=["node-b"])  # the majority side
-    assert (await cluster.command("node-a", "SET", "k", "minority")).startswith(b"-ERR")
+    assert (await cluster.command("node-a", "SET", "k", "minority")).startswith(REFUSED)
     assert await leader_write(cluster, "node-c", "SET", "k", "majority", followers=["node-b"]) == b"+OK"
 
     cluster.faults.heal()

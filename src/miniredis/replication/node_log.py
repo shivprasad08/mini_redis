@@ -38,6 +38,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from miniredis import sessions
 from miniredis.ledger import LedgerRecord, unb64
 from miniredis.ledger_log import NOOP
 from miniredis.mutex.protocol import FencingWatermarkError
@@ -45,6 +46,7 @@ from miniredis.replication.raft_log import ORIGIN, Accepted, Entry, LogSafetyErr
 
 logger = logging.getLogger(__name__)
 
+SESSION_OPS = (sessions.SESSION_OP, sessions.REQ_OP)
 KEEP_ENTRIES = 10_000  # applied entries kept in memory to repair followers; older ones need a snapshot
 
 
@@ -89,6 +91,11 @@ class NodeLog:
         self.leader_term: int | None = None  # the term this node leads (set by its LogReplicator)
         self.on_safety_violation: Callable[[str], None] | None = None  # halts the node
         self.halted = ""  # fail-stop (fail_stop.halt): refuse AppendEntries until restart
+        self.after_apply: Callable[[], None] | None = None  # the applied position moved (P6 reads)
+        # P6 stale reads: when this node last had applied everything its leader had
+        # committed, as of a message (AppendEntries or heartbeat) received then.
+        self.caught_up_at: float | None = None
+        self._heard: tuple[Position, float] | None = None  # a leader commit not applied yet, and when
 
     # ── state ────────────────────────────────────────────────────────
 
@@ -201,6 +208,9 @@ class NodeLog:
         self.abandon(OutcomeUnknown(f"a snapshot at {base} replaced the log"))
         self.log.reset(base)
         self.ahead = ORIGIN
+        self._caught_up()
+        if self.after_apply is not None:
+            self.after_apply()
 
     # ── the state machine ────────────────────────────────────────────
 
@@ -223,7 +233,21 @@ class NodeLog:
             if self.ledger is not None and self.ledger.failed is None:
                 self.ledger.append_commit(self.log.commit)
             self.log.compact(KEEP_ENTRIES)
+            self._caught_up()
+            if self.after_apply is not None:
+                self.after_apply()
         return applied
+
+    def heard(self, leader_commit: Position, at: float) -> None:
+        """A message from the current leader (received at *at*, monotonic) carried its
+        commit position: once this node has applied that far it was caught up at *at*."""
+        self._heard = (leader_commit, at)
+        self._caught_up()
+
+    def _caught_up(self) -> None:
+        if self._heard is not None and self.applied >= self._heard[0]:
+            self.caught_up_at = self._heard[1]
+            self._heard = None
 
     def _apply_own(self, entry: Entry) -> None:
         """Apply the leader's own write with its command's apply; the result (or the
@@ -235,7 +259,13 @@ class NodeLog:
             self._record(entry)  # a re-proposed transaction: applied once already
         else:
             try:
-                outcome = fn(entry)
+                if entry.data.op in SESSION_OPS:  # the table decides; fn applies a new request
+                    write: Write = entry.data
+                    outcome = sessions.apply_entry(
+                        self.store, entry.position, write.op, write.key, write.value, lambda: fn(entry)
+                    )
+                else:
+                    outcome = fn(entry)
             except Exception as exc:
                 error = exc
             self._record(entry)
@@ -282,6 +312,8 @@ class NodeLog:
             store.apply_ops(ops)
             if self.txn_manager is not None:
                 self.txn_manager.on_applied(write.key.decode(), ops)
+        elif write.op in SESSION_OPS:
+            sessions.apply_entry(store, entry.position, write.op, write.key, write.value)
         elif write.op not in (NOOP, "TXN"):
             logger.error("Entry %s has an unknown operation %r; skipped", entry.position, write.op)
         self._record(entry)

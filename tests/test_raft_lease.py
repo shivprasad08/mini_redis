@@ -218,7 +218,7 @@ async def test_a_stalled_leader_refuses_the_first_command_after_its_lease_ran_ou
     assert node.election.core.reason == "leader lease expired"
     assert node.write_gate.reason == "node is not primary"
     node.election.read_guard()  # what the dispatcher runs before any command: a no-op now
-    assert await cluster.command(leader, "SET", "k", "v") == b"-ERR node is not primary"
+    assert await cluster.command(leader, "SET", "k", "v") == b"-TRYAGAIN no leader elected yet"
 
 
 async def test_an_asymmetric_cut_does_not_depose_a_leader_the_majority_still_hears(
@@ -244,8 +244,9 @@ async def test_an_asymmetric_cut_does_not_depose_a_leader_the_majority_still_hea
 async def test_a_write_that_finds_the_lease_expired_steps_the_leader_down_at_once(cluster_factory) -> None:  # noqa: F811
     """A write already past the per-command guard waits for the commit lock while the
     leader's lease ends, before its next tick. The write gate's lease check steps it down
-    synchronously: the write is refused as "node is not primary" (never "minority
-    partition") with nothing applied, and leader_write recovers by re-steering."""
+    synchronously: the write is refused as by any node that knows no leader (P6:
+    "-TRYAGAIN no leader elected yet", never "minority partition") with nothing applied,
+    and leader_write recovers by re-steering."""
     cluster = cluster_factory()
     await _bootstrap(cluster)
     node_a = cluster.nodes["node-a"]
@@ -266,11 +267,13 @@ async def test_a_write_that_finds_the_lease_expired_steps_the_leader_down_at_onc
         assert election.role == "primary" and node_a.dispatcher.writes_enabled
     finally:
         write_path.lock.release()
-    assert await pending == NOT_PRIMARY
+    assert await pending == b"-TRYAGAIN no leader elected yet"
     assert election.role == "replica" and not node_a.dispatcher.writes_enabled, "stepped down at once"
     assert election.core.reason == "leader lease expired"
     assert node_a.progress.snapshot().last_applied_sequence == applied_before, "nothing applied"
-    assert await cluster.command("node-a", "GET", "k") == b"$-1"
+    assert node_a.store.get(b"k") is None, "nothing applied"
+    # P6: a deposed node with no leader known serves no read from its own state.
+    assert await cluster.command("node-a", "GET", "k") == b"-TRYAGAIN no leader elected yet"
 
     election._ticker = asyncio.create_task(election._tick_loop())
     cluster.faults.heal()

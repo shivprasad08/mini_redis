@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-30, on `test/never-sent-determinism` (from `main` at 1c078d3).
+Last updated: 2026-12-30, on `feat/p6-reads-redirects-sessions` (from `main` at d0561e0).
 
 ## Phases
 
@@ -14,14 +14,15 @@ Last updated: 2026-12-30, on `test/never-sent-determinism` (from `main` at 1c078
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
 | P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Done (PR #28, merged 2026-12-29) |
-| P6 | Reads and docs: linearizable reads from replicas, redirects, README startup commands (d) | Planned |
+| P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | In progress (plan approved 2026-12-30): Done on the branch (milestones A, B, C committed; final acceptance passed 2026-12-30); awaiting push and PR |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
 | P8 | Not defined yet | — |
 | P9 | Throughput: the commit lock held across the quorum round trip (f) | Planned |
 | P10 | Not defined yet | — |
-| P11 | Client request IDs with server-side deduplication (Raft §8): a write carries a client id and sequence number, the state machine answers a repeat with the first result, so a client can safely retry an outcome-unknown write (today it must not) | Planned (proposed 2026-12-29) |
+| P11 | Client request IDs with server-side deduplication (Raft §8): a write carries a client id and sequence number, the state machine answers a repeat with the first result, so a client can safely retry an outcome-unknown write (today it must not) | Merged into P6 (milestone C, approved 2026-12-30) |
 | P12 | Limits and hardening: parser limits (c, n, o), RA gather (g), FENCED_SET quorum reason (i), fsync off the event loop (k) | Planned |
-| P13–P17 | Not defined yet | — |
+| P13 | Authentication; bind client sessions to authenticated clients (P6 client ids are guessable log positions) | Not planned yet (noted 2026-12-30) |
+| P14–P17 | Not defined yet | — |
 
 Only the scopes above are recorded in the repo (baseline report, test reasons, TODO tags).
 The undefined phases are left blank on purpose rather than guessed.
@@ -168,7 +169,7 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    (divergent committed histories) now halts the node too (fail-stop, nothing truncated;
    it used to log and refuse), approved 2026-12-29. "Not applied" is now rare outside
    tests that block AppendEntries: most failed quorum writes are "outcome unknown"
-   (client-side safe retry needs P11).
+   (client-side safe retry needs P6 milestone C, formerly P11).
    Acceptance on 779891b: item (p) stress 30/30 linearizable (`artifacts/stress/20261229-153951`);
    item (a) stress 29/30 + 1 harness bind error, rerun linearizable (`20261229-155335`,
    `20261229-160749`). Full suite: Windows 1924 passed; containers 3.11 clean, 3.12 one
@@ -273,6 +274,145 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
    mark transactions the node already knows).
+7. P6 on `feat/p6-reads-redirects-sessions` (plan approved 2026-12-30). Decisions: redirects
+   `-LEADER <node-id> <host:port>` and `-TRYAGAIN no leader elected yet` (not MOVED);
+   `REQ <client-id> <seq> <ack> <command...>` with explicit `SESSION OPEN` through the log
+   (an unknown or expired session is always refused, so no seq creates one), MULTI/EXEC
+   out of exactly-once scope; follower GET is a linearizable ReadIndex read by default,
+   stale reads opt-in (`READMODE STALE <max_ms>`); sessions TTL 3600 s, 10,000 sessions,
+   64 cached replies.
+   Milestone A (reads), done:
+   - `election/raft_reads.py`: lease reads (at least one heartbeat interval of lease
+     left, NOOP applied, applied >= commit), ReadIndex (`RaftCore.confirmed_since`: a
+     majority acknowledged a round sent after the read arrived; at most one round out,
+     shared by the reads waiting), follower reads through a `ReadIndex` RPC on the
+     election service (answered from the lease when it holds), stale reads from
+     `NodeLog.caught_up_at` (the leader's commit now travels on heartbeats too).
+     `read_consistency = lease | readindex` (config, flag, example TOML). The dispatcher
+     runs the barrier before GET and EXISTS, after the prepared-transaction lock check.
+   - Wire changes: new replies `-TRYAGAIN no leader elected yet` and
+     `-TRYAGAIN read not confirmed (<reason>)` (GET/EXISTS that used to answer from local
+     state); new admin command `READMODE`. election.proto: `rpc ReadIndex`,
+     `ReadIndexRequest`, `ReadIndexReply`, `LeaderHeartbeatRequest` fields 5-6 (the
+     leader's commit). No golden reply changed (the golden harness has no Raft log).
+   - Tests that asserted a local read on a deposed or partitioned node now assert the
+     store directly plus the TRYAGAIN refusal (`test_raft_lease.py`,
+     `test_leader_recovery.py::test_rejoin_under_rpc_failures_reports_honestly`).
+   - Read simulator (`testing/raft_read_sim.py`, scenarios in `raft_read_scenarios.py`):
+     every read sees every entry committed before it arrived; applies are delayed (as
+     on a node) so a leader's applied can lag its commit. 140 random seeds, 0
+     violations. Mutations caught on 20/20 seeds each: serving before applied reaches
+     the read index for lease, ReadIndex and follower reads (separately); serving before
+     the NOOP (lease and ReadIndex); ReadIndex without its round; lease reads without
+     stickiness (also caught as two valid leases). Without stickiness ReadIndex still
+     serves nothing on the deposed leader.
+   - Chaos, quorum, reads from any node, all nemeses, 120 s: seed 1 linearizable
+     (`artifacts/chaos/20261230-082803-n3-quorum-s1`; 8,449 reads served by all three
+     nodes; image built before the lease answer to ReadIndex was added); seed 2 on the
+     final code linearizable, 22,748 ok / 244 unknown / 1,032 fail
+     (`artifacts/chaos/20261230-083123-n3-quorum-s2`).
+   - Milestone A approved 2026-12-30 (committed 61ec6ee), including ReadIndex on the
+     election service and the lease-answered follower ReadIndex. Required before the
+     final P6 push: the read simulator at 1,000 random seeds (batched); the 30-seed
+     `--reads any` stress shape on the final code (0 violations, 0 inconclusive); item-a
+     and item-p still 0/30. Milestone B: the golden harness runs a real Raft node with
+     its log (leader and follower cases); show the full golden diff before re-recording.
+     PR description must say: GET/EXISTS on a deposed or partitioned node now answers
+     -TRYAGAIN instead of serving possibly stale local data.
+   Milestone B (redirects), approved 2026-12-30 (both extra TRYAGAIN replies, the
+   raft_replies.json golden file, READMODE's integer max_ms):
+   - `miniredis/redirect.py` (`LeaderHint`, installed by `log_wiring` on Raft log nodes
+     only): `-LEADER <node-id> <host:port>`, `-TRYAGAIN no leader elected yet`,
+     `-TRYAGAIN leader not ready yet` (elected, NOOP not applied), `-TRYAGAIN node is
+     shutting down` (set by shutdown when it detaches the write path). Used by every
+     write refusal (`WritePath.not_primary`), FENCED_SET, EXEC, STALENESS and, with
+     `follower_reads = false` (`--no-follower-reads`), GET/EXISTS on a follower. ROLE
+     adds `leader_id`, `leader_address`. Bully/Ring replies unchanged.
+   - Smart client (and the gateway through it) follows `-LEADER` at once, preferring the
+     address it knows for that node id; retries `-TRYAGAIN` after the backoff. CLI follows
+     `-LEADER` (`--no-redirect`, `--node ID=HOST:PORT` for Docker); the sharded REPL moved
+     to `cli_sharded.py` unchanged (module size).
+   - Item (d) fixed: the README demonstration says the CLI follows the redirect; the strict
+     xfail is replaced by `test_d_readme_three_node_demonstration_reaches_the_leader`,
+     which starts the nodes from the README and runs the README's CLI session.
+   - Golden: `tests/test_golden_raft.py` records replies from a real 3-node Raft cluster
+     (leader, follower, follower reads off, leader unreachable for reads, no leader) into
+     `tests/golden/raft_replies.json` (recorded from the approved candidate, identical;
+     reproduced 20/20). `tests/golden/replies.json` unchanged.
+   - Confirmed by tests before commit: a transaction refused by a follower (-LEADER at
+     EXEC) is replayed whole on the leader by the smart client and the gateway, WATCH
+     included (the pipelined block re-takes it there; before P6 a WATCH transaction was
+     not retried after "not primary"); retry helpers retry only pre-apply refusals and
+     surface "outcome unknown" after one send (smart client after a redirect, writes and
+     transactions; `refused_not_leader` for the test helpers); a deposed leader answers
+     -TRYAGAIN no leader elected yet while it knows none (also after the other side
+     elected node-c) and -LEADER node-c once it hears node-c.
+   - Tests that matched `-ERR node is not primary` on Raft nodes now accept the redirects
+     (`refused_not_leader`, `REFUSED` in test_leader_recovery); exact replies asserted in
+     test_raft_history, test_raft_lease, test_node_stop.
+   - Read latency (`scripts/bench_reads.py`, reported only, one event loop, 6,000 reads
+     each, `artifacts/bench/reads-20261230-083442.json`): p50 / p99 lease 0.24 / 1.85 ms,
+     ReadIndex 0.27 / 4.68 ms, follower 1.53 / 5.73 ms, stale 0.36 / 1.81 ms.
+   Milestone C (client sessions), design approved 2026-12-30 with four conditions (binary
+   safety, clock skew, guessable ids noted for P13, FENCED_SET outside REQ):
+   - `miniredis/sessions.py`: the replicated `SessionTable` (on the store, so replay,
+     snapshots, checkpoints and repairs reach it). Encoded in the existing entry fields
+     (no new ledger record version): `op="SESSION"` (value `{"at_ms"}`; the client id is
+     the entry's position `"<term>.<seq>"`) and `op="REQ"` (key = client id, value = JSON
+     with seq, ack, at_ms and the wrapped write, key and value in base64). Applied by
+     `node_log` (leader and followers) and `ledger_replay`; the ledger accepts the two ops
+     in version 2 entries (`ledger_log.LOG_OPS`) and an optional `"sessions"` field on
+     checkpoint and repair records. Expiry uses the log clock (largest at_ms applied).
+   - `WritePath.commit`: a REQ (contextvar set by the REQ command around the wrapped
+     SET/DEL/EXPIRE handler) is checked against the table before the command's own checks
+     (a retried DEL gets its cached `:1`, not `:0`), then proposed as a REQ entry.
+   - Wire: new commands `SESSION OPEN`, `REQ`; new replies `-ERR session expired`,
+     `-ERR request already applied, reply discarded`, `-ERR REQ supports SET, DEL and
+     EXPIRE only` (also FENCED_SET, MULTI), `-ERR sessions require the Raft log`
+     (Bully/Ring), plus argument errors. No existing reply changed.
+     replication.proto: `ClientSession`, `CachedReply`; `SyncSnapshotResponse` fields
+     14-15 and `MerkleBeginResponse` fields 17-18 (`sessions`, `session_clock_ms`).
+   - Smart client (and the gateway through it) opens a session and retries an
+     unknown-outcome SET/DEL/EXPIRE with the same seq; `-ERR session expired` after an
+     unknown outcome raises `UncertainWriteError`; on a first attempt it opens a new
+     session. A cluster that refuses SESSION OPEN gets plain writes (never re-sent on an
+     unknown outcome, as before). Transactions unchanged (out of scope). At most 64 seqs
+     of a session outstanding (newest at most 64 past the oldest unanswered; more writes
+     queue), so the server never evicts a reply the client may retry (tested; the test
+     fails without the window). Session code split into `smart_client_sessions.py`.
+   - Not recording requests answered without an entry (DEL/EXPIRE of a missing key) is
+     correct and documented in `WritePath._session_check`: nothing was applied, and a
+     retry may take effect at any point before the client's final reply.
+   - Approved 2026-12-30: the golden files (`raft_sessions` case, two steps in
+     `raft_no_leader`, `sessions_without_raft_log` in replies.json; no existing reply
+     changed), recorded from the reviewed candidates (reproduced 10/10).
+   - Tests: `tests/test_sessions.py` (table rules; cluster replies; exactly once across a
+     failover with non-UTF-8 and CRLF key and value; a new leader's clock +2 h: retry
+     refused, never applied twice, on every node; eviction; restart, full snapshot and
+     Merkle repair carry the table; smart client and gateway retries, also end to end
+     across a real failover). Session simulator `testing/raft_session_sim.py`
+     (`tests/test_raft_session_sim.py`): 60 random seeds (20 with a 1.5 s TTL) 0
+     violations; the unreplicated-dedup mutation caught on 20/20 seeds in a scripted
+     failover retry (a double apply) and in random runs (tables differ or double apply).
+   - Security: client ids are guessable; sessions must be bound to authenticated
+     clients (P13).
+   - Committed 7448643 (milestone C approved 2026-12-30 with the in-flight cap and the
+     no-op documentation).
+   Final P6 acceptance on 7448643 (2026-12-30):
+   - Read simulator 1,000 seeds lease mode and 1,000 readindex mode: 0 violations
+     (lease 39,089 / ReadIndex 15,437 / follower 238,101 reads; readindex mode 51,981 /
+     123,857). Session simulator 1,000 seeds plus 200 with a 1.5 s TTL: 0 violations
+     (101,403 requests answered, 1,082 unknown outcomes retried, 455 expiries of which
+     82 after an unknown outcome; duplicate entries reaching apply-time dedup do not
+     occur under random faults: covered by the scripted scenario and cluster tests).
+   - Stress, 30 seeds each, image 4bd957cd1b1d: p shape `--reads any` 30/30
+     linearizable, 0 violation, 0 inconclusive, 0 error (`artifacts/stress/20261230-102246`);
+     item-a 30/30, 0 item (a) only (`20261230-103637`); p 30/30 (`20261230-105058`).
+     The stress runner gained `--reads primary|any`.
+   - Containers (single process, coverage, leak check): python:3.11, 3.12, 3.13 each
+     2183 passed, 4 skipped, exit 0; 0 leak-check failures (3.11: one Ring item (r)
+     non-strict xfail did not xpass).
+   - Gate: lint ok; 2183 passed, 4 skipped, 10 xfailed, 2 xpassed.
 
 ## Ledger fsync off the event loop: behaviour
 

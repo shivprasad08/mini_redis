@@ -67,13 +67,6 @@ async def test_writes_continue_after_primary_failover(cluster) -> None:
     )
 
 
-async def test_stale_cached_primary_is_rediscovered(cluster) -> None:
-    client = SmartClient(_addresses(cluster))
-    client.primary = f"127.0.0.1:{cluster.tcp['node-b']}"  # replica: answers "not primary"
-    await client.set("k", "v")
-    assert client.primary == f"127.0.0.1:{cluster.tcp['node-a']}" and client.rediscoveries == 1
-
-
 async def test_unreachable_nodes_are_skipped(cluster) -> None:
     dead = f"127.0.0.1:{_free_ports(1)[0]}"
     client = SmartClient([dead] + _addresses(cluster), timeout=0.5)
@@ -125,6 +118,9 @@ class FlakyPrimary:
             await writer.drain()
         elif name == "MEMBERS":  # membership discovery (gossip feature), not a read
             writer.write(b"-ERR membership is not enabled on this node\r\n")
+            await writer.drain()
+        elif name == "SESSION":  # no Raft log (Bully, Ring): plain writes, never re-sent
+            writer.write(b"-ERR sessions require the Raft log\r\n")
             await writer.drain()
         elif name == "SET":
             self.writes += 1
@@ -180,12 +176,19 @@ async def test_learned_members_are_dropped_after_they_leave() -> None:
 
 
 class OutcomeUnknownPrimary:
-    """A primary whose writes and EXEC answer the Raft log's outcome-unknown reply."""
+    """A primary whose writes and EXEC answer the Raft log's outcome-unknown reply.
+    Without *sessions* it refuses SESSION OPEN (no Raft log: the client sends plain
+    writes); with them it opens session 7.1 and answers each REQ from *req_replies*
+    (the outcome-unknown reply once they run out), recording every REQ's arguments."""
 
     REPLY = b"-ERR write outcome unknown (not committed within 2s)\r\n"
 
-    def __init__(self) -> None:
+    def __init__(self, sessions: bool = False, req_replies: list[bytes] | None = None) -> None:
         self.sent: list[str] = []
+        self.sessions = sessions
+        self.req_replies = list(req_replies or [])
+        self.reqs: list[list[bytes]] = []
+        self.opened = 0
 
     async def handle(self, reader, writer) -> None:
         parser = CommandParser()
@@ -202,6 +205,14 @@ class OutcomeUnknownPrimary:
                         writer.write(b"$%d\r\n%s\r\n" % (len(body), body))
                     elif name == "MEMBERS":
                         writer.write(b"-ERR membership is not enabled on this node\r\n")
+                    elif name == "SESSION" and not self.sessions:
+                        writer.write(b"-ERR sessions require the Raft log\r\n")
+                    elif name == "SESSION":
+                        self.opened += 1
+                        writer.write(b"$%d\r\n7.%d\r\n" % (len(b"7.%d" % self.opened), self.opened))
+                    elif name == "REQ":
+                        self.reqs.append(command.args)
+                        writer.write(self.req_replies.pop(0) if self.req_replies else self.REPLY)
                     elif name == "MULTI":
                         writer.write(b"+OK\r\n")
                     elif name in ("SET", "DEL") and "MULTI" in self.sent[-3:]:
@@ -214,8 +225,9 @@ class OutcomeUnknownPrimary:
 
 
 async def test_an_outcome_unknown_reply_is_surfaced_and_never_resent() -> None:
-    """P5: "-ERR write outcome unknown" means the entry may still be committed: the
-    client raises UncertainWriteError after one send, for writes and transactions."""
+    """P5: "-ERR write outcome unknown" means the entry may still be committed: without
+    sessions (a cluster that refuses SESSION OPEN) the client raises UncertainWriteError
+    after one send, for writes and transactions."""
     primary = OutcomeUnknownPrimary()
     server = await asyncio.start_server(primary.handle, "127.0.0.1", 0)
     address = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
@@ -233,3 +245,111 @@ async def test_an_outcome_unknown_reply_is_surfaced_and_never_resent() -> None:
     finally:
         server.close()
         await server.wait_closed()
+
+
+async def test_a_leader_redirect_is_followed_at_once(cluster) -> None:
+    """P6: a write sent to a follower is answered -LEADER; the client sends it to the
+    leader without a backoff or a rediscovery."""
+    client = SmartClient(_addresses(cluster), max_attempts=2, backoff=5.0)
+    client.primary = f"127.0.0.1:{cluster.tcp['node-b']}"  # a stale belief: node-b is a follower
+    started = asyncio.get_running_loop().time()
+    await client.set("k", "v")
+    assert asyncio.get_running_loop().time() - started < 2.0, "no backoff before following"
+    assert client.redirects == 1 and client.rediscoveries == 0
+    assert client.primary == f"127.0.0.1:{cluster.tcp['node-a']}"
+    assert await client.get("k") == b"v"
+
+
+async def test_a_redirect_uses_the_address_this_client_knows_for_that_node(monkeypatch) -> None:
+    """The redirect carries the cluster-internal address (e.g. a container name); the
+    client prefers the one it reaches that node id at (learned from ROLE)."""
+    from miniredis.protocol import ErrorReply
+
+    client = SmartClient(["127.0.0.1:7001", "127.0.0.1:7002"], max_attempts=3, backoff=0.01, sessions=False)
+    client.addresses["node-a"] = "127.0.0.1:7001"
+    client.primary = "127.0.0.1:7002"
+    sent: list[str] = []
+
+    async def call(address: str, *args: bytes):
+        sent.append(address)
+        if address == "127.0.0.1:7002":
+            return ErrorReply("LEADER node-a node-a:6380")
+        return "OK"
+
+    monkeypatch.setattr(client, "_call", call)
+    await client.set("k", "v")
+    assert sent == ["127.0.0.1:7002", "127.0.0.1:7001"] and client.primary == "127.0.0.1:7001"
+
+
+async def test_tryagain_is_retried_after_the_backoff(monkeypatch) -> None:
+    """-TRYAGAIN (no leader yet, leader not ready, read not confirmed): nothing was applied
+    or read, so reads and writes are retried."""
+    from miniredis.protocol import ErrorReply
+
+    client = SmartClient(["127.0.0.1:7001"], max_attempts=4, backoff=0.01, sessions=False)
+    client.primary = "127.0.0.1:7001"
+    replies = [
+        ErrorReply("TRYAGAIN no leader elected yet"),
+        ErrorReply("TRYAGAIN leader not ready yet"),
+        "OK",
+    ]
+
+    async def call(address: str, *args: bytes):
+        return replies.pop(0)
+
+    async def discover() -> str:
+        return "127.0.0.1:7001"
+
+    monkeypatch.setattr(client, "_call", call)
+    monkeypatch.setattr(client, "discover", discover)
+    await client.set("k", "v")
+    assert replies == []
+    replies.extend([ErrorReply("TRYAGAIN read not confirmed (no majority answered in time)"), b"v"])
+    assert await client.get("k") == b"v"
+
+
+@pytest.mark.parametrize("watch", [(), ("w",)], ids=["plain", "with_watch"])
+async def test_a_transaction_refused_by_a_follower_is_replayed_whole_on_the_leader(cluster, watch) -> None:
+    """P6: EXEC on a follower answers -LEADER before any 2PC round (nothing applied); the
+    client sends the whole block (WATCH, MULTI, ops, EXEC) to the leader."""
+    client = SmartClient(_addresses(cluster), max_attempts=2, backoff=5.0)
+    client.primary = f"127.0.0.1:{cluster.tcp['node-b']}"
+    result = await client.transaction([("SET", "a", "1"), ("DEL", "b")], watch=watch)
+    assert result == {"committed": True, "results": ["OK", 0]}
+    assert client.redirects == 1 and client.primary == f"127.0.0.1:{cluster.tcp['node-a']}"
+    assert await client.get("a") == b"1"
+
+
+async def test_an_unknown_outcome_after_a_redirect_is_surfaced_not_retried(monkeypatch) -> None:
+    """Without sessions only pre-apply refusals (-LEADER, -TRYAGAIN, "not primary") are
+    retried. A write the leader answers "outcome unknown" may still be committed: raised
+    after one send to the leader, for single commands and transactions (with sessions,
+    see test_sessions.py: a single write is re-sent with its request id)."""
+    from miniredis.protocol import ErrorReply
+
+    follower, leader = "127.0.0.1:7002", "127.0.0.1:7001"
+    client = SmartClient([leader, follower], max_attempts=5, backoff=0.01, sessions=False)
+    client.addresses["node-a"] = leader
+    unknown = ErrorReply("ERR write outcome unknown (not committed within 2s)")
+    sent: list[str] = []
+
+    async def call(address: str, *args: bytes):
+        sent.append(address)
+        return ErrorReply("LEADER node-a node-a:6380") if address == follower else unknown
+
+    async def call_many(address: str, commands: list[list[bytes]]):
+        sent.append(address)
+        last = ErrorReply("LEADER node-a node-a:6380") if address == follower else unknown
+        return ["OK"] + ["QUEUED"] * (len(commands) - 2) + [last]
+
+    monkeypatch.setattr(client, "_call", call)
+    monkeypatch.setattr(client, "_call_many", call_many)
+    for write in (lambda: client.set("k", "v"), lambda: client.delete("k")):
+        client.primary, sent[:] = follower, []
+        with pytest.raises(UncertainWriteError, match="write outcome unknown"):
+            await write()
+        assert sent == [follower, leader], "followed once, never re-sent after the unknown outcome"
+    client.primary, sent[:] = follower, []
+    with pytest.raises(UncertainWriteError, match="write outcome unknown"):
+        await client.transaction([("SET", "a", "1")])
+    assert sent == [follower, leader]

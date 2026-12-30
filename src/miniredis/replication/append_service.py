@@ -26,6 +26,7 @@ Mixed into ``ReplicaServicer``; uses its clock, link guard, role and term hooks.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 import grpc
@@ -149,6 +150,8 @@ class AppendEntriesService:
         try:
             result, record = node_log.accept(prev, entries, (request.commit_term, request.commit_seq))
             applied = node_log.apply_committed()
+            if result.success:  # P6 stale reads: caught up once the leader's commit is applied
+                node_log.heard((request.commit_term, request.commit_seq), time.monotonic())
         except LogSafetyError:
             logger.exception("Node %s refusing AppendEntries from %s", self._node_id, request.leader_id)
             return await self._append_reply(False, hint=node_log.commit)

@@ -31,6 +31,8 @@ Supported commands
 * ``TXSTATUS [txid]``          → bulk string (JSON transaction metrics / one transaction's state per node)
 * ``MERKLE``                   → bulk string (JSON: Merkle root, bucket count, last repair)
 * ``REPAIR``                   → bulk string (JSON repair statistics); replicas only
+* ``SESSION OPEN``             → bulk string client id (P6 client sessions, Raft log only)
+* ``REQ id seq ack SET|DEL|EXPIRE ...`` → the wrapped command's reply, applied at most once
 * ``DEBUG CORRUPT key value`` / ``DEBUG DROP key`` → change only the local store (no replication,
   no ledger record); only with ``--enable-debug-commands`` (demo of anti-entropy repair)
 
@@ -70,6 +72,10 @@ from miniredis.write_path import WriteIntent, WritePath
 
 logger = logging.getLogger(__name__)
 
+# P6: the data reads that wait for the read barrier (linearizable unless READMODE STALE);
+# their arguments are keys.
+READ_BARRIER_COMMANDS = frozenset({"GET", "EXISTS"})
+
 
 def pubsub_message_framer(channel: str, message: bytes) -> bytes:
     """Builds the RESP array for a published message.
@@ -101,6 +107,8 @@ class Dispatcher:
         self._store = store
         self._pubsub = pubsub
         self._write_path = WritePath(replicator, writes_enabled, write_gate, progress)
+        if clock is not None:
+            self._write_path.wall_clock = clock  # client session entries' at_ms (P6)
         self._clock = clock
         self._lock_manager = lock_manager
         self._snapshot_manager = None  # SnapshotManager | None (M17)
@@ -113,6 +121,8 @@ class Dispatcher:
         self._debug_commands = False
         self._sessions: dict[object, TxnSession] = {}
         self._disabled: frozenset[str] = frozenset()  # see miniredis.lab_mode
+        self._reads: Any = None  # RaftReads | None (P6): the barrier before a linearizable read
+        self._stale: dict[object, float] = {}  # P6 READMODE STALE: connection -> bound in ms
         self.halted: str | None = None  # fail-stop: the error for every command (miniredis.fail_stop)
 
     def set_replicator(self, replicator: Replicator | None) -> None:
@@ -222,6 +232,24 @@ class Dispatcher:
         """Called before every command (Raft: a leader whose lease ended steps down first)."""
         self._read_guard = guard
 
+    def set_reads(self, reads) -> None:
+        """P6: GET and EXISTS wait for ``reads.barrier`` (linearizable reads)."""
+        self._reads = reads
+
+    @property
+    def reads(self):  # RaftReads | None
+        return self._reads
+
+    def read_mode(self, writer: object) -> float | None:
+        """This connection's stale-read bound in ms; None: linearizable (the default)."""
+        return self._stale.get(writer)
+
+    def set_read_mode(self, writer: object, stale_max_ms: float | None) -> None:
+        if stale_max_ms is None:
+            self._stale.pop(writer, None)
+        else:
+            self._stale[writer] = stale_max_ms
+
     def set_status_provider(self, provider) -> None:
         """M24: callable returning this node's role/epoch/progress for ROLE."""
         self._status_provider = provider
@@ -313,6 +341,12 @@ class Dispatcher:
             return encode_error(DISABLED_ERROR)
         if not spec.accepts(len(command.args)):
             return encode_error(f"ERR wrong number of arguments for '{command.name}' command")
+        # A read of a key a prepared transaction locks returns only that error: no data,
+        # so it needs no barrier (and a participant answers it during an election too).
+        if self._reads is not None and spec.name in READ_BARRIER_COMMANDS and not self.locked(*command.args):
+            refusal = await self._reads.barrier(self._stale.get(writer))
+            if refusal is not None:
+                return encode_error(refusal)
 
         res = spec.handler(self, command, writer)
         if asyncio.iscoroutine(res):
@@ -323,3 +357,4 @@ class Dispatcher:
         """Clean up state associated with a disconnected client."""
         self._pubsub.unsubscribe_all(writer)
         self._sessions.pop(writer, None)
+        self._stale.pop(writer, None)

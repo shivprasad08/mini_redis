@@ -296,6 +296,15 @@ class RaftCore:
         elif len(times) >= need:
             self.lease_deadline = max(self.lease_deadline, times[need - 1] + self.timings.lease_s)
 
+    def confirmed_since(self, since: float) -> bool:
+        """ReadIndex (dissertation §6.4): a majority, counting this leader, acknowledged
+        a heartbeat round of this term sent at or after *since*, so no newer leader
+        existed at *since* and the commit index read then was the latest."""
+        if self.role != LEADER:
+            return False
+        need = majority_of(self.voters) - (1 if self.is_voter() else 0)
+        return sum(1 for p, t in self._acks.items() if p in self.voters and t >= since) >= need
+
     # ── terms ────────────────────────────────────────────────────────
 
     def observe_term(self, term: int, now: float) -> bool:

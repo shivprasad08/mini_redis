@@ -15,6 +15,7 @@ A distributed key-value store built from scratch in Python using `asyncio`, raw 
 - **Pub/Sub Engine**: Channel-based async message broadcasting (`SUBSCRIBE`, `PUBLISH`).
 - **Raft Log Replication**: Every write is an entry in a replicated log, sent with AppendEntries over per-peer FIFO links (consistency check and log repair; an entry commits once a majority of the current term holds it durably). **Quorum** mode (the default) replies `+OK` once the entry is committed and on disk; **async** mode replies after the leader's own durable append. A write that may still commit answers `-ERR write outcome unknown (...)`.
 - **Raft Leader Election**: Pre-vote, a persisted term and vote, voting on the last log entry, and **leader leases**; terms fence stale leaders, and a restarted old leader rejoins as a follower. **Bully** and **Chang–Roberts Ring** remain as lab-only comparison modes on the old replication path.
+- **Linearizable Reads**: In quorum mode `GET` and `EXISTS` see every write acknowledged before them, on the leader (lease fast path or ReadIndex) and on followers (a read index from the leader); `READMODE STALE <max_ms>` opts a connection into bounded-staleness local reads.
 - **Heartbeat & Failure Detection**: Raft leader heartbeats and randomized election timeouts; Bully and Ring use gRPC health checks with configurable failure thresholds.
 - **Split-Brain Protection**: A leader accepts writes only while its lease holds (a majority acknowledged its recent heartbeats), so a minority side refuses writes; Bully and Ring use majority monitoring and write-admission gates.
 - **Lamport Clocks & Clock Sync**: Logical timestamps on every gRPC message; Cristian clock synchronization for TTL deadlines.
@@ -25,7 +26,7 @@ A distributed key-value store built from scratch in Python using `asyncio`, raw 
 - **Gossip Membership & Dynamic Join/Leave**: SWIM gossip (ALIVE/SUSPECT/DEAD/LEFT); a versioned voter configuration changed one node at a time; `MEMBERS`, `LEAVE`, `LEAVE <node-id>`.
 - **Atomic Multi-Key Transactions (2PC)**: `MULTI`/`EXEC`/`WATCH` over two-phase commit with cooperative termination after a coordinator crash; `TXSTATUS`.
 - **Merkle-Tree Anti-Entropy Repair**: A re-sync compares hash trees and transfers only differing buckets, with full-snapshot fallback; `MERKLE`, `REPAIR`. Under Raft the log keeps followers in sync, so a re-sync (and `REPAIR`) runs only when the leader requests one.
-- **Smart Client, HTTP Gateway & Dashboard**: Primary discovery and safe retries; REST endpoints and a live control-center dashboard.
+- **Smart Client, HTTP Gateway & Dashboard**: Primary discovery, leader redirects (`-LEADER <node-id> <host:port>`, also followed by the CLI) and safe retries; client sessions (`SESSION OPEN`, `REQ`) make retried writes exactly-once on the Raft log; REST endpoints and a live control-center dashboard.
 - **Consistent Hashing Sharding**: Client-side key routing across multiple primary nodes with 150 virtual nodes per physical node.
 - **Docker Compose Cluster** and **AWS (Terraform) deployment**.
 
@@ -110,10 +111,13 @@ Open the dashboard at http://127.0.0.1:8080/ — it shows the current primary, t
 
 ### 2. Connect CLI Client from Host Machine
 
-Connect the CLI client to the current primary (the dashboard's ★ PRIMARY card, or `ROLE` on any node; on a fresh cluster usually `node-a` on `6380`):
+Connect the CLI client to any node. A follower answers a write with
+`-LEADER <node-id> <host:port>` and the CLI follows it to the leader; inside Docker that
+address is the container's (`node-b:6380`), so tell the CLI where each node is reachable
+from the host:
 
 ```bash
-python -m miniredis.cli_client --port 6380
+python -m miniredis.cli_client --port 6380 --node node-a=127.0.0.1:6380 --node node-b=127.0.0.1:6381 --node node-c=127.0.0.1:6382
 ```
 
 ```text
@@ -155,7 +159,7 @@ Stop the service that is currently primary (here `node-a`):
 #### Step D: Verify Data and Rejoin
 
 ```bash
-python -m miniredis.cli_client --port 6382     # node-c (6381 if node-b won; ROLE tells you)
+python -m miniredis.cli_client --port 6382 --node node-b=127.0.0.1:6381 --node node-c=127.0.0.1:6382
 docker compose start node-a                     # rejoins as a replica of the new leader and catches up
 ```
 
@@ -337,7 +341,7 @@ python -m miniredis.testing.linearizability_report artifacts/chaos/<run>/history
 - **Stress mode** (`python -m miniredis.testing.chaos.stress --runs 30`): repeats one fault shape, link
   latency and then the primary paused or isolated, with consecutive seeds on up to 8 clusters at once,
   and counts the violations. It is the before/after check for election changes: run the same command on
-  both commits. A violation caused only by a refused quorum write (item (a)) is counted separately.
+  both commits. `--reads any` sends GETs to every node (P6 linearizable reads). A violation caused only by a refused quorum write (item (a)) is counted separately.
   Writes `artifacts/stress/<time>/stress.md`; exits 0 when no run is a violation, inconclusive or failed.
 - **Checker** (`miniredis.testing.linearizability`): WGL search with memoization over a per-key
   register; unknown results (timeouts) may take effect later or never; a key that exhausts its
@@ -346,6 +350,131 @@ python -m miniredis.testing.linearizability_report artifacts/chaos/<run>/history
   against a model with TTLs, ledger replay (also after a torn final record).
 - **Known items** (`tests/known_items`): one deterministic test per suspected defect, a confirmed
   one as `xfail(strict=True)`. Results: [docs/chaos/baseline_report.md](docs/chaos/baseline_report.md).
+
+---
+
+## P6 — Linearizable Reads, Leader Redirects and Client Sessions
+
+**Linearizable reads in quorum mode only.** In `async` mode the leader applies a write when
+it appends it, before a majority holds it, so a read there (on the leader or a follower) can
+see a write that is never committed. Use `quorum` mode (the default) when reads must be
+linearizable.
+
+In quorum mode `GET` and `EXISTS` (Raft dissertation §6.4) are served only from a state that
+includes every write acknowledged before the read arrived:
+
+- **Lease read** (the leader's fast path): the leader serves at once while its lease has at
+  least one heartbeat interval left, its term's NOOP is applied and it has applied its whole
+  commit. Safe because no voter grants a vote within the election timeout of acknowledging
+  the leader (stickiness) and the lease is shorter than that by a drift margin.
+- **ReadIndex** (the leader): it records its commit position, waits until a majority
+  acknowledges a heartbeat round sent after the read arrived (reads waiting together share a
+  round), then until it has applied that far. It never serves before its term's NOOP is applied.
+  `read_consistency = "readindex"` (`--read-consistency readindex`) turns the lease fast path
+  off, so reads do not depend on bounded clock drift.
+- **Follower read**: the follower asks the leader for a read index (the `ReadIndex` RPC; the
+  leader answers from its lease when it holds, otherwise runs a round) and serves once it has
+  applied that far.
+- **Stale read** (opt-in, per connection): `READMODE STALE <max_ms>` serves `GET`/`EXISTS`
+  from the node's own state if it had applied everything its leader had committed, as of a
+  message from the leader received at most `max_ms` ago; otherwise
+  `-ERR stale read bound exceeded (staleness <n> ms > <max_ms> ms)`. The true staleness is
+  that bound plus the message's one-way delay. `READMODE` alone reports the mode and the
+  node's current staleness as JSON; `READMODE LINEARIZABLE` switches back.
+
+A read that cannot be confirmed in 2 s, or arrives while no leader is known, is refused with
+nothing read: `-TRYAGAIN read not confirmed (<reason>)` or `-TRYAGAIN no leader elected yet`;
+the client may retry it. A key locked by a prepared transaction is refused as before
+(`-ERR key '<key>' is locked by transaction <txid> ...`), without waiting for the read barrier.
+
+Checked by the read simulator (`python -m miniredis.testing.raft_read_sim --runs 200`: every
+read sees every entry committed before it arrived, with applies delayed as on a real node),
+by scripted scenarios (a deposed leader's lease, a new leader that has not learned the last
+commit) and by mutation tests that each break one rule and must be caught: serving before
+applied reaches the read index (lease, ReadIndex and follower reads), serving before the
+NOOP, ReadIndex without its round, and lease reads without stickiness
+(`tests/test_raft_read_sim.py`). Latency per read path (`python scripts/bench_reads.py`,
+three in-process nodes and the client on one event loop, Windows 11, Python 3.11, 6,000
+reads each, `artifacts/bench/reads-20261230-083442.json`; compare the paths, not the absolute
+numbers):
+
+| Path | p50 | p99 | mean |
+|---|---|---|---|
+| Lease read (leader) | 0.24 ms | 1.85 ms | 0.35 ms |
+| ReadIndex (leader, `readindex`) | 0.27 ms | 4.68 ms | 0.50 ms |
+| Follower read | 1.53 ms | 5.73 ms | 1.78 ms |
+| Stale read (`READMODE STALE`) | 0.36 ms | 1.81 ms | 0.42 ms |
+
+
+### Leader redirects
+
+A Raft node that is not the ready leader answers a command only the leader serves (writes,
+`MULTI`/`EXEC`, `FENCED_SET`, `STALENESS`; `GET`/`EXISTS` too with `--no-follower-reads`) with
+a redirect instead of `-ERR node is not primary`. Nothing was applied in any of these cases:
+
+| Reply | Meaning |
+|---|---|
+| `-LEADER <node-id> <host:port>` | Send the command to that leader (its client address) |
+| `-TRYAGAIN no leader elected yet` | No leader known (election running, or this node is cut off): retry later |
+| `-TRYAGAIN leader not ready yet` | This node was just elected; its term's NOOP is not applied yet: retry shortly |
+| `-TRYAGAIN node is shutting down` | This leader is stopping: retry, a new leader follows |
+
+`ROLE` reports `leader_id` and `leader_address`. The smart client and the HTTP gateway follow
+`-LEADER` at once (at the address they already use for that node id, if they know one) and
+retry `-TRYAGAIN` after a backoff. The CLI follows `-LEADER` and stays connected to the leader;
+`--no-redirect` shows the raw reply, and `--node <node-id>=<host:port>` says where a node is
+reachable from the client (inside Docker the redirect carries the container's address).
+Bully and Ring (lab modes) keep `-ERR node is not primary`.
+
+### Client sessions (exactly-once writes)
+
+A write whose outcome the client does not know (no reply, or `-ERR write outcome unknown`) may
+still be committed, so re-sending it as a plain write could apply it twice. With a session
+(Raft dissertation §6.3) the client retries it with the same request id and the cluster applies
+it at most once:
+
+```text
+SESSION OPEN                         -> "<term>.<seq>"   the client id: its log entry's position
+REQ <client-id> <seq> <ack> SET k v  -> the reply of SET k v
+```
+
+`SESSION OPEN` goes through the log, so every node knows the session. Each `REQ` is one log entry
+carrying the client id, `seq`, `ack` (every reply up to it was received) and the wrapped `SET`,
+`DEL` or `EXPIRE` (key and value in base64: any bytes). Every node applies it to the same session
+table: a new `seq` applies the write and caches its reply; a `seq` already applied returns the
+cached reply, byte for byte, and applies nothing. The table is replicated state: it survives
+failover and restart, and snapshots, checkpoints and Merkle repairs carry it.
+
+| Reply | Meaning |
+|---|---|
+| `-ERR session expired` | Unknown or expired session: nothing applied. A session never opens implicitly |
+| `-ERR request already applied, reply discarded` | `seq` at or below the acknowledged one, or its reply was evicted |
+| `-ERR REQ supports SET, DEL and EXPIRE only` | Anything else inside `REQ` (`GET`, `MULTI`, `FENCED_SET`, ...) |
+| `-ERR sessions require the Raft log` | Bully and Ring (lab modes) have no sessions |
+
+Limits: a session expires after 1 hour without requests, at most 10,000 sessions (opening one
+more evicts the least recently active) and 64 cached replies per session. Expiry uses the log's
+own clock (the largest leader timestamp applied), so every node expires the same sessions at the
+same entry; a leader whose clock runs ahead can expire sessions early, which only refuses later
+requests. The smart client and the HTTP gateway open a session first and retry an
+unknown-outcome `SET`/`DEL`/`EXPIRE` with its `seq`; `-ERR session expired` after an unknown
+outcome is raised as `UncertainWriteError` (the old session cannot tell whether the write was
+applied). They keep at most 64 `seq`s of a session outstanding (a newer write queues), so the
+server never evicts a reply they may still retry. A request answered without a log entry (`DEL`
+or `EXPIRE` of a missing key: `:0`) is not recorded: nothing was applied, and a retry may take
+effect at any point before the client's final reply, which is still linearizable. Out of scope for now: `MULTI`/`EXEC` (an unknown transaction outcome is still raised,
+not retried) and `FENCED_SET` (a lab-mode lock write, retried by its lock holder with a new token).
+
+**Security note:** client ids are log positions, so they are guessable. Until sessions are
+bound to authenticated clients (P13), a client that guesses another's id and `seq` can read that
+request's cached reply or exhaust its session.
+
+Checked by the session simulator (`python -m miniredis.testing.raft_session_sim --runs 200`:
+clients retry unknown outcomes across faults and failovers; no node applies a request twice and a
+duplicate gets its first reply), a scripted failover retry, and the mutation that keeps the
+dedup table only on the leader (caught as a double apply), plus cluster tests
+(`tests/test_sessions.py`): exactly once across a failover with non-UTF-8 and CRLF bytes, a
+leader clock 2 h ahead, eviction, restart, snapshot and Merkle repair.
 
 ---
 
@@ -595,10 +724,12 @@ Expected results:
 
 Open three PowerShell terminals in the repository root.
 
-> **Which node leads (item d).** node-b and node-c know each other and are a majority, so
-> if node-a starts more than about a second after them they elect one of themselves (Raft:
-> whichever times out first). Start Terminal 3 first, or run `ROLE` on any node and point
-> the CLI below at the primary it names.
+> **Which node leads.** node-b and node-c know each other and are a majority, so if
+> node-a starts more than about a second after them they elect one of themselves (Raft:
+> whichever times out first). That is fine: the CLI below talks to node-a, which answers
+> a write with `-LEADER <node-id> <host:port>`, and the CLI follows it to the leader
+> (`--no-redirect` shows the raw reply). `ROLE` on any node names the leader
+> (`leader_id`, `leader_address`).
 
 **Terminal 1 — Replica B (start before primary):**
 ```powershell
@@ -624,6 +755,7 @@ python -m miniredis.cli_client --port 6380
 
 ```text
 mini-redis> SET k1 v1
+-> redirected to leader node-b at 127.0.0.1:6381
 OK
 mini-redis> SET k2 v2
 OK
@@ -635,20 +767,24 @@ mini-redis> STALENESS
 **Expected output (all nodes synchronised):**
 ```json
 {
-  "primary_node_id": "node-a",
+  "primary_node_id": "node-b",
   "primary_epoch": ...,
-  "primary_last_applied_sequence": 3,
+  "primary_last_applied_sequence": 4,
   "nodes": [
-    { "node_id": "node-a", "status": "LOCAL_PRIMARY", "lag": 0 },
-    { "node_id": "node-b", "status": "IN_SYNC", "lag": 0 },
+    { "node_id": "node-b", "status": "LOCAL_PRIMARY", "lag": 0 },
+    { "node_id": "node-a", "status": "IN_SYNC", "lag": 0 },
     { "node_id": "node-c", "status": "IN_SYNC", "lag": 0 }
   ]
 }
 ```
 
+(The leader's log entries of its term: its NOOP, then the three writes. Here node-b won;
+if node-c won, read node-b for node-c below.)
+
 #### 3. Simulate Replica Isolation
 
-Stop Replica C (Ctrl+C in Terminal 2). Perform more writes:
+Stop Replica C (Ctrl+C in Terminal 2; if node-c is the leader, stop node-b in Terminal 1
+instead). Perform more writes:
 
 ```text
 mini-redis> SET k4 v4
@@ -661,17 +797,17 @@ mini-redis> STALENESS
 **Expected output:**
 ```json
 {
-  "primary_node_id": "node-a",
-  "primary_last_applied_sequence": 5,
+  "primary_node_id": "node-b",
+  "primary_last_applied_sequence": 6,
   "nodes": [
-    { "node_id": "node-a", "status": "LOCAL_PRIMARY", "lag": 0 },
-    { "node_id": "node-b", "status": "IN_SYNC", "lag": 0 },
+    { "node_id": "node-b", "status": "LOCAL_PRIMARY", "lag": 0 },
+    { "node_id": "node-a", "status": "IN_SYNC", "lag": 0 },
     { "node_id": "127.0.0.1:7382", "status": "UNREACHABLE", "message": "GetProgress RPC failed or timed out" }
   ]
 }
 ```
 
-Replica C is `UNREACHABLE` — it does not prevent the report from being generated for node-b.
+Replica C is `UNREACHABLE` — it does not prevent the report from being generated for node-a.
 
 #### 4. Restart Replica C and Heal
 
@@ -687,8 +823,8 @@ If node-c restarted cleanly and missed sequences were not replicated (gap):
 ```json
 {
   "nodes": [
-    { "node_id": "node-a", "status": "LOCAL_PRIMARY" },
-    { "node_id": "node-b", "status": "IN_SYNC", "lag": 0 },
+    { "node_id": "node-b", "status": "LOCAL_PRIMARY" },
+    { "node_id": "node-a", "status": "IN_SYNC", "lag": 0 },
     { "node_id": "node-c", "status": "LAGGING", "lag": 2 }
   ]
 }

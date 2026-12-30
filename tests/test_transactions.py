@@ -21,10 +21,10 @@ import pytest
 
 from miniredis.node import NodeConfig
 from tests.test_leader_recovery import (
-    NOT_PRIMARY,
     RESTEER_LIMIT,
     _wait_until_or_dump,
     election_bound,
+    refused_not_leader,
     resteer,
     steer_election,
     wait_for_or_dump,
@@ -119,7 +119,7 @@ class TxnCluster(MemberCluster):
         for _ in range(RESTEER_LIMIT + 1):
             async with self.session(node_id) as s:
                 reply = await s.transaction(ops)
-            if not (isinstance(reply, RespError) and reply == NOT_PRIMARY.decode()[1:]):
+            if not (isinstance(reply, RespError) and refused_not_leader(b"-" + reply.encode())):
                 return reply
             await resteer(self, node_id, "EXEC refused: not primary")
         raise AssertionError(f"{node_id} still refuses EXEC as not primary after re-steering")
@@ -450,7 +450,9 @@ async def test_multi_command_errors(tcluster) -> None:
     assert await cluster.get("node-a", "k") is None
     async with cluster.session("node-b") as s:  # replicas refuse EXEC like any write
         reply = await s.transaction([("SET", "k", "v")])
-    assert isinstance(reply, RespError) and ("refusing writes" in reply or "not primary" in reply)
+    assert isinstance(reply, RespError) and (
+        "refusing writes" in reply or "not primary" in reply or reply.startswith("LEADER ")  # P6 redirect
+    )
 
 
 # ── smart client and gateway ─────────────────────────────────────────
