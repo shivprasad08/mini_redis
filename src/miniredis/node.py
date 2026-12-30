@@ -46,6 +46,7 @@ from miniredis.election.ring import RingElection
 from miniredis.health.heartbeat import FailureDetector, HealthServicer
 from miniredis.health.proto import health_pb2_grpc
 from miniredis.ledger import WriteLedger
+from miniredis.ledger_segments import make_ledger
 from miniredis.links import LinkGuard, LinkManager
 from miniredis.logical_clock import LamportClock, set_lamport_event_logging
 from miniredis.membership.config import ConfigMember, VoterConfig, load_config
@@ -56,7 +57,7 @@ from miniredis.mutex import CentralizedLockManager, MutexServicer, RicartAgrawal
 from miniredis.mutex.proto import mutex_pb2_grpc
 from miniredis.pubsub import PubSub
 from miniredis.replication.adoption import Leadership
-from miniredis.replication.log_wiring import attach_node_log, guarded_repair, recover
+from miniredis.replication.log_wiring import attach_node_log, guarded_repair, open_ledger, recover
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2_grpc
 from miniredis.replication.replica_servicer import ReplicaServicer
@@ -111,11 +112,7 @@ class MiniRedisNode:
         self.store = Store(clock=self.physical_clock.corrected_time_seconds)
         self.lamport_clock = LamportClock()
         self.progress = ReplicationProgress(node_id=self.node_id, role="replica", epoch=0)
-        self.ledger: WriteLedger | None = (
-            WriteLedger(config.data_dir, config.fsync_policy, config.fsync_interval_ms)
-            if config.data_dir
-            else None
-        )
+        self.ledger: WriteLedger | None = make_ledger(config)
         self.links = LinkManager(self.node_id, self._peers, rpc_filter=config.rpc_filter)
         self.write_gate = WriteAdmissionGate(can_serve_writes=False)
         self.write_gate.block_writes("joining cluster, leader not established yet")
@@ -609,7 +606,7 @@ class MiniRedisNode:
         if self.ledger is not None:
             # Recover before serving anything: peers and clients must only ever
             # see the replayed state. Corruption raises and aborts the start.
-            epoch, seq = recover(self, records := self.ledger.open())  # store, txn table and Raft log
+            epoch, seq = recover(self, records := open_ledger(self))  # snapshot, store, txn table, Raft log
             self.replica_servicer.reset_state(epoch, seq, log=False)  # keep the uncommitted tail
             await self.ledger.start()
             if isinstance(self.election, RaftElection):  # terms count up from the stored epochs

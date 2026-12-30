@@ -77,6 +77,13 @@ class NodeConfig:
     data_dir: str | None = None
     fsync_policy: FsyncPolicy = "always"
     fsync_interval_ms: int | None = None
+    # P7: the ledger rotates segment files at this size; a Raft node snapshots its state
+    # once the log grew by snapshot_log_bytes or snapshot_log_entries since the last one
+    # and keeps snapshot_trailing_entries applied entries in memory for lagging followers.
+    ledger_segment_bytes: int = 16 * 1024 * 1024
+    snapshot_log_bytes: int = 64 * 1024 * 1024
+    snapshot_log_entries: int = 100_000
+    snapshot_trailing_entries: int = 1_000
     # M17 global snapshots
     snapshot_timeout_ms: int = 5000
     # Gossip membership. With seeds and no peers the node joins a running
@@ -268,6 +275,10 @@ def node_config_from_settings(values: Mapping[str, Any]) -> NodeConfig:
         data_dir=data_dir,
         fsync_policy=values["fsync_policy"],
         fsync_interval_ms=values["fsync_interval_ms"],
+        ledger_segment_bytes=values["ledger_segment_bytes"],
+        snapshot_log_bytes=values["snapshot_log_bytes"],
+        snapshot_log_entries=values["snapshot_log_entries"],
+        snapshot_trailing_entries=values["snapshot_trailing_entries"],
         snapshot_timeout_ms=values["snapshot_timeout_ms"],
         seeds=list(values["seeds"]),
         gossip_interval_ms=values["gossip_interval_ms"],
@@ -294,6 +305,11 @@ def check_raft_timings(config: NodeConfig) -> None:
     first election timeout, when set, is positive."""
     from miniredis.election.factory import raft_timings
 
+    for name in ("ledger_segment_bytes", "snapshot_log_bytes", "snapshot_log_entries"):
+        if getattr(config, name) <= 0:
+            raise ConfigError(f"{name} must be positive")
+    if config.snapshot_trailing_entries < 0:
+        raise ConfigError("snapshot_trailing_entries must not be negative")
     first = config.raft_first_election_timeout_ms
     if first is not None and first <= 0:
         raise ConfigError("raft timings: the first election timeout must be positive")

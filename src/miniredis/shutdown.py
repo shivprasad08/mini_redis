@@ -12,7 +12,8 @@
    handlers' cancelled calls are settled too. Then the election's watchers
    are stopped again: a Coordinator served during steps 2-3 may have
    started a new failure detector or time synchronizer.
-5. The ledger closes, once nothing can apply a write any more.
+5. A snapshot being written finishes (P7, ``compaction``), then the ledger closes,
+   once nothing can apply a write any more.
 
 Every step runs even if an earlier one fails; the first failure is raised at
 the end. Steps are guarded so a node whose start() failed part-way stops too.
@@ -87,7 +88,10 @@ async def shutdown(node: MiniRedisNode) -> None:
             election.failure_detector.stop() if election.failure_detector else None,
             election.time_synchronizer.stop() if election.time_synchronizer else None,
         )
-    # 5. The ledger, once nothing can apply a write any more.
+    # 5. A snapshot being written, then the ledger, once nothing can apply a write any more.
+    compactor = getattr(node, "compactor", None)
+    if compactor is not None:
+        await run(compactor.aclose())
     if node.ledger is not None:
         await run(node.ledger.close())
     if errors:

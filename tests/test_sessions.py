@@ -340,7 +340,7 @@ async def test_the_table_survives_restarts_snapshots_and_repairs(
     method: str,
 ) -> None:
     """node-b misses the session entries; the leader's log no longer has them (as after
-    KEEP_ENTRIES more writes), so node-b catches up by a full snapshot (no keys yet) or
+    a snapshot and more writes), so node-b catches up by a full snapshot (no keys yet) or
     a Merkle repair (it has keys). Either way it gets the table, and its checkpoint or
     repair record replays it after a restart; so does the leader's log."""
     cluster = await _quorum_cluster(cluster_factory, tmp_path)
@@ -355,7 +355,7 @@ async def test_the_table_survives_restarts_snapshots_and_repairs(
     assert await _send(cluster, "node-a", "REQ", client, "2", "0", "DEL", "missing") == b":0"
     leader_log = cluster.nodes["node-a"].election.node_log
     await _wait_until(lambda: leader_log.applied == leader_log.last(), 5, "the leader applied them")
-    leader_log.log.compact(0)
+    leader_log.log.compact_to(leader_log.log.applied)
     cluster.faults.heal()
     assert await _send(cluster, "node-a", "SET", "trigger", "t") == b"+OK"
     await _wait_until(

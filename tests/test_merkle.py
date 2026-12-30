@@ -151,11 +151,11 @@ async def test_gap_is_repaired_by_transferring_only_differing_keys(mcluster) -> 
         assert await leader_write(cluster, "node-a", "SET", key, value) == b"+OK"
     for key in ("key3", "key4"):
         assert await leader_write(cluster, "node-a", "DEL", key) == b":1"
-    # The leader's log no longer has what node-b misses (as after KEEP_ENTRIES more
+    # The leader's log no longer has what node-b misses (as after a snapshot and more
     # writes): it asks node-b to re-synchronize, and node-b repairs by Merkle diff.
     leader_log = cluster.nodes["node-a"].election.node_log
     await _wait_until(lambda: leader_log.applied == leader_log.last(), 5, "the leader applied the writes")
-    leader_log.log.compact(0)
+    leader_log.log.compact_to(leader_log.log.applied)
     cluster.faults.heal()
     assert await leader_write(cluster, "node-a", "SET", "trigger", "t") == b"+OK"
 
@@ -272,7 +272,9 @@ async def test_repair_during_concurrent_writes_converges(mcluster) -> None:
         await asyncio.sleep(0.3)
         b.store.set(b"rogue", b"x")  # a divergence only a state transfer can repair
         await _wait_until(lambda: a.election.node_log.applied > (term, 101), 5, "writes committed")
-        a.election.node_log.log.compact(0)  # as after KEEP_ENTRIES more writes
+        a.election.node_log.log.compact_to(
+            a.election.node_log.log.applied
+        )  # as after a snapshot and more writes
         before = len(b.repairs)
         cluster.faults.heal()
         await _wait_until(

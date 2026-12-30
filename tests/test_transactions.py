@@ -587,7 +587,9 @@ async def test_snapshot_fallback_past_a_missed_commit_releases_its_keys(tcluster
     await _wait_until_or_dump(
         cluster, lambda: leader_log.applied == leader_log.last(), 5, "the TXN entry is applied"
     )
-    leader_log.log.compact(0)  # as after KEEP_ENTRIES more writes: node-b needs a snapshot
+    leader_log.log.compact_to(
+        leader_log.log.applied
+    )  # as after a snapshot and more writes: node-b needs a snapshot
 
     before = len(b.repairs)
     cluster.faults.heal()  # replication back, decision still lost, Merkle still unavailable

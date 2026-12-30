@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-30, on `feat/p6-reads-redirects-sessions` (from `main` at d0561e0).
+Last updated: 2026-12-30, on `feat/p7-snapshots` (from `main` at 32e28db).
 
 ## Phases
 
@@ -15,7 +15,7 @@ Last updated: 2026-12-30, on `feat/p6-reads-redirects-sessions` (from `main` at 
 | P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Done (PR #28, merged 2026-12-29) |
 | P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | Done (PR #34, merged 2026-12-30) |
-| P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
+| P7 | Raft snapshots and log compaction (§7): segmented ledger, snapshots of all replicated state written off the loop, log cut behind the previous snapshot, restart from snapshot + log, InstallSnapshot replacing SyncSnapshot / Merkle re-sync / checkpoints on Raft nodes. Item (k) markers stay open; (q) is a separate PR | In progress (`feat/p7-snapshots`): milestone 1 done, milestone 2 next |
 | P8 | Not defined yet | — |
 | P9 | Throughput: the commit lock held across the quorum round trip (f) | Planned |
 | P10 | Not defined yet | — |
@@ -454,7 +454,43 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    same tracker (`GatewayServer`). Regression tests (node and gateway): without the fix
    the node test fails 5/5 in python:3.12 and on Windows (one `_client_connected` task
    pending right after stop()); with it 30/30 on Windows and in python:3.12 and 3.13; gate
-   (CI's lint) 2190 passed.
+   (CI's lint) 2190 passed. Merged as PR #37.
+11. P7 on `feat/p7-snapshots` (plan approved 2026-12-30). Decisions: cut the log only up
+   to the *previous* snapshot; the snapshot carries the committed VoterConfig (adopted
+   only if its version is higher); REPAIR on Raft nodes refused (`-ERR REPAIR refused:
+   Raft nodes catch up through InstallSnapshot`); defaults: 16 MiB segments, snapshot
+   at 64 MiB of log or 100k entries, 1,000 trailing entries. Corrections: capture
+   shares no mutable object with live state (nested state as tuples); snapshots hold
+   only committed state (capture asserts applied == commit; an async leader stops
+   applying early until its commit catches up: `NodeLog.hold_speculative`); a snapshot
+   being streamed is pinned until its stream ends.
+   Milestone 1 (done): segmented ledger (`ledger_segments.py`; `ledger.jsonl` stays
+   segment 0, then `ledger-NNNNNN.jsonl`, each opened by a chain-neutral v3 header);
+   `state_snapshot.py` (one versioned interface; every attribute declared replicated or
+   node-local, checked by a test), `state_snapshot_codec.py` (binary, sha256, local
+   trailer anchoring the ledger), `state_snapshot_files.py` (worker thread: temp, fsync,
+   rename, dir fsync, streamed read-back), `compaction.py` (trigger, cut, restart from
+   the newest valid snapshot with fallback, VERIFY anchor). VERIFY JSON gains `segments`
+   and `snapshot` only when present (golden unchanged). Follower catch-up still uses
+   SyncSnapshot until milestone 2.
+   Pause (scripts/bench_snapshot.py, artifacts/bench/snapshot-pause-*.json; 16-byte
+   keys, 100-byte values): capture 2 ms / 9 ms / 16-32 ms at 10k / 100k / 1M keys (an
+   unlucky gen-2 GC during capture adds 70-590 ms: GC, which can land on any
+   allocation on the loop, not something capture adds); write on the
+   thread 30 ms / 92 ms / 0.8-0.9 s; loop lag during the write at 1M keys max 27 ms
+   over 10 runs (was 81-182 ms: the read-back copied the 133 MB file holding the GIL;
+   now hashed in 1 MiB pieces). No HAMT, no sliced serialization needed.
+   Bounded resources (scripts/bench_compaction.py, artifacts/bench/compaction-*.json;
+   one node, 100 keys overwritten, 16 pipelined clients): data directory on the branch
+   flat at 95-110 MB from 300k to 2M writes, restart 3.1 / 2.8 / 3.7 s at 500k / 1M /
+   2M; on `main` 46 MB per 100k writes, growing (233 MB at 500k), restart 19.9 s at
+   500k; 467 MB at 1M (restart 45.9 s, measured while the test gate ran: inflated;
+   the 2M point is still running). Restart on the branch is the hash-chain scan of the kept segments
+   (two snapshot intervals plus up to one segment), bounded by the thresholds. Writes
+   on the branch are ~8x faster in this run: `main` rebuilds a 10,000-entry index on
+   every apply (`RaftLog.compact(KEEP_ENTRIES)`); the branch compacts the in-memory log
+   only at a cut. Found and fixed while measuring: after a restart the byte trigger
+   counted the whole kept log as new growth (an immediate, harmless extra snapshot).
 
 ## Ledger fsync off the event loop: behaviour
 

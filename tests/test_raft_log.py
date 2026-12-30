@@ -86,7 +86,10 @@ def test_committed_entries_are_applied_once_in_order() -> None:
 def test_a_snapshot_resets_the_log_and_compaction_keeps_unapplied_entries() -> None:
     log = log_of((1, 1), (1, 2), (1, 3), (1, 4), commit=(1, 3))
     log.take_committed()
-    log.compact(keep=1)
+    assert log.compact_to((1, 4)) == 0, "never past the applied position"
+    assert log.compact_to((1, 3), keep=1) == 2  # P7: up to a snapshot at (1, 3), one trailing entry kept
+    assert log.base == (1, 2) and [e.position for e in log.entries] == [(1, 3), (1, 4)]
+    assert log.compact_to((1, 3)) == 1
     assert log.base == (1, 3) and [e.position for e in log.entries] == [(1, 4)]
     assert log.contains((1, 3)) and not log.contains((1, 2))
     assert log.accept((1, 3), [Entry(1, 4), Entry(1, 5)], (1, 5)).success

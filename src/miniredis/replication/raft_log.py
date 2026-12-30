@@ -206,14 +206,18 @@ class RaftLog:
         self._index.clear()
         self.commit = self.applied = base
 
-    def compact(self, keep: int) -> None:
-        """Forget applied entries beyond the last *keep* (the base moves up)."""
-        drop = min(len(self.entries) - keep, self._index.get(self.applied, -1) + 1)
+    def compact_to(self, position: Position, keep: int = 0) -> int:
+        """Forget the entries up to *position* (applied, and in a durable snapshot) except
+        the last *keep* of them: the base moves up. Returns how many were dropped."""
+        if position > self.applied or position not in self._index:
+            return 0
+        drop = self._index[position] + 1 - keep
         if drop <= 0:
-            return
+            return 0
         self.base = self.entries[drop - 1].position
         del self.entries[:drop]
         self._index = {entry.position: i for i, entry in enumerate(self.entries)}
+        return drop
 
 
 def _continues(last: Position, position: Position) -> bool:

@@ -33,15 +33,25 @@ def _position(record: LedgerRecord) -> Position:
     return int(record.payload["epoch"]), int(record.payload["seq"])
 
 
-def replay_log(records: list[LedgerRecord], store: Any, progress: Any = None) -> Replayed:
+def replay_log(
+    records: list[LedgerRecord],
+    store: Any,
+    progress: Any = None,
+    *,
+    start: Position = (0, 0),
+    pending: list[LedgerRecord] | None = None,
+    applied_txns: set[str] | None = None,
+) -> Replayed:
     """Rebuild *store* (and *progress*) from validated records, in log order.
 
     Nothing is appended while replaying, so restarting never duplicates writes.
     Deadlines are absolute, so a key whose TTL passed while the node was down
-    is already expired after replay."""
-    result = Replayed()
-    pending: list[LedgerRecord] = []
-    applied_txns: set[str] = set()
+    is already expired after replay. After a restored snapshot (P7, ``compaction``)
+    *start* is its position, *pending* the uncommitted entries written before it was
+    taken and *applied_txns* the transactions it had applied."""
+    result = Replayed(position=start)
+    pending = list(pending or [])
+    applied_txns = set(applied_txns or ())
     for record in records:
         p = record.payload
         kind = p["kind"]

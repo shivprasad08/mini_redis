@@ -47,7 +47,6 @@ from miniredis.replication.raft_log import ORIGIN, Accepted, Entry, LogSafetyErr
 logger = logging.getLogger(__name__)
 
 SESSION_OPS = (sessions.SESSION_OP, sessions.REQ_OP)
-KEEP_ENTRIES = 10_000  # applied entries kept in memory to repair followers; older ones need a snapshot
 
 
 @dataclass(frozen=True)
@@ -88,10 +87,14 @@ class NodeLog:
         self.on_applied: Callable[[Entry], None] | None = None  # e.g. snapshot channel recording
         self._own: dict[Position, tuple[ApplyFn, asyncio.Future[Any]]] = {}  # leader: client writes
         self.ahead: Position = ORIGIN  # async leader: applied at append up to here, maybe uncommitted
+        # P7: while set, an async leader applies new writes at commit, so its applied state
+        # catches up with the commit and a snapshot can capture committed state only
+        self.hold_speculative = False
         self.leader_term: int | None = None  # the term this node leads (set by its LogReplicator)
         self.on_safety_violation: Callable[[str], None] | None = None  # halts the node
         self.halted = ""  # fail-stop (fail_stop.halt): refuse AppendEntries until restart
         self.after_apply: Callable[[], None] | None = None  # the applied position moved (P6 reads)
+        self.on_applied_entries: Callable[[int], None] | None = None  # P7: compaction.Compactor
         # P6 stale reads: when this node last had applied everything its leader had
         # committed, as of a message (AppendEntries or heartbeat) received then.
         self.caught_up_at: float | None = None
@@ -128,7 +131,8 @@ class NodeLog:
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         if apply is not None:
             self._own[entry.position] = (apply, future)
-            if speculative and self.log.before(entry.position) <= max(self.applied, self.ahead):
+            early = speculative and not self.hold_speculative
+            if early and self.log.before(entry.position) <= max(self.applied, self.ahead):
                 self.ahead = entry.position
                 self._apply_own(entry)
         return entry, record, future
@@ -232,7 +236,8 @@ class NodeLog:
         if applied:
             if self.ledger is not None and self.ledger.failed is None:
                 self.ledger.append_commit(self.log.commit)
-            self.log.compact(KEEP_ENTRIES)
+            if self.on_applied_entries is not None:  # P7: the compactor's snapshot trigger
+                self.on_applied_entries(len(applied))
             self._caught_up()
             if self.after_apply is not None:
                 self.after_apply()
