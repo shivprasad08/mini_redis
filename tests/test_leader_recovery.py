@@ -745,6 +745,43 @@ async def leader_write(
     raise AssertionError(f"{node} still refuses {args[:2]} as not primary after re-steering")
 
 
+OUTCOME_UNKNOWN = b"-ERR write outcome unknown"
+SETUP_ATTEMPTS = 6
+# A 4.5 s lease for Raft tests whose assertions need one stable leader: with the default
+# (1 s) a loaded runner can stall the leader past its lease and it steps down mid-test
+# (CI runs 52604547982, windows py3.11, and 52690729000, windows py3.13). The
+# configured primary's first timeout is 20-40% of this.
+STEADY_LEADER_TIMEOUT_MS = 5000
+
+
+async def setup_write(
+    cluster: LocalCluster, node: str, *args: str, followers: list[str] | None = None
+) -> bytes:
+    """Put data in place for a test that does not test the write itself (Raft log, quorum
+    mode): SET, DEL or EXPIRE sent through a client session (SESSION OPEN, then REQ), so a
+    write whose outcome is unknown (the leader's lease ran out under load while it was in
+    flight: "-ERR write outcome unknown (the leader stepped down)", CI run 52690729000)
+    is retried with the same seq and applied once. A not-leader refusal (nothing applied)
+    is retried on *node* after steering it back in, as in leader_write. Returns the
+    write's final reply; a test that checks write replies sends its writes directly."""
+    client: str | None = None
+    for _ in range(SETUP_ATTEMPTS):
+        if client is None:  # an unknown SESSION OPEN leaves an unused session: open another
+            reply = await cluster.command(node, "SESSION", "OPEN")
+            if not reply.startswith(b"-"):
+                client = reply.decode()
+                continue
+        else:
+            reply = await cluster.command(node, "REQ", client, "1", "0", *args)
+            if not reply.startswith((OUTCOME_UNKNOWN, *NOT_LEADER)):
+                return reply
+        if refused_not_leader(reply):
+            await resteer(cluster, node, f"setup {' '.join(args[:2])} refused: not leader", followers)
+        elif not reply.startswith(OUTCOME_UNKNOWN):
+            raise AssertionError(f"setup write {args[:2]} on {node}: {reply!r}")
+    raise AssertionError(f"setup write {args[:2]} on {node} not answered after {SETUP_ATTEMPTS} attempts")
+
+
 def _synced_epoch(cluster: LocalCluster, node_id: str, leader_id: str) -> bool:
     """A Raft follower reports the leader's epoch once its first sync from it is done."""
     if cluster.election_algo != "raft":
@@ -919,6 +956,42 @@ async def test_leader_write_surfaces_an_outcome_unknown_reply_and_never_resends(
     cluster = _ScriptedCluster([unknown, b"+OK"])
     assert await leader_write(cluster, "node-a", "SET", "k", "v") == unknown
     assert cluster.sent == 1
+
+
+class _RecordingCluster(_ScriptedCluster):
+    def __init__(self, replies: list[bytes]) -> None:
+        super().__init__(replies)
+        self.commands: list[tuple[str, ...]] = []
+
+    async def command(self, node_id: str, *args: str) -> bytes:
+        self.commands.append(args)
+        return await super().command(node_id, *args)
+
+
+async def test_setup_write_retries_an_unknown_outcome_with_the_same_request(monkeypatch) -> None:
+    """CI run 52690729000: a setup write whose outcome is unknown (lease step-down) is
+    sent again as the same REQ (same client id and seq), after a not-leader refusal re-
+    steers the node; an unknown SESSION OPEN is followed by a new one. Any other reply
+    is the test's to check; a refused SESSION OPEN fails the setup."""
+    steered: list[str] = []
+
+    async def steer(cluster, node, **kwargs) -> None:
+        steered.append(node)
+
+    monkeypatch.setattr(sys.modules[__name__], "steer_election", steer)
+    unknown = b"-ERR write outcome unknown (the leader stepped down)"
+    cluster = _RecordingCluster([unknown, b"4.7", unknown, b"-TRYAGAIN no leader elected yet", b"+OK"])
+    assert await setup_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
+    req = ("REQ", "4.7", "1", "0", "SET", "k", "v")
+    assert cluster.commands == [("SESSION", "OPEN"), ("SESSION", "OPEN"), req, req, req]
+    assert steered == ["node-a"]
+
+    expired = _ScriptedCluster([b"4.8", b"-ERR session expired"])
+    assert await setup_write(expired, "node-a", "SET", "k", "v") == b"-ERR session expired", "for the test"
+    with pytest.raises(AssertionError, match="setup write"):
+        await setup_write(
+            _ScriptedCluster([b"-ERR sessions require the Raft log"]), "node-a", "SET", "k", "v"
+        )
 
 
 async def test_leader_write_steers_a_stepped_down_leader_back_in(cluster_factory) -> None:
