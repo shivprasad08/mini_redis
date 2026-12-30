@@ -440,6 +440,21 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    20/20 after (0 step-downs); 10 loaded full-suite rounds on Windows 0 failures; cluster
    setup median ~0.5 s before and after; single-process wall time 640 s -> 790 s (+23%,
    paired runs). Also fixed two test setups the loaded rounds exposed (flaky_tests.md).
+   Merged as PR #36.
+10. `fix/stop-client-handlers` (product): CI run 52739296777 (windows py3.12) found a real
+   leak: `test_stop_is_not_held_up_by_a_client_that_does_not_read` errored at teardown
+   with `run_server.<locals>._client_connected` still running. Root cause: nothing tracked
+   the client handler tasks; `Server.wait_closed()` waits for the connections' transports,
+   not their tasks, so a handler blocked in `drain()` to a non-reading client was aborted
+   but still ending after `stop()` returned. Now `ClientConnections`
+   (src/miniredis/client_connections.py) maps each connection to its handler task: stop()
+   stops admitting connections first, closes them (flush), waits up to 1 s, then aborts
+   and cancels the rest (bounded 1 s) and returns only once every handler has ended. The
+   HTTP gateway had the same pattern (a client that never sends its request) and uses the
+   same tracker (`GatewayServer`). Regression tests (node and gateway): without the fix
+   the node test fails 5/5 in python:3.12 and on Windows (one `_client_connected` task
+   pending right after stop()); with it 30/30 on Windows and in python:3.12 and 3.13; gate
+   (CI's lint) 2190 passed.
 
 ## Ledger fsync off the event loop: behaviour
 

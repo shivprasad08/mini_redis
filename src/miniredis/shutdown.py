@@ -6,8 +6,8 @@
    (peer_channel.cancel_in_flight).
 3. Writes stop (the replicator is detached, as on a step-down), then outbound
    channel owners close, together: replicator, links, lock manager, election.
-   Then the client connections close: the commands they were waiting for have
-   ended, and wait_closed() waits for them (Python 3.12+).
+   Then the client connections close and their handler tasks end (bounded:
+   client_connections.ClientConnections.close).
 4. The gRPC server stops (grace 0) and is awaited until terminated, so its
    handlers' cancelled calls are settled too. Then the election's watchers
    are stopped again: a Coordinator served during steps 2-3 may have
@@ -31,8 +31,6 @@ if TYPE_CHECKING:
 
 
 async def shutdown(node: MiniRedisNode) -> None:
-    from miniredis.server import close_clients  # server.main imports node, which imports this
-
     errors: list[BaseException] = []
 
     async def run(*steps: Awaitable[object] | None) -> None:
@@ -42,6 +40,7 @@ async def shutdown(node: MiniRedisNode) -> None:
 
     # 1. No new client connections. Their end is awaited in step 3: a connected
     #    client may be waiting for a command that only step 2 or 3 ends.
+    node._clients.closing = True  # a connection accepted before close() is dropped
     if node._tcp_server is not None:
         node._tcp_server.close()
     # 2. Background tasks and their peers' calls, together (each owner's
@@ -73,7 +72,7 @@ async def shutdown(node: MiniRedisNode) -> None:
         election.aclose() if election is not None else None,
     )
     if node._tcp_server is not None:
-        await run(close_clients(node._tcp_server, node._clients))
+        await run(node._clients.close(node._tcp_server))  # no handler task outlives it
     # 4. The gRPC server last: its handlers' cancellations are delivered
     #    before stop() returns (wait_for_termination).
     # A server whose start() never ran is only dropped: stopping it registers

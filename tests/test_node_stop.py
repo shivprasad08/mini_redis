@@ -187,6 +187,42 @@ async def test_stop_is_not_held_up_by_a_client_that_does_not_read(clusters) -> N
         writer.transport.abort()
 
 
+def _running_handlers(qualname: str) -> list[asyncio.Task]:
+    """Tasks still running a connection handler (by its coroutine's qualified name)."""
+    return [
+        t
+        for t in asyncio.all_tasks()
+        if not t.done() and getattr(t.get_coro(), "__qualname__", None) == qualname
+    ]
+
+
+async def test_stop_leaves_no_client_handler_running(clusters) -> None:
+    """CI run 52739296777 (windows py3.12): a handler blocked in drain() to a client that
+    does not read outlived stop() ("left running after the test: run_server.<locals>.
+    _client_connected"). stop() now aborts and cancels it within its bound, and returns
+    only once every handler task has ended."""
+    from miniredis.client_connections import ABORT_SECONDS, FLUSH_SECONDS
+
+    cluster: LocalCluster = clusters()
+    await _bootstrap(cluster)
+    _, stalled = await _idle_client(cluster, "node-a")
+    _, idle = await _idle_client(cluster, "node-a")
+    try:
+        assert await cluster.command("node-a", "SET", "big", "x" * 1_000_000) == b"+OK"
+        stalled.write(b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n" * 64)  # replies nobody reads
+        await asyncio.sleep(0.5)
+        assert len(_running_handlers("run_server.<locals>._client_connected")) == 2
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await asyncio.wait_for(cluster.nodes["node-a"].stop(), 10)
+        took = loop.time() - started
+        assert _running_handlers("run_server.<locals>._client_connected") == [], "no handler outlives stop()"
+        assert took < FLUSH_SECONDS + 2 * ABORT_SECONDS + 2, f"stop() took {took:.2f}s"
+    finally:
+        stalled.transport.abort()
+        idle.transport.abort()
+
+
 async def test_serve_forever_can_be_cancelled_while_a_client_is_connected(clusters) -> None:
     """Ctrl+C cancels serve_forever(), then main() calls stop()."""
     cluster: LocalCluster = clusters()

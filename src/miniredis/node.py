@@ -32,7 +32,7 @@ from typing import Any
 
 import grpc
 
-from miniredis import fail_stop, lab_mode
+from miniredis import client_connections, fail_stop, lab_mode
 from miniredis.cluster import ClusterMajorityMonitor, WriteAdmissionGate
 from miniredis.config import NodeConfig
 from miniredis.dispatcher import Dispatcher, pubsub_message_framer
@@ -124,7 +124,7 @@ class MiniRedisNode:
         self._grpc_started = False
         self._stop_task: asyncio.Future[None] | None = None
         self._tcp_server: asyncio.AbstractServer | None = None
-        self._clients: set[asyncio.StreamWriter] = set()
+        self._clients = client_connections.ClientConnections()
         self._majority_monitor: ClusterMajorityMonitor | None = None
         self._reconciler: LeadershipReconciler | None = None
         self._lifecycle_task: asyncio.Task[None] | None = None
