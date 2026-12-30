@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-29, on `docs/readme-results` (from `main` at 75044f7).
+Last updated: 2026-12-30, on `test/never-sent-determinism` (from `main` at 1c078d3).
 
 ## Phases
 
@@ -240,6 +240,36 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    - README "Results" section (`docs/readme-results`): every number cites its source here or
      an artifact directory recorded here. Test count on main 75044f7: 1,960 collected,
      1,943 passed in the gate (the rest skip or are expected failures).
+   - Main CI after PR #32 (run 52585922896, macos and windows py3.12): the never-sent write
+     got "outcome unknown". When the loop is late enough that the write's 2 s deadline
+     and a sender's retry fall due in the same iteration, Python 3.12+ runs the decision
+     before the link refuses the retry's request. That request is queued, not yet refused,
+     so it counted as possibly sent (the safe direction). Fix (approved 2026-12-30,
+     Option 1): the decision withdraws requests still queued in the link
+     (`PeerLink.withdraw`). Withdrawing and the link's start are each one synchronous
+     step, so a request is withdrawn or started, never both. A started request is never
+     withdrawn. The other entries of a withdrawn request are resent in order. The
+     simulator models the link queue (`raft_log_links`) and checks that no withdrawn
+     request is delivered; random seeds withdraw nothing, and `run_withdrawn_batch`
+     covers it, catching both mutations (`withdraw_started`, `drop_withdrawn_batch`) on
+     20/20 seeds. The loop-freeze regression test failed 10/10 on the old code in
+     python:3.12 and 10/10 in python:3.13. With the fix, both never-sent tests passed
+     50/50 in each container and on Windows during the gate; 49/50 on Windows during the
+     stress run, the one failure a harness port race after the "not applied" reply.
+     Gate: 1,989 passed. Stress: p 30/30 linearizable, 0 errors
+     (`artifacts/stress/20261230-012247`); item-a 27/30 linearizable with 3 harness port
+     errors (seeds 4, 5, 29 never started: ports in use; `20261230-010726`), rerun
+     linearizable (`20261230-013624`, `20261230-013901`). 0 violations. See
+     flaky_tests.md.
+   - PR CI on that branch (run 52604547982): lint failed on 4 mypy errors in the
+     simulator's link model (Optional positions; `min(position, *firsts)` typed as
+     returning an int, though with at least one `first` it always returned a position,
+     and only under the `drop_withdrawn_batch` mutation). Fixed with exact types, no
+     `type: ignore`; the simulator tests catch what they did before. Missed locally
+     because the gate ran only ruff and the venv's mypy was older than CI's: the gate now
+     runs CI's lint job exactly. windows py3.11: a lease step-down during the setup write
+     of `test_a_failed_write_of_new_entries...`; those two tests now use a 5 s election
+     timeout (test-only). See flaky_tests.md.
    Known gap: a node that never saw a transaction and installs a snapshot containing it
    would apply a later duplicate TXN entry for it (the snapshot's transaction states only
    mark transactions the node already knows).

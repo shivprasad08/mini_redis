@@ -383,7 +383,8 @@ the Raft log:
   never sent to any peer and the leader, still leading its term, dropped it before
   replying); otherwise `-ERR write outcome unknown (...)`, because the entry may still
   commit. An entry counts as sent once its request is handed to the link, whatever
-  happens to it after (timeout, error, cancellation); a leader that steps down drops
+  happens to it after (timeout, error, cancellation), unless the link refused it or it is
+  withdrawn while still queued, before the link starts sending it; a leader that steps down drops
   nothing, and outside AppendEntries a node truncates its log only as the leader of the
   entry's term; anything else, or an AppendEntries conflict at or below the commit
   (divergent committed histories), halts it: `-ERR node halted: log safety check failed`. Clients must not

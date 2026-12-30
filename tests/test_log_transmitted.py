@@ -7,7 +7,9 @@ committed it. Two rules close that, each tested here on its own:
 
 * fix 1: a request's entries count as transmitted from the moment it is handed to the
   link, whatever happens after (cancellation, timeout, error); only ``NotSent`` (refused
-  before sending) takes that back;
+  before sending) takes that back, or withdrawing the request while it is still queued
+  in the link (``PeerLink.withdraw``: never once the link has started sending it). The
+  withdrawn request's other entries are sent again, in order, by the next request;
 * fix 2: a leader that stepped down never drops an entry, and outside AppendEntries
   a log is truncated only by the leader of the entry's term (the truncate invariant:
   anything else halts the node).
@@ -23,9 +25,10 @@ import asyncio
 import pytest
 
 from miniredis.ledger_log import NOOP
-from miniredis.links import NotSent
+from miniredis.links import NotSent, PeerLink
 from miniredis.replication.log_replicator import LogReplicator, NotLeading
 from miniredis.replication.node_log import NodeLog, OutcomeUnknown, Write
+from miniredis.replication.proto import replication_pb2
 from miniredis.replication.raft_log import Entry, LogSafetyError
 from miniredis.storage import Store
 
@@ -166,3 +169,106 @@ async def test_an_append_entries_conflict_below_the_commit_halts_and_truncates_n
         node_log.accept(first.position, [Entry(4, 1, Write(NOOP))], (4, 1))
     assert node_log.log.entries == before and node_log.commit == second.position, "nothing truncated"
     assert len(halts) == 1 and "conflict at or below the commit" in halts[0]
+
+
+class _Peer:
+    """A fake AppendEntries stub: records every request it receives; a call blocks until
+    *release* is set when *hold* says so."""
+
+    def __init__(self, hold=lambda request: False) -> None:
+        self.received: list[list[tuple[int, int]]] = []
+        self.release = asyncio.Event()
+        self.hold = hold
+
+    async def AppendEntries(self, request):  # noqa: N802 (the gRPC method name)
+        self.received.append([(e.term, e.seq) for e in request.entries])
+        if self.hold(request):
+            await self.release.wait()
+        last = request.entries[-1] if request.entries else None
+        return replication_pb2.AppendEntriesReply(
+            term=3,
+            success=True,
+            match_term=last.term if last else request.prev_term,
+            match_seq=last.seq if last else request.prev_seq,
+        )
+
+
+def _linked_leader(hold) -> tuple[LogReplicator, dict[str, PeerLink], dict[str, _Peer]]:
+    """A leader whose AppendEntries go through real PeerLinks to fake peers."""
+    log = _leader(_pending)
+    del log._call  # the real one: through the links
+    links = {target: PeerLink("n1", target, target, incarnation="i") for target in PEERS}
+    peers = {target: _Peer(hold) for target in PEERS}
+    for target, link in links.items():
+        link._stub = peers[target]
+    log._links = dict(links)
+    return log, links, peers
+
+
+async def _close(log: LogReplicator, links: dict[str, PeerLink], peers: dict[str, _Peer]) -> None:
+    for peer in peers.values():
+        peer.release.set()
+    await log.aclose()
+    for link in links.values():
+        await link.close()
+
+
+async def test_a_queued_request_is_withdrawn_and_its_other_entries_are_resent_in_order() -> None:
+    """Each link is busy with an earlier message, so the request carrying [NOOP, E1, E2]
+    waits in it. E2 misses its deadline: the request is withdrawn (never sent) and E2
+    dropped; the next request carries NOOP and E1 again, in order, and E2 never leaves."""
+    log, links, peers = _linked_leader(hold=lambda request: not request.leader_id)
+    for link in links.values():
+        link.submit("AppendEntries", replication_pb2.AppendEntriesRequest())  # the busy one
+    await asyncio.sleep(0.01)
+    log.start()
+    noop = log.node_log.last()
+    e1, _, _ = log.propose(Write("SET", b"a", b"1"), lambda e: "ok")
+    e2, _, _ = log.propose(Write("SET", b"b", b"2"), lambda e: "ok")
+    await asyncio.sleep(0.05)  # the senders handed [NOOP, E1, E2] to the busy links
+    assert log.transmitted(e2.position), "handed over: counts as possibly sent"
+    assert all(link.backlog == 1 for link in links.values())
+    assert log.drop_unsent(e2.position)
+    assert not log.node_log.log.contains(e2.position) and log.node_log.log.contains(e1.position)
+    assert not log.transmitted(e1.position) and not log.transmitted(e2.position)
+    for peer in peers.values():
+        peer.release.set()
+    await asyncio.sleep(0.5)  # the busy message ends; the sender retries
+    for peer in peers.values():
+        sent = [request for request in peer.received if request]
+        assert sent[0] == [noop, e1.position], "the remaining entries, in order, nothing skipped"
+        assert all(e2.position not in request for request in peer.received), "E2 never left"
+    assert log.node_log.commit >= e1.position, "E1 is committed"
+    await _close(log, links, peers)
+
+
+async def test_a_request_the_link_has_started_is_never_withdrawn() -> None:
+    """The link is sending the request carrying E (its peer has not answered): E stays
+    possibly sent, so it is never dropped and its outcome is unknown."""
+    log, links, peers = _linked_leader(hold=lambda request: True)
+    entry, _ = await _propose(log)
+    assert all(peer.received for peer in peers.values()), "the links started the requests"
+    assert not any(link.withdrawable(log._inflight[target][1]) for target, link in links.items())
+    assert not log.drop_unsent(entry.position)
+    assert log.transmitted(entry.position) and log.node_log.log.contains(entry.position)
+    await _close(log, links, peers)
+
+
+async def test_a_link_withdraws_a_queued_request_but_never_a_started_one() -> None:
+    peer = _Peer(hold=lambda request: True)
+    link = PeerLink("n1", "n2", "127.0.0.1:2", incarnation="i")
+    link._stub = peer
+    first = link.submit("AppendEntries", replication_pb2.AppendEntriesRequest(leader_id="first"))
+    second = link.submit("AppendEntries", replication_pb2.AppendEntriesRequest(leader_id="second"))
+    await asyncio.sleep(0.01)
+    assert len(peer.received) == 1, "stop-and-wait: the second waits"
+    assert not link.withdrawable(first) and not link.withdraw(first), "started: may reach the peer"
+    assert link.withdrawable(second) and link.withdraw(second)
+    with pytest.raises(NotSent, match="withdrawn"):
+        await second
+    assert not link.withdraw(second), "once only"
+    peer.release.set()
+    await first
+    await asyncio.sleep(0.05)
+    assert len(peer.received) == 1, "the withdrawn request never left"
+    await link.close()

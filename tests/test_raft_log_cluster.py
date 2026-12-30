@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -63,6 +64,45 @@ async def test_a_write_never_sent_is_answered_not_applied_and_never_applied(raft
         cluster.faults.block(leader, f, {"AppendEntries"})
     reply = await cluster.command(leader, "SET", "lost", "x")
     assert reply == b"-ERR quorum not reached, write not applied"
+    for f in followers:
+        cluster.faults.unblock(leader, f, {"AppendEntries"})
+    assert await cluster.command(leader, "SET", "after", "y") == b"+OK"
+    for n in NODE_IDS:
+        await _wait_until(lambda n=n: cluster.nodes[n].store.get(b"after") == b"y", 5, f"{n} has after")
+        assert cluster.nodes[n].store.get(b"lost") is None
+
+
+async def test_a_never_sent_write_is_not_applied_when_the_loop_stalls_at_its_deadline(
+    raft_cluster,  # noqa: F811
+    monkeypatch,
+) -> None:
+    """Regression (CI run 52585922896, macOS and Windows, Python 3.12): the event loop
+    stalls across the write's 2 s deadline, so the deadline and a sender's retry fall due
+    in the same loop iteration. The retry's request is then queued in the link, not yet
+    refused, when the write decides; on Python 3.12+ (``wait_for`` on ``asyncio.timeout``)
+    the decision runs first and counted it as sent: "outcome unknown". A request still
+    queued is withdrawn (never sent), so the write is "not applied"."""
+    proposed: list[float] = []
+    propose = LogReplicator.propose
+
+    def timed(self, *args, **kwargs):
+        proposed.append(time.monotonic())
+        return propose(self, *args, **kwargs)
+
+    monkeypatch.setattr(LogReplicator, "propose", timed)
+    cluster = raft_cluster(write_mode="quorum")
+    await cluster.start(*NODE_IDS)
+    leader = await wait_for_leader(cluster)
+    followers = [n for n in NODE_IDS if n != leader]
+    for f in followers:
+        cluster.faults.block(leader, f, {"AppendEntries"})
+    proposed.clear()
+    write = asyncio.ensure_future(cluster.command(leader, "SET", "lost", "x"))
+    while not proposed:
+        await asyncio.sleep(0.001)
+    stall_at = proposed[0] + 1.95 - time.monotonic()  # 50 ms before the deadline, for 250 ms
+    asyncio.get_running_loop().call_later(stall_at, time.sleep, 0.25)
+    assert await write == b"-ERR quorum not reached, write not applied"
     for f in followers:
         cluster.faults.unblock(leader, f, {"AppendEntries"})
     assert await cluster.command(leader, "SET", "after", "y") == b"+OK"
@@ -263,7 +303,15 @@ def _append(follower, prev, entries, commit) -> replication_pb2.AppendEntriesReq
     )
 
 
+# A 4.5 s lease for the tests that only need one committed write before they talk to a
+# follower directly: with the default (1 s) a loaded runner can stall node-a past its
+# lease while that write is in flight, and its outcome is then unknown, never retried
+# (CI run 52604547982, windows py3.11). node-a's first timeout is 20-40% of this.
+STEADY_LEADER_TIMEOUT_MS = 5000
+
+
 async def _committed_follower(cluster, node_id: str = "node-b"):
+    assert cluster.raft_election_timeout_ms == STEADY_LEADER_TIMEOUT_MS
     assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
     follower = cluster.nodes[node_id]
     log = follower.election.node_log
@@ -280,7 +328,7 @@ async def test_a_halted_follower_refuses_append_entries_it_could_not_persist(pcl
     answered a request without entries (prev = those entries) with success: the leader
     recorded entries the node never wrote as replicated, its sender went idle, and the
     restarted node (log back at its disk) was never sent them (CI run 52530142990)."""
-    cluster = await pcluster(write_mode="quorum")
+    cluster = await pcluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
     follower, log = await _committed_follower(cluster)
     follower.ledger._commit.fail("fsync failed: injected")  # halts node-b
     last, commit = log.last(), log.commit
@@ -309,7 +357,7 @@ async def test_a_failed_write_of_new_entries_leaves_the_followers_log_unchanged(
     """Persist first: a follower writes the entries (and any truncation) to its ledger
     before its log and commit point change, so a write that fails leaves memory exactly
     as it was; the reply is a refusal and the node halts (fail-stop)."""
-    cluster = await pcluster(write_mode="quorum")
+    cluster = await pcluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
     follower, log = await _committed_follower(cluster)
     last, commit, entries = log.last(), log.commit, list(log.log.entries)
     follower.ledger._file = _FailingFile(follower.ledger._file)

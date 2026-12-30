@@ -56,6 +56,8 @@ class _Outbound:
     timeout_seconds: float
     delay_seconds: float
     future: asyncio.Future[Any]
+    started: bool = False  # the send task took it: it may reach the peer, never withdrawable
+    withdrawn: bool = False  # taken back before it started: it is never sent
 
 
 class PeerLink:
@@ -82,6 +84,7 @@ class PeerLink:
         self._closed = False
         self._healthy = True  # outcome of the last send
         self._progress = asyncio.Event()  # set whenever a send completes
+        self._waiting: dict[asyncio.Future[Any], _Outbound] = {}  # queued, not started yet
 
     async def wait_for_capacity(self, limit: int, timeout_seconds: float) -> None:
         """Flow control: wait (bounded) until at most *limit* messages are queued.
@@ -126,14 +129,37 @@ class PeerLink:
         if self._closed:
             future.set_exception(NotSent(f"link to {self.peer_id} is closed"))
             return future
+        item = _Outbound(rpc_name, request, timeout_seconds, delay_seconds, future)
         try:
-            self._queue.put_nowait(_Outbound(rpc_name, request, timeout_seconds, delay_seconds, future))
+            self._queue.put_nowait(item)
         except asyncio.QueueFull:
             future.set_exception(NotSent(f"link to {self.peer_id} backlog is full"))
             return future
+        self._waiting[future] = item
         if self._task is None:
             self._task = loop.create_task(self._run())
         return future
+
+    def withdraw(self, future: asyncio.Future[Any]) -> bool:
+        """Take back the request behind *future* if the send task has not started it:
+        it will never be sent, and *future* fails with ``NotSent``. False once it has
+        started (it may reach the peer) or finished. Synchronous, and the send task
+        marks an item started in the same synchronous step in which it checks
+        ``withdrawn``, so a request is either withdrawn or started, never both: a
+        caller that decides "not started" and withdraws with no await in between
+        knows the request is never sent."""
+        item = self._waiting.get(future)
+        if item is None or item.started or future.done():
+            return False
+        del self._waiting[future]
+        item.withdrawn = True
+        future.set_exception(NotSent(f"withdrawn before sending to {self.peer_id}"))
+        return True
+
+    def withdrawable(self, future: asyncio.Future[Any]) -> bool:
+        """Whether ``withdraw(future)`` would succeed now (no side effect)."""
+        item = self._waiting.get(future)
+        return item is not None and not item.started and not future.done()
 
     async def _run(self) -> None:
         while not self._closed:
@@ -142,8 +168,13 @@ class PeerLink:
                 if item is not None and not item.future.done():
                     item.future.set_exception(NotSent(f"link to {self.peer_id} closed"))
                 return
-            if item.future.cancelled():
+            self._waiting.pop(item.future, None)
+            # One synchronous step from the dequeue to here (no await): a withdrawn item
+            # is skipped, any other is marked started before its send can begin, so
+            # withdraw() and the start never both succeed (see withdraw).
+            if item.withdrawn or item.future.cancelled():
                 continue
+            item.started = True
             try:
                 response = await self._send(item)
             except asyncio.CancelledError:
@@ -196,6 +227,7 @@ class PeerLink:
                     pass
                 await asyncio.wait({task}, timeout=0.2)
             self._task = None
+        self._waiting.clear()
         while not self._queue.empty():
             item = self._queue.get_nowait()
             if item is not None and not item.future.done():

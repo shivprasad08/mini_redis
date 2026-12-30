@@ -11,11 +11,14 @@ while the follower lags, and sends one on every heartbeat;
 entries are durable when appended, the commit position when applied (the commit
 marker), so a restart applies the log up to its marker and keeps the rest uncommitted.
 
-A client write that is not committed within 2 s is answered "not applied" only if it
-was never sent to any peer (the peers were down, so every send was refused) and the
+A request is handed to the link to its follower, which sends it shortly after, in
+order (``raft_log_links``). A client write that is not committed within 2 s is answered
+"not applied" only if it was never sent to any peer (the peers were down, so every send
+was refused, or every request carrying it was still queued and is withdrawn) and the
 leader drops it from its log; otherwise its outcome is unknown. An entry counts as sent
-from the moment its request is sent, whatever happens to it. A leader that steps down
-answers its pending writes "outcome unknown" and drops nothing.
+from the moment its request is handed to the link, whatever happens to it, unless that
+request is withdrawn before it starts. A leader that steps down answers its pending
+writes "outcome unknown" and drops nothing.
 
 Checked at every step (``Violation`` names the first one broken), besides the
 election simulator's checks:
@@ -26,7 +29,8 @@ election simulator's checks:
 * no committed entry is ever dropped (``LogSafetyError``);
 * a write answered "not applied" is never applied anywhere;
 * the leader's record of what it sent is sound: an entry that reached a peer is never
-  counted as never sent (checked at every decision and at step-down);
+  counted as never sent (checked at every decision and at step-down), nor dropped;
+* a withdrawn request is never delivered;
 * the truncate invariant: outside AppendEntries, only the leader of an entry's term
   truncates it;
 * a follower's repair hint (its commit position) is in the leader's log.
@@ -38,7 +42,8 @@ Liveness, at the end of every run (after the election simulator's check): with n
 writes, every node applies the stable leader's whole log within ``CONVERGE_S``.
 
 Scripted scenarios (``raft_log_scenarios``) build the windows that random faults almost
-never open: Figure 8, the stale voter, and a step-down with a request in flight.
+never open: Figure 8, the stale voter, a step-down with a request in flight, a disk
+failure, and a withdrawn batch.
 
 ``python -m miniredis.testing.raft_log_sim --runs 1000`` runs the seeds 1..runs.
 """
@@ -53,6 +58,7 @@ from typing import Any
 from miniredis.election.raft_core import LEADER, VoteRequest
 from miniredis.replication import raft_log
 from miniredis.replication.raft_log import ORIGIN, Entry, LogSafetyError, Position, RaftLog
+from miniredis.testing.raft_log_links import LinkQueue
 from miniredis.testing.raft_sim import SimConfig, SimNode, Simulation, Violation
 
 WRITE_TIMEOUT_S = 2.0
@@ -73,6 +79,8 @@ class LogSimConfig(SimConfig):
     # mutation: a follower whose disk write fails keeps the entries in memory, its disk
     # stays behind, and it keeps answering from memory (instead of halting, memory unchanged)
     memory_before_disk: bool = False
+    withdraw_started: bool = False  # mutation: a request the link has started is withdrawn too
+    drop_withdrawn_batch: bool = False  # mutation: a withdrawn request's earlier entries are dropped too
 
 
 class LogNode(SimNode):
@@ -116,7 +124,8 @@ class LogSimulation(Simulation):
         self.campaigners: set[str] | None = None  # scenarios: only these nodes' vote requests travel
         self.disk_fails: set[str] = set()  # scenarios: these nodes' next log write fails
         del self.stats["acknowledged"]  # the election simulator's count; commits are counted here
-        self.stats.update(committed=0, not_applied=0, unknown=0, repairs=0, truncations=0)
+        self.stats.update(committed=0, not_applied=0, unknown=0, repairs=0, truncations=0, withdrawn=0)
+        self.links = LinkQueue(self)
 
     def send(self, source: str, target: str, message: Any) -> None:
         if (
@@ -154,6 +163,7 @@ class LogSimulation(Simulation):
         node.next = {p: node.log.last() for p in self.ids if p != node.id}
         node.match, node.sent, node.commit_sent, node.inflight = {}, {}, {}, {}
         node.carried, node.handed = {}, {}
+        self.links.reset(node.id)
         self.append(node, Entry(*node.log.next_position(node.core.term), data=NOOP))
         self.advance(node)
 
@@ -180,13 +190,16 @@ class LogSimulation(Simulation):
         node.pending.pop(position, None)
         if position <= node.log.commit or not node.log.contains(position):
             return
+        drop_from = self.links.withdraw(node, position)  # None: a request carrying it started
         self.check_sent(node, position)
-        if self.transmitted(node, position):
+        if drop_from is None:
             self.stats["unknown"] += 1
             return
         if node.leading != position[0]:
             raise Violation(f"{node.id} truncates at {position} outside AppendEntries, not leading its term")
-        for entry in node.log.truncate_after(node.log.before(position)):
+        for entry in node.log.truncate_after(node.log.before(drop_from)):
+            if any(p >= entry.position for p in node.handed.values()):
+                raise Violation(f"{node.id} drops {entry.position}, which was sent")
             self.refused.add(entry.position)
             node.pending.pop(entry.position, None)
             self.stats["not_applied"] += 1
@@ -254,16 +267,10 @@ class LogSimulation(Simulation):
                 continue
             if not self.nodes[peer].up:
                 continue  # refused at once: nothing was sent
-            if entries:
-                last = entries[-1].position
-                node.handed[peer] = max(node.handed.get(peer, ORIGIN), last)
-                if getattr(self.config, "forget_cancelled_sends", False):
-                    node.carried[peer] = max(node.carried.get(peer, ORIGIN), last)
-                else:
-                    node.sent[peer] = max(node.sent.get(peer, ORIGIN), last)
             node.commit_sent[peer] = node.log.commit
             node.inflight[peer] = self.t + REQUEST_TIMEOUT_S
-            self.send(node.id, peer, ("ae", node.core.term, prev, tuple(entries), node.log.commit))
+            message = ("ae", node.core.term, prev, tuple(entries), node.log.commit)
+            self.links.hand(node, peer, message, entries)  # counts its entries as sent (fix 1)
 
     @staticmethod
     def _count(node: LogNode, peer: str, match: Position | None) -> None:
@@ -280,7 +287,8 @@ class LogSimulation(Simulation):
     def handle(self, node: SimNode, source: str, message: Any) -> None:
         assert isinstance(node, LogNode)
         if isinstance(message, tuple) and message[0] == "ae":
-            self.on_append(node, source, *message[1:])
+            self.links.check_delivery(message[5])
+            self.on_append(node, source, *message[1:5])
         elif isinstance(message, tuple) and message[0] == "ae_reply":
             self.on_append_reply(node, source, *message[1:])
         elif isinstance(message, tuple) and message[0] == "hb_reply":
@@ -403,6 +411,9 @@ class LogSimulation(Simulation):
             logs = {n: (self.node(n).log.last(), self.node(n).log.applied) for n in self.ids}
             raise Violation(f"logs did not converge within {CONVERGE_S} s: (last, applied) {logs}")
         return leader
+
+    def _on_link_start(self, rid: int) -> None:
+        self.links.start(rid)
 
     def _on_restart(self, node_id: str) -> None:
         super()._on_restart(node_id)
