@@ -103,7 +103,7 @@ async def test_stop_refuses_writes_queued_behind_an_uncommitted_one(clusters, ca
     await asyncio.sleep(1.5)  # past the 1 s lease: a stale lease check would log by now
 
     assert replies[0] == b"-ERR write outcome unknown (the leader stepped down)"
-    assert replies[1:] == [b"-ERR node is not primary"] * 3
+    assert replies[1:] == [b"-TRYAGAIN node is shutting down"] * 3  # P6 (was "not primary")
     assert answered < 1.0, f"the writes were answered {answered:.2f} s after stop() began"
     assert closed_at and node_log.last() == closed_at[0], "an entry was appended after aclose()"
     # The write path was taken away before aclose(), as on a step-down: the queued writes

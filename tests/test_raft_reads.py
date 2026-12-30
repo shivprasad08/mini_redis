@@ -19,7 +19,8 @@ import pytest
 
 from miniredis.election import raft_reads
 from miniredis.election.raft_core import FOLLOWER, LEADER, HeartbeatReply, RaftCore
-from miniredis.election.raft_reads import NO_LEADER, RaftReads
+from miniredis.election.raft_reads import RaftReads
+from miniredis.redirect import NO_LEADER
 from miniredis.replication.node_log import NodeLog
 from miniredis.storage import Store
 from tests.test_leader_recovery import NODE_IDS, LocalCluster, _wait_until, cluster_factory  # noqa: F401

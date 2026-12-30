@@ -156,6 +156,14 @@ SETTINGS: tuple[Setting, ...] = (
         choices=("lease", "readindex"),
     ),
     Setting(
+        "follower_reads",
+        "--follower-reads",
+        "bool",
+        True,
+        "P6: a follower serves linearizable GET/EXISTS through a read index from the leader; "
+        "--no-follower-reads redirects them to the leader (-LEADER) instead",
+    ),
+    Setting(
         "data_dir",
         "--data-dir",
         "str",

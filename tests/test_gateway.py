@@ -162,3 +162,25 @@ async def test_an_outcome_unknown_write_is_a_504_and_never_resent() -> None:
         await server.wait_closed()
         node.close()
         await node.wait_closed()
+
+
+async def test_a_transaction_sent_to_a_follower_is_replayed_on_the_leader(gateway) -> None:
+    """P6: the gateway's client believes node-b leads; EXEC there answers -LEADER and the
+    whole MULTI block is replayed on node-a (nothing was applied on node-b)."""
+    from miniredis.gateway import Gateway
+    from miniredis.smart_client import SmartClient
+
+    cluster, _ = gateway
+    client = SmartClient([f"127.0.0.1:{cluster.tcp[n]}" for n in NODE_IDS], max_attempts=2, backoff=5.0)
+    client.primary = f"127.0.0.1:{cluster.tcp['node-b']}"
+    port = _free_ports(1)[0]
+    server = await asyncio.start_server(Gateway(client).handle, "127.0.0.1", port)
+    try:
+        ops = {"ops": [{"op": "SET", "key": "a", "value": "1"}, {"op": "DEL", "key": "b"}]}
+        status, body = await http(port, "POST", "/txn", json.dumps(ops).encode())
+        assert status == 200 and body["committed"], body
+        assert client.redirects == 1 and client.primary == f"127.0.0.1:{cluster.tcp['node-a']}"
+        assert await http(port, "GET", "/kv/a") == (200, {"key": "a", "value": "1"})
+    finally:
+        server.close()
+        await server.wait_closed()

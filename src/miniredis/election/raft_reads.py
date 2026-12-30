@@ -32,11 +32,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from miniredis.election.proto import election_pb2
 from miniredis.election.raft_core import LEADER
 from miniredis.election.raft_rpc import RPC_ERRORS, send_heartbeat
+from miniredis.redirect import NO_LEADER
 from miniredis.replication.raft_log import Position
 
 if TYPE_CHECKING:
@@ -45,7 +47,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 READ_TIMEOUT_S = 2.0  # as a write: a read not confirmed by then is refused (TRYAGAIN)
-NO_LEADER = "TRYAGAIN no leader elected yet"
 CONSISTENCIES = ("lease", "readindex")
 
 
@@ -64,6 +65,7 @@ class RaftReads:
         node_log: Any,
         consistency: str = "lease",
         timeout_s: float = READ_TIMEOUT_S,
+        redirect: Callable[[], str] | None = None,
     ) -> None:
         if consistency not in CONSISTENCIES:
             raise ValueError(f"read_consistency must be one of {CONSISTENCIES}, not {consistency!r}")
@@ -71,6 +73,7 @@ class RaftReads:
         self._log = node_log
         self.consistency = consistency
         self.timeout_s = timeout_s
+        self.redirect = redirect  # follower_reads off: a follower answers this (-LEADER ...)
         self.served = {"lease": 0, "read_index": 0, "follower": 0, "stale": 0}
         self._ack = asyncio.Event()  # replaced on every acknowledgement; a waiter holds the old one
         self._applied = asyncio.Event()  # likewise, on every move of the applied position
@@ -116,6 +119,8 @@ class RaftReads:
                     return None
                 index = await self._leader_index(deadline)
                 kind = "read_index"
+            elif self.redirect is not None:
+                return self.redirect()
             else:
                 index = await self._follower_index(deadline)
                 kind = "follower"

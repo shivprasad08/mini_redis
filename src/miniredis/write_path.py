@@ -39,6 +39,7 @@ from miniredis.replication.log_replicator import LogReplicator, NotLeading, Outc
 from miniredis.replication.node_log import Dropped, Write
 
 if TYPE_CHECKING:
+    from miniredis.redirect import LeaderHint
     from miniredis.replication.replicator import Replicator
 
 T = TypeVar("T")
@@ -111,6 +112,7 @@ class WritePath:
         self._progress = progress
         self._ledger = None  # WriteLedger | None (M20)
         self._lock = asyncio.Lock()
+        self.leader_hint: LeaderHint | None = None  # Raft log nodes: redirect, not "not primary"
 
     # ── wiring ──────────────────────────────────────────────────────
 
@@ -160,6 +162,11 @@ class WritePath:
 
     # ── the commit sequence ─────────────────────────────────────────
 
+    def not_primary(self, default: str = "ERR node is not primary") -> bytes:
+        """The refusal of a command only the leader serves: a redirect on a Raft log
+        node (``miniredis.redirect``), else *default*."""
+        return encode_error(self.leader_hint.reply() if self.leader_hint is not None else default)
+
     def refusal(self) -> bytes | None:
         """The error for a node that must not accept writes now, else None."""
         if self._ledger is not None and self._ledger.failed is not None:
@@ -170,10 +177,10 @@ class WritePath:
                 # Raft has no majority monitor: a closed gate means "not the leader". A leader
                 # whose lease ended (e.g. while this write waited for the commit lock) has
                 # just been stepped down by the gate's lease check, synchronously.
-                return encode_error("ERR node is not primary")
+                return self.not_primary()
             return encode_error("ERR minority partition, refusing writes")  # Bully, Ring
         if not self._writes_enabled:
-            return encode_error("ERR node is not primary")
+            return self.not_primary()
         return None
 
     async def commit(
@@ -298,7 +305,7 @@ class WritePath:
                 _as_write(intent), lambda _entry: apply(intent), log.speculative
             )
         except NotLeading:
-            return encode_error("ERR node is not primary")
+            return self.not_primary()
         except LedgerWriteError as exc:
             return encode_error(f"ERR write not persisted: {exc}")
         try:  # async mode: already applied, replied to once durable here

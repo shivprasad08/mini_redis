@@ -32,7 +32,7 @@ def readmode(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) -> b
         staleness = d.reads.staleness_ms() if d.reads is not None else None
         status = {
             "mode": "linearizable" if bound is None else "stale",
-            "max_ms": bound,
+            "max_ms": int(bound) if bound is not None and bound.is_integer() else bound,
             "staleness_ms": None if staleness is None else round(staleness, 1),
         }
         return encode_bulk_string(json.dumps(status).encode("utf-8"))

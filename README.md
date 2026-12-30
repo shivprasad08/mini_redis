@@ -26,7 +26,7 @@ A distributed key-value store built from scratch in Python using `asyncio`, raw 
 - **Gossip Membership & Dynamic Join/Leave**: SWIM gossip (ALIVE/SUSPECT/DEAD/LEFT); a versioned voter configuration changed one node at a time; `MEMBERS`, `LEAVE`, `LEAVE <node-id>`.
 - **Atomic Multi-Key Transactions (2PC)**: `MULTI`/`EXEC`/`WATCH` over two-phase commit with cooperative termination after a coordinator crash; `TXSTATUS`.
 - **Merkle-Tree Anti-Entropy Repair**: A re-sync compares hash trees and transfers only differing buckets, with full-snapshot fallback; `MERKLE`, `REPAIR`. Under Raft the log keeps followers in sync, so a re-sync (and `REPAIR`) runs only when the leader requests one.
-- **Smart Client, HTTP Gateway & Dashboard**: Primary discovery and safe retries; REST endpoints and a live control-center dashboard.
+- **Smart Client, HTTP Gateway & Dashboard**: Primary discovery, leader redirects (`-LEADER <node-id> <host:port>`, also followed by the CLI) and safe retries; REST endpoints and a live control-center dashboard.
 - **Consistent Hashing Sharding**: Client-side key routing across multiple primary nodes with 150 virtual nodes per physical node.
 - **Docker Compose Cluster** and **AWS (Terraform) deployment**.
 
@@ -111,10 +111,13 @@ Open the dashboard at http://127.0.0.1:8080/ — it shows the current primary, t
 
 ### 2. Connect CLI Client from Host Machine
 
-Connect the CLI client to the current primary (the dashboard's ★ PRIMARY card, or `ROLE` on any node; on a fresh cluster usually `node-a` on `6380`):
+Connect the CLI client to any node. A follower answers a write with
+`-LEADER <node-id> <host:port>` and the CLI follows it to the leader; inside Docker that
+address is the container's (`node-b:6380`), so tell the CLI where each node is reachable
+from the host:
 
 ```bash
-python -m miniredis.cli_client --port 6380
+python -m miniredis.cli_client --port 6380 --node node-a=127.0.0.1:6380 --node node-b=127.0.0.1:6381 --node node-c=127.0.0.1:6382
 ```
 
 ```text
@@ -156,7 +159,7 @@ Stop the service that is currently primary (here `node-a`):
 #### Step D: Verify Data and Rejoin
 
 ```bash
-python -m miniredis.cli_client --port 6382     # node-c (6381 if node-b won; ROLE tells you)
+python -m miniredis.cli_client --port 6382 --node node-b=127.0.0.1:6381 --node node-c=127.0.0.1:6382
 docker compose start node-a                     # rejoins as a replica of the new leader and catches up
 ```
 
@@ -350,7 +353,7 @@ python -m miniredis.testing.linearizability_report artifacts/chaos/<run>/history
 
 ---
 
-## P6 — Linearizable Reads
+## P6 — Linearizable Reads and Leader Redirects
 
 **Linearizable reads in quorum mode only.** In `async` mode the leader applies a write when
 it appends it, before a majority holds it, so a read there (on the leader or a follower) can
@@ -401,6 +404,27 @@ numbers):
 | ReadIndex (leader, `readindex`) | 0.27 ms | 4.68 ms | 0.50 ms |
 | Follower read | 1.53 ms | 5.73 ms | 1.78 ms |
 | Stale read (`READMODE STALE`) | 0.36 ms | 1.81 ms | 0.42 ms |
+
+
+### Leader redirects
+
+A Raft node that is not the ready leader answers a command only the leader serves (writes,
+`MULTI`/`EXEC`, `FENCED_SET`, `STALENESS`; `GET`/`EXISTS` too with `--no-follower-reads`) with
+a redirect instead of `-ERR node is not primary`. Nothing was applied in any of these cases:
+
+| Reply | Meaning |
+|---|---|
+| `-LEADER <node-id> <host:port>` | Send the command to that leader (its client address) |
+| `-TRYAGAIN no leader elected yet` | No leader known (election running, or this node is cut off): retry later |
+| `-TRYAGAIN leader not ready yet` | This node was just elected; its term's NOOP is not applied yet: retry shortly |
+| `-TRYAGAIN node is shutting down` | This leader is stopping: retry, a new leader follows |
+
+`ROLE` reports `leader_id` and `leader_address`. The smart client and the HTTP gateway follow
+`-LEADER` at once (at the address they already use for that node id, if they know one) and
+retry `-TRYAGAIN` after a backoff. The CLI follows `-LEADER` and stays connected to the leader;
+`--no-redirect` shows the raw reply, and `--node <node-id>=<host:port>` says where a node is
+reachable from the client (inside Docker the redirect carries the container's address).
+Bully and Ring (lab modes) keep `-ERR node is not primary`.
 
 ---
 
@@ -650,10 +674,12 @@ Expected results:
 
 Open three PowerShell terminals in the repository root.
 
-> **Which node leads (item d).** node-b and node-c know each other and are a majority, so
-> if node-a starts more than about a second after them they elect one of themselves (Raft:
-> whichever times out first). Start Terminal 3 first, or run `ROLE` on any node and point
-> the CLI below at the primary it names.
+> **Which node leads.** node-b and node-c know each other and are a majority, so if
+> node-a starts more than about a second after them they elect one of themselves (Raft:
+> whichever times out first). That is fine: the CLI below talks to node-a, which answers
+> a write with `-LEADER <node-id> <host:port>`, and the CLI follows it to the leader
+> (`--no-redirect` shows the raw reply). `ROLE` on any node names the leader
+> (`leader_id`, `leader_address`).
 
 **Terminal 1 — Replica B (start before primary):**
 ```powershell
@@ -679,6 +705,7 @@ python -m miniredis.cli_client --port 6380
 
 ```text
 mini-redis> SET k1 v1
+-> redirected to leader node-b at 127.0.0.1:6381
 OK
 mini-redis> SET k2 v2
 OK
@@ -690,20 +717,24 @@ mini-redis> STALENESS
 **Expected output (all nodes synchronised):**
 ```json
 {
-  "primary_node_id": "node-a",
+  "primary_node_id": "node-b",
   "primary_epoch": ...,
-  "primary_last_applied_sequence": 3,
+  "primary_last_applied_sequence": 4,
   "nodes": [
-    { "node_id": "node-a", "status": "LOCAL_PRIMARY", "lag": 0 },
-    { "node_id": "node-b", "status": "IN_SYNC", "lag": 0 },
+    { "node_id": "node-b", "status": "LOCAL_PRIMARY", "lag": 0 },
+    { "node_id": "node-a", "status": "IN_SYNC", "lag": 0 },
     { "node_id": "node-c", "status": "IN_SYNC", "lag": 0 }
   ]
 }
 ```
 
+(The leader's log entries of its term: its NOOP, then the three writes. Here node-b won;
+if node-c won, read node-b for node-c below.)
+
 #### 3. Simulate Replica Isolation
 
-Stop Replica C (Ctrl+C in Terminal 2). Perform more writes:
+Stop Replica C (Ctrl+C in Terminal 2; if node-c is the leader, stop node-b in Terminal 1
+instead). Perform more writes:
 
 ```text
 mini-redis> SET k4 v4
@@ -716,17 +747,17 @@ mini-redis> STALENESS
 **Expected output:**
 ```json
 {
-  "primary_node_id": "node-a",
-  "primary_last_applied_sequence": 5,
+  "primary_node_id": "node-b",
+  "primary_last_applied_sequence": 6,
   "nodes": [
-    { "node_id": "node-a", "status": "LOCAL_PRIMARY", "lag": 0 },
-    { "node_id": "node-b", "status": "IN_SYNC", "lag": 0 },
+    { "node_id": "node-b", "status": "LOCAL_PRIMARY", "lag": 0 },
+    { "node_id": "node-a", "status": "IN_SYNC", "lag": 0 },
     { "node_id": "127.0.0.1:7382", "status": "UNREACHABLE", "message": "GetProgress RPC failed or timed out" }
   ]
 }
 ```
 
-Replica C is `UNREACHABLE` — it does not prevent the report from being generated for node-b.
+Replica C is `UNREACHABLE` — it does not prevent the report from being generated for node-a.
 
 #### 4. Restart Replica C and Heal
 
@@ -742,8 +773,8 @@ If node-c restarted cleanly and missed sequences were not replicated (gap):
 ```json
 {
   "nodes": [
-    { "node_id": "node-a", "status": "LOCAL_PRIMARY" },
-    { "node_id": "node-b", "status": "IN_SYNC", "lag": 0 },
+    { "node_id": "node-b", "status": "LOCAL_PRIMARY" },
+    { "node_id": "node-a", "status": "IN_SYNC", "lag": 0 },
     { "node_id": "node-c", "status": "LAGGING", "lag": 2 }
   ]
 }

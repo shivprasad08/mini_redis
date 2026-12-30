@@ -176,6 +176,8 @@ async def fenced_set(d: Dispatcher, command: Command, writer: asyncio.StreamWrit
         return encode_error("ERR invalid fencing token format")
 
     def plan() -> bytes | WriteIntent:
+        if d.write_path.leader_hint is not None and not (d.write_gate.can_serve_writes and d.writes_enabled):
+            return d.write_path.not_primary()  # Raft log node: redirect to the leader (P6)
         if not d.write_gate.can_serve_writes:
             return encode_error(f"READONLY {d.write_gate.reason}")
         if not d.writes_enabled:  # item (h): an open gate alone does not make a primary

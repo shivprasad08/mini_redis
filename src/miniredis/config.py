@@ -67,6 +67,7 @@ class NodeConfig:
     # P6: linearizable reads; "lease" serves a leader's reads under its lease, else
     # ReadIndex; "readindex" always confirms leadership with a heartbeat round.
     read_consistency: ReadConsistency = "lease"
+    follower_reads: bool = True  # P6: False redirects a follower's GET/EXISTS to the leader
     reconcile_interval_seconds: float = 1.0
     # Test hook for simulating network faults: (rpc_name, target_address) -> allowed.
     rpc_filter: Callable[[str, str], bool] | None = None
@@ -260,6 +261,7 @@ def node_config_from_settings(values: Mapping[str, Any]) -> NodeConfig:
         raft_election_timeout_ms=values["raft_election_timeout_ms"],
         raft_drift_margin_ms=values["raft_drift_margin_ms"],
         read_consistency=values["read_consistency"],
+        follower_reads=values["follower_reads"],
         data_dir=data_dir,
         fsync_policy=values["fsync_policy"],
         fsync_interval_ms=values["fsync_interval_ms"],

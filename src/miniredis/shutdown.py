@@ -64,6 +64,8 @@ async def shutdown(node: MiniRedisNode) -> None:
     #    the commit lock is refused "not primary" instead of being appended to a closed
     #    replicator, and no later write reaches the ledger closed in step 5.
     replicator = node.dispatcher.detach_replicator()
+    if node.dispatcher.write_path.leader_hint is not None:  # P6: "shutting down", not "not ready"
+        node.dispatcher.write_path.leader_hint.stopping = True
     await run(
         replicator.aclose() if replicator is not None else None,
         node.links.close(),

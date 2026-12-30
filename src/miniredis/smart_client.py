@@ -19,6 +19,14 @@ Retry rules (``max_attempts`` total tries, exponential backoff):
   ``UncertainWriteError`` instead of re-sending (a retry could apply the
   write twice or overwrite a newer value). The same for the Raft log's
   ``-ERR write outcome unknown (...)`` reply: the entry may still be committed.
+* **Redirects** (P6, Raft log nodes): ``-LEADER <node-id> <host:port>`` (nothing
+  applied) sends the request to that leader at once, at the address this client already
+  uses for that node id if it knows one (ROLE ``node_id``; the redirect carries the
+  cluster-internal address), else at the one given. ``-TRYAGAIN ...`` (no leader yet,
+  leader not ready, read not confirmed: nothing applied or read) retries after the backoff.
+  A transaction answered ``-LEADER`` (EXEC refused before any 2PC round) is replayed
+  whole on the leader, WATCH included: the pipelined block re-takes its WATCH there, so
+  it is the same as sending the block to the leader first.
 * **Transactions** (``transaction``: WATCH/MULTI/ops/EXEC on one connection)
   follow the write rules: retried elsewhere only if EXEC was definitely not
   executed (connection refused, or "not primary"/"minority" before any 2PC
@@ -36,11 +44,12 @@ from collections.abc import Sequence
 from typing import Any
 
 from miniredis.protocol import CommandParser, ErrorReply, encode_array, encode_bulk_string
+from miniredis.redirect import parse_leader
 
 logger = logging.getLogger(__name__)
 
 # Server errors meaning "this node did not apply the write; another may".
-_RETRYABLE_ERRORS = ("node is not primary", "minority partition", "READONLY", "write not applied")
+_RETRYABLE_ERRORS = ("node is not primary", "minority partition", "READONLY", "write not applied", "TRYAGAIN")
 # Server errors meaning "the write may still be applied": surfaced, never re-sent (P5).
 _OUTCOME_UNKNOWN = "outcome unknown"
 
@@ -82,6 +91,8 @@ class SmartClient:
         self.backoff = backoff
         self.primary: str | None = None
         self.rediscoveries = 0
+        self.redirects = 0  # -LEADER replies followed
+        self.addresses: dict[str, str] = {}  # node id -> the address this client reaches it at
 
     # ── low level ────────────────────────────────────────────────────
 
@@ -142,6 +153,8 @@ class SmartClient:
             return None
         info = json.loads(reply)
         info["address"] = address
+        if info.get("node_id"):
+            self.addresses[info["node_id"]] = address
         return info
 
     # ── discovery ────────────────────────────────────────────────────
@@ -216,14 +229,30 @@ class SmartClient:
             "nodes": nodes,
         }
 
+    def follow(self, message: str) -> bool:
+        """Route to the leader a ``-LEADER`` reply names; False if it is not one."""
+        named = parse_leader(message)
+        if named is None:
+            return False
+        node_id, address = named
+        target = self.addresses.get(node_id, address)
+        if target not in self.nodes:
+            self.nodes.append(target)  # learned, dropped again by refresh_members if it left
+        logger.info("smart client: redirected to leader %s (%s)", node_id, target)
+        self.primary = target
+        self.redirects += 1
+        return True
+
     # ── routed execution ─────────────────────────────────────────────
 
     async def execute(self, *args: str | bytes, write: bool) -> Any:
         raw = [a if isinstance(a, bytes) else str(a).encode() for a in args]
         last: Exception | None = None
+        redirected = False
         for attempt in range(self.max_attempts):
-            if attempt:
+            if attempt and not redirected:
                 await asyncio.sleep(min(self.backoff * 2 ** (attempt - 1), 2.0))
+            redirected = False
             try:
                 address = self.primary or await self.discover()
             except ClusterUnavailableError as exc:
@@ -248,6 +277,9 @@ class SmartClient:
             if isinstance(reply, ErrorReply):
                 if write and _OUTCOME_UNKNOWN in reply.message:
                     raise UncertainWriteError(reply.message)
+                if self.follow(reply.message):
+                    last, redirected = CommandError(reply.message), True
+                    continue
                 if any(marker in reply.message for marker in _RETRYABLE_ERRORS):
                     last, self.primary = CommandError(reply.message), None
                     self.rediscoveries += 1
@@ -277,9 +309,11 @@ class SmartClient:
             commands.append([a if isinstance(a, bytes) else str(a).encode() for a in op])
         commands.append([b"EXEC"])
         last: Exception | None = None
+        redirected = False
         for attempt in range(self.max_attempts):
-            if attempt:
+            if attempt and not redirected:
                 await asyncio.sleep(min(self.backoff * 2 ** (attempt - 1), 2.0))
+            redirected = False
             try:
                 address = self.primary or await self.discover()
             except ClusterUnavailableError as exc:
@@ -312,6 +346,9 @@ class SmartClient:
                         else None
                     )
                     return {"committed": False, "txid": txid, "reason": message.split("aborted: ", 1)[1]}
+                if self.follow(message):  # the whole block (WATCH included) is replayed there
+                    last, redirected = CommandError(message), True
+                    continue
                 if not watch and any(marker in message for marker in _RETRYABLE_ERRORS):
                     last, self.primary = CommandError(message), None
                     self.rediscoveries += 1

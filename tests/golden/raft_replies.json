@@ -1,0 +1,441 @@
+{
+ "raft_follower": [
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$1\r\nv\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "EXISTS",
+    "k"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "SET",
+    "k",
+    "x"
+   ],
+   "reply": "-LEADER node-a <tcp:node-a>\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": "-LEADER node-a <tcp:node-a>\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "EXPIRE",
+    "k",
+    "5"
+   ],
+   "reply": "-LEADER node-a <tcp:node-a>\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1"
+   ],
+   "reply": "-LEADER node-a <tcp:node-a>\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "SET",
+    "a",
+    "1"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "-LEADER node-a <tcp:node-a>\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "STALENESS"
+   ],
+   "reply": "-LEADER node-a <tcp:node-a>\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "READMODE",
+    "STALE",
+    "60000"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$1\r\nv\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "ROLE"
+   ],
+   "reply": "$319\r\n{\"node_id\": \"node-b\", \"role\": \"replica\", \"epoch\": \"<term>\", \"primary\": \"node-a\", \"replication_epoch\": \"<term>\", \"last_applied_sequence\": \"<seq>\", \"gap_detected\": false, \"established\": true, \"last_repair\": null, \"merkle_root\": \"<merkle>\", \"accepts_writes\": false, \"leader_id\": \"node-a\", \"leader_address\": \"<tcp:node-a>\"}\r\n"
+  }
+ ],
+ "raft_follower_reads_off": [
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "-LEADER node-a <tcp:node-a>\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "EXISTS",
+    "k"
+   ],
+   "reply": "-LEADER node-a <tcp:node-a>\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "READMODE",
+    "STALE",
+    "60000"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$1\r\nv\r\n"
+  }
+ ],
+ "raft_leader": [
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$1\r\nv\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "EXISTS",
+    "k"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "EXPIRE",
+    "k",
+    "100"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": ":1\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$-1\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "MULTI"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "SET",
+    "a",
+    "1"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": "+QUEUED\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "EXEC"
+   ],
+   "reply": "*2\r\n+OK\r\n:0\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "a"
+   ],
+   "reply": "$1\r\n1\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "FENCED_SET",
+    "fk",
+    "v",
+    "1:5:2:n1"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "READMODE"
+   ],
+   "reply": "$64\r\n{\"mode\": \"linearizable\", \"max_ms\": null, \"staleness_ms\": \"<ms>\"}\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "READMODE",
+    "STALE",
+    "60000"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "READMODE"
+   ],
+   "reply": "$58\r\n{\"mode\": \"stale\", \"max_ms\": 60000, \"staleness_ms\": \"<ms>\"}\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "a"
+   ],
+   "reply": "$1\r\n1\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "READMODE",
+    "LINEARIZABLE"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "ROLE"
+   ],
+   "reply": "$318\r\n{\"node_id\": \"node-a\", \"role\": \"primary\", \"epoch\": \"<term>\", \"primary\": \"node-a\", \"replication_epoch\": \"<term>\", \"last_applied_sequence\": \"<seq>\", \"gap_detected\": false, \"established\": true, \"last_repair\": null, \"merkle_root\": \"<merkle>\", \"accepts_writes\": true, \"leader_id\": \"node-a\", \"leader_address\": \"<tcp:node-a>\"}\r\n"
+  }
+ ],
+ "raft_leader_unreachable_for_reads": [
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "-TRYAGAIN read not confirmed (leader node-a unreachable)\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "READMODE",
+    "STALE",
+    "60000"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-b",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "$1\r\nv\r\n"
+  }
+ ],
+ "raft_no_leader": [
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "SET",
+    "k",
+    "v"
+   ],
+   "reply": "-TRYAGAIN no leader elected yet\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "DEL",
+    "k"
+   ],
+   "reply": "-TRYAGAIN no leader elected yet\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "-TRYAGAIN no leader elected yet\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "EXISTS",
+    "k"
+   ],
+   "reply": "-TRYAGAIN no leader elected yet\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "STALENESS"
+   ],
+   "reply": "-TRYAGAIN no leader elected yet\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "READMODE",
+    "STALE",
+    "60000"
+   ],
+   "reply": "+OK\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "GET",
+    "k"
+   ],
+   "reply": "-ERR stale read refused: this node has not caught up with a leader yet\r\n"
+  },
+  {
+   "node": "node-a",
+   "conn": "c1",
+   "command": [
+    "ROLE"
+   ],
+   "reply": "$301\r\n{\"node_id\": \"node-a\", \"role\": \"replica\", \"epoch\": \"<term>\", \"primary\": null, \"replication_epoch\": \"<term>\", \"last_applied_sequence\": \"<seq>\", \"gap_detected\": false, \"established\": true, \"last_repair\": null, \"merkle_root\": \"<merkle>\", \"accepts_writes\": false, \"leader_id\": null, \"leader_address\": null}\r\n"
+  }
+ ]
+}

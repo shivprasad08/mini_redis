@@ -14,7 +14,7 @@ Last updated: 2026-12-30, on `feat/p6-reads-redirects-sessions` (from `main` at 
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
 | P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Done (PR #28, merged 2026-12-29) |
-| P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | In progress (plan approved 2026-12-30): milestone A (reads) done; B (redirects), C (sessions) next |
+| P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | In progress (plan approved 2026-12-30): milestones A (reads) and B (redirects) committed; C (sessions) next |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
 | P8 | Not defined yet | — |
 | P9 | Throughput: the commit lock held across the quorum round trip (f) | Planned |
@@ -310,6 +310,45 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      nodes; image built before the lease answer to ReadIndex was added); seed 2 on the
      final code linearizable, 22,748 ok / 244 unknown / 1,032 fail
      (`artifacts/chaos/20261230-083123-n3-quorum-s2`).
+   - Milestone A approved 2026-12-30 (committed 61ec6ee), including ReadIndex on the
+     election service and the lease-answered follower ReadIndex. Required before the
+     final P6 push: the read simulator at 1,000 random seeds (batched); the 30-seed
+     `--reads any` stress shape on the final code (0 violations, 0 inconclusive); item-a
+     and item-p still 0/30. Milestone B: the golden harness runs a real Raft node with
+     its log (leader and follower cases); show the full golden diff before re-recording.
+     PR description must say: GET/EXISTS on a deposed or partitioned node now answers
+     -TRYAGAIN instead of serving possibly stale local data.
+   Milestone B (redirects), approved 2026-12-30 (both extra TRYAGAIN replies, the
+   raft_replies.json golden file, READMODE's integer max_ms):
+   - `miniredis/redirect.py` (`LeaderHint`, installed by `log_wiring` on Raft log nodes
+     only): `-LEADER <node-id> <host:port>`, `-TRYAGAIN no leader elected yet`,
+     `-TRYAGAIN leader not ready yet` (elected, NOOP not applied), `-TRYAGAIN node is
+     shutting down` (set by shutdown when it detaches the write path). Used by every
+     write refusal (`WritePath.not_primary`), FENCED_SET, EXEC, STALENESS and, with
+     `follower_reads = false` (`--no-follower-reads`), GET/EXISTS on a follower. ROLE
+     adds `leader_id`, `leader_address`. Bully/Ring replies unchanged.
+   - Smart client (and the gateway through it) follows `-LEADER` at once, preferring the
+     address it knows for that node id; retries `-TRYAGAIN` after the backoff. CLI follows
+     `-LEADER` (`--no-redirect`, `--node ID=HOST:PORT` for Docker); the sharded REPL moved
+     to `cli_sharded.py` unchanged (module size).
+   - Item (d) fixed: the README demonstration says the CLI follows the redirect; the strict
+     xfail is replaced by `test_d_readme_three_node_demonstration_reaches_the_leader`,
+     which starts the nodes from the README and runs the README's CLI session.
+   - Golden: `tests/test_golden_raft.py` records replies from a real 3-node Raft cluster
+     (leader, follower, follower reads off, leader unreachable for reads, no leader) into
+     `tests/golden/raft_replies.json` (recorded from the approved candidate, identical;
+     reproduced 20/20). `tests/golden/replies.json` unchanged.
+   - Confirmed by tests before commit: a transaction refused by a follower (-LEADER at
+     EXEC) is replayed whole on the leader by the smart client and the gateway, WATCH
+     included (the pipelined block re-takes it there; before P6 a WATCH transaction was
+     not retried after "not primary"); retry helpers retry only pre-apply refusals and
+     surface "outcome unknown" after one send (smart client after a redirect, writes and
+     transactions; `refused_not_leader` for the test helpers); a deposed leader answers
+     -TRYAGAIN no leader elected yet while it knows none (also after the other side
+     elected node-c) and -LEADER node-c once it hears node-c.
+   - Tests that matched `-ERR node is not primary` on Raft nodes now accept the redirects
+     (`refused_not_leader`, `REFUSED` in test_leader_recovery); exact replies asserted in
+     test_raft_history, test_raft_lease, test_node_stop.
    - Read latency (`scripts/bench_reads.py`, reported only, one event loop, 6,000 reads
      each, `artifacts/bench/reads-20261230-083442.json`): p50 / p99 lease 0.24 / 1.85 ms,
      ReadIndex 0.27 / 4.68 ms, follower 1.53 / 5.73 ms, stale 0.36 / 1.81 ms.

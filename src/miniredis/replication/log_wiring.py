@@ -20,6 +20,7 @@ from miniredis.election.raft import RaftElection
 from miniredis.election.raft_reads import RaftReads
 from miniredis.ledger import LedgerRecord
 from miniredis.ledger_replay import replay_log
+from miniredis.redirect import LeaderHint
 from miniredis.replication.node_log import NodeLog
 
 
@@ -32,8 +33,16 @@ def attach_node_log(node: Any) -> None:
     log.on_safety_violation = lambda reason: fail_stop.halt(node, reason, cause="log safety check failed")
     node.replica_servicer.attach_node_log(log)
     node.election.node_log = log
-    reads = RaftReads(node.election, log, consistency=node._config.read_consistency)
-    node.election.reads = reads
+    election = node.election
+    hint = LeaderHint(node.node_id, lambda: (election.current_primary_id, election.current_primary_address))
+    node.dispatcher.write_path.leader_hint = hint  # P6: -LEADER / -TRYAGAIN instead of "not primary"
+    reads = RaftReads(
+        election,
+        log,
+        consistency=node._config.read_consistency,
+        redirect=None if node._config.follower_reads else hint.reply,
+    )
+    election.reads = reads
     node.dispatcher.set_reads(reads)  # P6: linearizable GET and EXISTS
 
 

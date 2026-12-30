@@ -35,6 +35,7 @@ from miniredis.protocol import Command
 from miniredis.pubsub import PubSub
 from miniredis.storage import Store
 from tests.test_leader_recovery import (
+    REFUSED,
     FaultInjector,
     LocalCluster,
     _free_ports,
@@ -281,7 +282,7 @@ async def test_split_brain_safety_after_join(mcluster) -> None:
         assert not cluster.write_authorized()
         await asyncio.sleep(0.05)
     for node in ALL:
-        assert (await cluster.command(node, "SET", "k", "v")).startswith(b"-ERR")
+        assert (await cluster.command(node, "SET", "k", "v")).startswith(REFUSED)
     assert not cluster.same_epoch_overlap
 
 
@@ -315,7 +316,7 @@ async def test_quorum_writes_use_the_new_majority(mcluster) -> None:
     await _wait_until(
         lambda: not cluster.nodes["node-a"].write_gate.can_serve_writes, 10, "2 of 4 is a minority"
     )
-    assert (await cluster.command("node-a", "SET", "k2", "v")).startswith(b"-ERR")
+    assert (await cluster.command("node-a", "SET", "k2", "v")).startswith(REFUSED)
 
 
 async def test_restart_preserves_voter_configuration(mcluster) -> None:
@@ -625,7 +626,7 @@ async def test_four_voters_need_three_to_elect(mcluster, election_algo: str) -> 
     assert cluster.primaries() == [] or not any(
         cluster.nodes[n].write_gate.can_serve_writes for n in cluster.primaries()
     ), "2 of 4 voters must not elect a write-accepting primary"
-    assert (await cluster.command("node-d", "SET", "k", "v")).startswith(b"-ERR")
+    assert (await cluster.command("node-d", "SET", "k", "v")).startswith(REFUSED)
 
 
 async def test_ping_req_is_answered() -> None:
