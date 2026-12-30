@@ -915,6 +915,7 @@ Leaders are elected with Raft ([raft_core.py](src/miniredis/election/raft_core.p
 | `raft_heartbeat_ms` (H) | 150 | H ≤ L/5 |
 | `raft_election_timeout_ms` (T_min) | 1500 | timeouts drawn from [T_min, 2·T_min] |
 | `raft_drift_margin_ms` | 500 | 0 < margin < T_min; lease L = T_min − margin = 1000 ms |
+| `raft_first_election_timeout_ms` | unset (20–40% of T_min) | the `--role primary` node's first timeout, drawn from [x, 2x]; > 0 |
 
 The rules are checked when the config loads. Evidence: [test_raft.py](tests/test_raft.py), [test_raft_history.py](tests/test_raft_history.py), [test_raft_lease.py](tests/test_raft_lease.py), and 1,000 seeded simulations with crashes, restarts, partitions and leader stalls ([test_raft_sim.py](tests/test_raft_sim.py); `python -m miniredis.testing.raft_sim --runs 1000`).
 

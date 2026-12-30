@@ -64,6 +64,8 @@ class NodeConfig:
     raft_heartbeat_ms: int = 150
     raft_election_timeout_ms: int = 1500
     raft_drift_margin_ms: int = 500
+    # The --role primary node's first timeout, drawn from [x, 2x]; None: 20-40% of T_min.
+    raft_first_election_timeout_ms: int | None = None
     # P6: linearizable reads; "lease" serves a leader's reads under its lease, else
     # ReadIndex; "readindex" always confirms leadership with a heartbeat round.
     read_consistency: ReadConsistency = "lease"
@@ -260,6 +262,7 @@ def node_config_from_settings(values: Mapping[str, Any]) -> NodeConfig:
         raft_heartbeat_ms=values["raft_heartbeat_ms"],
         raft_election_timeout_ms=values["raft_election_timeout_ms"],
         raft_drift_margin_ms=values["raft_drift_margin_ms"],
+        raft_first_election_timeout_ms=values["raft_first_election_timeout_ms"],
         read_consistency=values["read_consistency"],
         follower_reads=values["follower_reads"],
         data_dir=data_dir,
@@ -287,14 +290,14 @@ def load_config(argv: Sequence[str] | None = None, environ: Mapping[str, str] | 
 
 
 def check_raft_timings(config: NodeConfig) -> None:
-    """The lease is safe only with H <= L/5 and 0 < margin < T_min (see raft_core)."""
-    from miniredis.election.raft_core import RaftTimings
+    """The lease is safe only with H <= L/5 and 0 < margin < T_min (see raft_core); a
+    first election timeout, when set, is positive."""
+    from miniredis.election.factory import raft_timings
 
+    first = config.raft_first_election_timeout_ms
+    if first is not None and first <= 0:
+        raise ConfigError("raft timings: the first election timeout must be positive")
     try:
-        RaftTimings(
-            heartbeat_s=config.raft_heartbeat_ms / 1000.0,
-            election_timeout_s=config.raft_election_timeout_ms / 1000.0,
-            drift_margin_s=config.raft_drift_margin_ms / 1000.0,
-        ).check()
+        raft_timings(config)
     except ValueError as exc:
         raise ConfigError(f"raft timings: {exc}") from None

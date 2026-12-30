@@ -19,7 +19,13 @@ import pytest
 
 from miniredis import ledger as ledger_module
 from miniredis.ledger import verify_file
-from tests.test_leader_recovery import _free_ports, _wait_until, leader_write, setup_write
+from tests.test_leader_recovery import (
+    PRODUCTION_RAFT_TIMING,
+    _free_ports,
+    _wait_until,
+    leader_write,
+    setup_write,
+)
 from tests.test_ledger_fsync import GatedFsync
 from tests.test_persistence import _cmd, _single_node, pcluster  # noqa: F401
 
@@ -34,7 +40,7 @@ def _gate(node) -> GatedFsync:
 
 
 async def test_slow_fsyncs_do_not_stall_the_loop_or_cost_the_leader_its_lease(pcluster) -> None:  # noqa: F811
-    cluster = await pcluster(write_mode="quorum")
+    cluster = await pcluster(write_mode="quorum", raft_timing=PRODUCTION_RAFT_TIMING)
     term = cluster.nodes["node-a"].election.election_epoch
 
     def slow(fd: int) -> None:

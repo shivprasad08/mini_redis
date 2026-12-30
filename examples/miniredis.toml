@@ -41,6 +41,7 @@ election_algo = "raft"          # or the "bully" / "ring" comparison modes (lab_
 raft_heartbeat_ms = 150         # Raft heartbeat H                                    (--raft-heartbeat-ms)
 raft_election_timeout_ms = 1500 # Raft minimum election timeout T_min                 (--raft-election-timeout-ms)
 raft_drift_margin_ms = 500      # Raft lease = T_min - margin; H <= lease / 5         (--raft-drift-margin-ms)
+# raft_first_election_timeout_ms = 300  # --role primary: first timeout in [x, 2x]; default 20-40% of T_min   (--raft-first-election-timeout-ms)
 read_consistency = "lease"      # P6 reads: lease (leader fast path, else ReadIndex) or readindex   (--read-consistency)
 follower_reads = true           # P6: false redirects a follower's GET/EXISTS to the leader   (--follower-reads / --no-follower-reads)
 mutex_algo = "ricart-agrawala"  # "ricart-agrawala" or "centralized"                  (--mutex-algo)

@@ -428,6 +428,18 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    ran alongside (6 rounds, all passed), 30/30 in python:3.11 and 3.13 containers; gate
    (CI's lint: ruff 0.17.7, mypy 2.5.0) lint ok, 2184 passed.
    See flaky_tests.md.
+9. `test/suite-raft-timing`: CI run 52699756972 (windows) failed three more tests on lease
+   step-downs (an in-process cluster's shared event loop stalled past the 1 s lease).
+   In-process test clusters now default to `TEST_RAFT_TIMING` (tests/test_leader_recovery.py):
+   T_min 4 s, H 300 ms, margin 1 s, so a 3 s lease, and node-a's first timeout 300-600 ms
+   through the new optional setting `raft_first_election_timeout_ms` (unset: 20-40% of T_min
+   as before; production defaults unchanged). `steer_election`, `wait_for_leader` and
+   `election_bound` scale with T_min. Tests that measure lease, election, stickiness or
+   failover timing pin `PRODUCTION_RAFT_TIMING`. Results: with loop stalls of 0.8-2.0 s
+   injected, the three CI tests failed 20/20 + 5/20 before (167 lease step-downs) and passed
+   20/20 after (0 step-downs); 10 loaded full-suite rounds on Windows 0 failures; cluster
+   setup median ~0.5 s before and after; single-process wall time 640 s -> 790 s (+23%,
+   paired runs). Also fixed two test setups the loaded rounds exposed (flaky_tests.md).
 
 ## Ledger fsync off the event loop: behaviour
 

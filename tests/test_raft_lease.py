@@ -14,10 +14,12 @@ import asyncio
 import math
 import random
 import time
+from dataclasses import replace
 
 import pytest
 
 from miniredis.config import ConfigError
+from miniredis.election.factory import raft_timings
 from miniredis.election.raft_core import (
     FOLLOWER,
     LEADER,
@@ -31,6 +33,7 @@ from tests.test_config import load as load_config
 from tests.test_leader_recovery import (  # noqa: F401
     NODE_IDS,
     NOT_PRIMARY,
+    PRODUCTION_RAFT_TIMING,
     _bootstrap,
     _wait_until,
     assert_one_primary_observed,
@@ -96,6 +99,23 @@ def test_unsafe_lease_numbers_are_a_config_error(heartbeat: int, timeout: int, m
     }
     with pytest.raises(ConfigError, match="raft timings"):
         load_config(env=env)
+
+
+@pytest.mark.parametrize(
+    ("t_min", "first", "expected"),
+    [(1500, None, (0.3, 0.6)), (4000, None, (0.8, 1.6)), (4000, 300, (0.3, 0.6)), (1500, 50, (0.05, 0.1))],
+)
+def test_the_primary_first_timeout_is_a_fraction_of_t_min_unless_set(t_min, first, expected) -> None:
+    """Only the --role primary node is biased; an explicit first timeout x is drawn from
+    [x, 2x] whatever T_min is (in-process test clusters keep it short with a longer T_min)."""
+    env = {"MINIREDIS_RAFT_ELECTION_TIMEOUT_MS": str(t_min)}
+    if first is not None:
+        env["MINIREDIS_RAFT_FIRST_ELECTION_TIMEOUT_MS"] = str(first)
+    primary = raft_timings(replace(load_config(env=env), role="primary"))
+    assert primary.first_timeout_s == pytest.approx(expected)
+    assert raft_timings(replace(load_config(env=env), role="replica")).first_timeout_s is None
+    with pytest.raises(ConfigError, match="first election timeout must be positive"):
+        load_config(env={**env, "MINIREDIS_RAFT_FIRST_ELECTION_TIMEOUT_MS": "0"})
 
 
 # ── stickiness ──────────────────────────────────────────────────────────────
@@ -178,7 +198,7 @@ def test_a_cut_off_leader_loses_its_lease_before_anyone_else_can_win(seed: int) 
 async def test_a_partitioned_leader_stops_writing_before_another_node_is_elected(
     raft_cluster,  # noqa: F811
 ) -> None:
-    cluster = raft_cluster()
+    cluster = raft_cluster(raft_timing=PRODUCTION_RAFT_TIMING)
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
     old = cluster.nodes[leader]
@@ -207,7 +227,7 @@ async def test_a_stalled_leader_refuses_the_first_command_after_its_lease_ran_ou
     """An event-loop stall (a long fsync, a GC pause): no write after the lease, even
     one handled before the ticker or any heartbeat reply gets to run. The gate's lease
     check steps the leader down synchronously, so it answers as any non-leader."""
-    cluster = raft_cluster()
+    cluster = raft_cluster(raft_timing=PRODUCTION_RAFT_TIMING)
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
     node = cluster.nodes[leader]
@@ -227,7 +247,7 @@ async def test_an_asymmetric_cut_does_not_depose_a_leader_the_majority_still_hea
     """Only the a<->c link fails. node-b still hears node-a, so it is sticky and refuses
     node-c's pre-vote: node-a stays the only leader and no term moves. (Bully elects
     node-c here: test_asymmetric_partition_fences_stale_primary.)"""
-    cluster = raft_cluster(write_mode="quorum")
+    cluster = raft_cluster(write_mode="quorum", raft_timing=PRODUCTION_RAFT_TIMING)
     await cluster.start(*NODE_IDS)
     await steer_election(cluster, "node-a")
     term = cluster.nodes["node-a"].election.election_epoch
@@ -247,7 +267,7 @@ async def test_a_write_that_finds_the_lease_expired_steps_the_leader_down_at_onc
     synchronously: the write is refused as by any node that knows no leader (P6:
     "-TRYAGAIN no leader elected yet", never "minority partition") with nothing applied,
     and leader_write recovers by re-steering."""
-    cluster = cluster_factory()
+    cluster = cluster_factory(raft_timing=PRODUCTION_RAFT_TIMING)
     await _bootstrap(cluster)
     node_a = cluster.nodes["node-a"]
     election, write_path = node_a.election, node_a.dispatcher.write_path
