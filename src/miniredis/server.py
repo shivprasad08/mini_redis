@@ -34,6 +34,7 @@ import logging
 import sys
 from collections.abc import Awaitable, Callable
 
+from miniredis.client_connections import ClientConnections
 from miniredis.config import ConfigError, load_config
 from miniredis.config import finite_float as finite_float  # re-exported: tests and scripts import it here
 from miniredis.config import non_negative_finite_float as non_negative_finite_float  # re-exported
@@ -169,7 +170,7 @@ async def run_server(
     port: int = 6380,
     handler: CommandHandler | None = None,
     on_disconnect: DisconnectHandler | None = None,
-    clients: set[asyncio.StreamWriter] | None = None,
+    clients: ClientConnections | None = None,
 ) -> asyncio.Server:
     """Create, start, and return the ``asyncio.Server``.
 
@@ -181,8 +182,8 @@ async def run_server(
         Command execution callback.  Falls back to
         :func:`placeholder_handle_command` when ``None``.
     clients:
-        Kept up to date with the open client connections, for
-        :func:`close_clients`.
+        Kept up to date with the open client connections and their handler
+        tasks; ``clients.close(server)`` ends them all.
 
     Returns
     -------
@@ -202,8 +203,9 @@ async def run_server(
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        if clients is not None:
-            clients.add(writer)
+        if clients is not None and not clients.admit(writer):
+            writer.transport.abort()  # accepted just before the server stopped listening
+            return
         try:
             await handle_connection(reader, writer, cmd_handler, disconnect_handler)
         finally:
@@ -220,25 +222,6 @@ async def run_server(
     logger.info("mini-redis server listening on %s", addrs)
 
     return server
-
-
-async def close_clients(
-    server: asyncio.AbstractServer, clients: set[asyncio.StreamWriter], wait_seconds: float = 1.0
-) -> None:
-    """Close every client connection of a server that no longer listens, and wait for it.
-
-    Since Python 3.12 ``Server.wait_closed()`` waits until every connection has ended, so
-    calling it alone hangs for as long as one client stays connected. A connection whose
-    client does not read its replies within *wait_seconds* is aborted.
-    """
-    for writer in clients:
-        writer.close()  # flushes what is already written
-    try:
-        await asyncio.wait_for(server.wait_closed(), wait_seconds)
-    except TimeoutError:
-        for writer in clients:
-            writer.transport.abort()
-        await server.wait_closed()
 
 
 # ──────────────────────────────────────────────────────────────────────

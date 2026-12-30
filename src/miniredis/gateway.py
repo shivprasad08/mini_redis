@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from miniredis.client_connections import ClientConnections
 from miniredis.protocol import ErrorReply
 from miniredis.smart_client import (
     ClusterUnavailableError,
@@ -319,18 +320,62 @@ def _json(status: int, payload: Any) -> tuple[int, str, bytes]:
     return status, "application/json", json.dumps(payload).encode()
 
 
+class GatewayServer:
+    """The gateway's listening server, its connection handlers tracked: wait_closed()
+    returns once every handler has ended (bounded, client_connections), so a client
+    that never sends its request or never reads the reply cannot keep one running.
+    asyncio.Server alone waits for the connections (Python 3.12+), not their tasks."""
+
+    def __init__(self, server: asyncio.Server, clients: ClientConnections) -> None:
+        self._server, self._clients = server, clients
+
+    @property
+    def sockets(self) -> tuple[Any, ...]:
+        return tuple(self._server.sockets)
+
+    def close(self) -> None:
+        self._clients.closing = True
+        self._server.close()
+
+    async def wait_closed(self) -> None:
+        await self._clients.close(self._server)
+
+    async def serve_forever(self) -> None:
+        """Until cancelled; the caller then closes (asyncio's own serve_forever() would
+        wait in wait_closed() for every connected client)."""
+        await asyncio.Event().wait()
+
+    async def __aenter__(self) -> GatewayServer:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.close()
+        await self.wait_closed()
+
+
 async def serve(
     nodes: list[str],
     host: str,
     port: int,
     max_attempts: int = 10,
     timeout: float = 2.0,  # noqa: ASYNC109  # the timeout parameter is intentional public API
-) -> asyncio.AbstractServer:
+) -> GatewayServer:
     # Default retry budget (~10 s with backoff) rides through a primary election.
     gateway = Gateway(SmartClient(nodes, timeout=timeout, max_attempts=max_attempts, backoff=0.25))
-    server = await asyncio.start_server(gateway.handle, host, port)
+    clients = ClientConnections()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if not clients.admit(writer):
+            writer.transport.abort()  # accepted just before the server stopped listening
+            return
+        try:
+            await gateway.handle(reader, writer)
+        finally:
+            clients.discard(writer)
+
+    server = await asyncio.start_server(handle, host, port)
     logger.info("HTTP gateway on http://%s:%s (cluster: %s)", host, port, ", ".join(nodes))
-    return server
+    return GatewayServer(server, clients)
 
 
 def main(argv: list[str] | None = None) -> None:

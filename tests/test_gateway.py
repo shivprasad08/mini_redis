@@ -9,6 +9,7 @@ import pytest
 
 from miniredis.gateway import serve
 from tests.test_leader_recovery import NODE_IDS, LocalCluster, _free_ports, steer_election
+from tests.test_node_stop import _running_handlers
 
 
 async def http(
@@ -185,3 +186,33 @@ async def test_a_transaction_sent_to_a_follower_is_replayed_on_the_leader(gatewa
     finally:
         server.close()
         await server.wait_closed()
+
+
+async def test_closing_the_gateway_leaves_no_request_handler_running() -> None:
+    """A client that connects and never sends its request keeps its handler waiting in
+    readline(): wait_closed() returns only once every handler has ended, within the
+    bound (client_connections), as Node.stop() does for the client port."""
+    from miniredis.client_connections import ABORT_SECONDS, FLUSH_SECONDS
+
+    port, unreachable = _free_ports(2)
+    server = await serve([f"127.0.0.1:{unreachable}"], "127.0.0.1", port, max_attempts=1, timeout=0.2)
+    _, silent = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        await _wait_for_handlers(1)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        server.close()
+        await asyncio.wait_for(server.wait_closed(), 10)
+        took = loop.time() - started
+        assert _running_handlers("serve.<locals>.handle") == [], "no handler outlives wait_closed()"
+        assert took < FLUSH_SECONDS + 2 * ABORT_SECONDS + 1, f"closing took {took:.2f}s"
+    finally:
+        silent.transport.abort()
+
+
+async def _wait_for_handlers(count: int) -> None:
+    for _ in range(200):
+        if len(_running_handlers("serve.<locals>.handle")) == count:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"expected {count} running gateway handler(s)")
