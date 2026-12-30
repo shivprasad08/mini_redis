@@ -59,6 +59,7 @@ fsync_policy = "always"         # "always" | "batch" | "interval"               
 # snapshot_log_bytes = 67108864     # snapshot after this much new log         (--snapshot-log-bytes)
 # snapshot_log_entries = 100000     # ... or this many applied entries         (--snapshot-log-entries)
 # snapshot_trailing_entries = 1000  # applied entries kept for lagging followers (--snapshot-trailing-entries)
+# snapshot_hold_ms = 500            # async leader: longest hold of early applies (--snapshot-hold-ms)
 
 # ── teaching and demo knobs ───────────────────────────────────────────────────
 lab_mode = true                 # teaching mechanisms (RA locks, SNAPSHOT, time sync, ring,  (--lab-mode /

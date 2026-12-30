@@ -234,6 +234,14 @@ SETTINGS: tuple[Setting, ...] = (
         "gets AppendEntries instead of a whole snapshot",
     ),
     Setting(
+        "snapshot_hold_ms",
+        "--snapshot-hold-ms",
+        "int",
+        500,
+        "P7: async mode: the longest a leader applies new writes at commit (not at append) so a "
+        "snapshot captures committed state; then they are applied and the snapshot retried later",
+    ),
+    Setting(
         "seeds",
         "--seed",
         "list",

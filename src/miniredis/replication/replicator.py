@@ -60,9 +60,9 @@ logger = logging.getLogger(__name__)
 # Default timeout for GetProgress RPCs (seconds).
 _PROGRESS_RPC_TIMEOUT = 2.0
 
-
 # Max writes queued on one healthy replica link before an async write waits.
 ASYNC_LINK_BACKLOG_LIMIT = 64
+WRITE_TIMEOUT_SECONDS = 2.0  # how long a write waits for replication before its outcome is unknown
 
 # Outcome of one quorum replication call.
 _APPLIED = "applied"
@@ -91,7 +91,7 @@ class Replicator:
         targets: list[str],
         total_cluster_size: int,
         write_mode: Literal["async", "quorum"] = "async",
-        write_timeout_seconds: float = 2.0,
+        write_timeout_seconds: float = WRITE_TIMEOUT_SECONDS,
         simulate_latency_ms: float = 0.0,
         write_gate: WriteAdmissionGate | None = None,
         rpc_filter: Callable[[str, str], bool] | None = None,

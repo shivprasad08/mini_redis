@@ -1,8 +1,9 @@
 """Snapshots and log compaction on a Raft node (P7, Raft §7).
 
-Trigger: after entries are applied (``NodeLog.on_applied_entries``), once the ledger
-grew by ``snapshot_log_bytes`` or ``snapshot_log_entries`` entries were applied since
-the last snapshot. One snapshot at a time.
+Trigger: after entries are applied, at commit or early by an async leader
+(``NodeLog.on_applied_entries``), once the ledger grew by ``snapshot_log_bytes`` or
+``snapshot_log_entries`` entries were applied since the last snapshot. One snapshot at
+a time.
 
 Taking one:
 
@@ -11,7 +12,11 @@ Taking one:
    position (applied == commit: committed state only. An async leader that applied
    entries at append, ahead of the commit, first holds early applies: its new writes
    are applied at commit, as in quorum mode, until the commit catches up; the next
-   apply then captures and early applies resume), the ledger's chain head
+   apply then captures and early applies resume. Async writes never stall on a
+   snapshot: a hold starts only while the commit is moving (it moved in the last
+   ``hold_s``) and lasts at most ``hold_s`` (below the write timeout); then the held
+   writes are applied at once and the next hold waits ``backoff`` (doubling up to
+   ``MAX_BACKOFF_S``) and for the commit to move again), the ledger's chain head
    right after that entry, and where this node's ledger continues from it: the record
    count (the snapshot holds every record up to it) and the first record of the
    uncommitted tail (entries after the snapshot's position written before it);
@@ -49,6 +54,7 @@ from miniredis.state_snapshot_files import SnapshotFiles, SnapshotInfo, file_nam
 logger = logging.getLogger(__name__)
 
 Position = tuple[int, int]
+MAX_BACKOFF_S = 30.0
 
 
 @dataclass(frozen=True)
@@ -56,6 +62,7 @@ class Thresholds:
     log_bytes: int = 64 * 1024 * 1024
     log_entries: int = 100_000
     trailing_entries: int = 1_000
+    hold_s: float = 0.5  # the longest an async leader holds early applies for a snapshot
 
 
 @dataclass
@@ -86,8 +93,15 @@ class Compactor:
     previous: SnapshotInfo | None = None
     fault: Callable[[str], None] | None = None  # tests: raise at a named step (a crash)
     history: list[dict[str, Any]] = field(default_factory=list)  # the last snapshots taken
+    holds: int = 0  # async leader: holds started, and abandoned (the commit did not catch up)
+    holds_abandoned: int = 0
     _entries: int = 0
     _bytes_mark: int = 0
+    _commit_seen: Position = (0, 0)
+    _commit_moved_at: float = float("-inf")
+    _retry_at: float = float("-inf")
+    _backoff: float = 0.0
+    _hold_timer: asyncio.TimerHandle | None = None
     _task: asyncio.Task[None] | None = None
     _closed: bool = False
     _candidates: list[_Candidate] = field(default_factory=list)
@@ -96,6 +110,8 @@ class Compactor:
 
     def on_applied(self, count: int) -> None:
         self._entries += count
+        if self.node_log.commit != self._commit_seen:
+            self._commit_seen, self._commit_moved_at = self.node_log.commit, time.monotonic()
         if self.due():
             self.trigger()
 
@@ -119,9 +135,10 @@ class Compactor:
         if log.ahead > log.applied:
             # An async leader applied entries at append, before their commit: hold early
             # applies until the commit catches up, then capture (next apply retries).
-            log.hold_speculative = True
+            if not log.hold_speculative:
+                self._start_hold()
             return False
-        log.hold_speculative = False
+        self._end_hold()
         if self.latest is not None and log.applied <= self.latest.position:
             return False
         started = time.perf_counter()
@@ -131,6 +148,42 @@ class Compactor:
         self._bytes_mark = self.ledger.durable_offset if self.ledger is not None else 0
         self._task = asyncio.get_running_loop().create_task(self._persist(snap, local, pause_ms))
         return True
+
+    def _start_hold(self) -> None:
+        now = time.monotonic()
+        if now < self._retry_at or now - self._commit_moved_at > self.thresholds.hold_s:
+            return  # backing off, or the commit is not moving: holding would only stall writes
+        self.node_log.hold_speculative = True
+        self.holds += 1
+        self._hold_timer = asyncio.get_running_loop().call_later(self.thresholds.hold_s, self._hold_expired)
+
+    def _end_hold(self) -> None:
+        if self._hold_timer is not None:
+            self._hold_timer.cancel()
+            self._hold_timer = None
+        if self.node_log.hold_speculative:
+            self.node_log.hold_speculative = False
+            self._backoff = 0.0
+
+    def _hold_expired(self) -> None:
+        """The commit did not catch up in time: give up this attempt, answer the held
+        writes now, and try again later (backoff, and only once the commit moves)."""
+        self._hold_timer = None
+        if not self.node_log.hold_speculative:
+            return
+        self.holds_abandoned += 1
+        self._backoff = min(MAX_BACKOFF_S, max(self.thresholds.hold_s, self._backoff * 2))
+        self._retry_at = time.monotonic() + self._backoff
+        released = self.node_log.release_hold()
+        self._entries += released
+        logger.warning(
+            "Node %s: snapshot deferred: the commit did not catch up within %.2fs "
+            "(%d held writes applied now; retry in %.1fs)",
+            self.node_id,
+            self.thresholds.hold_s,
+            released,
+            self._backoff,
+        )
 
     def capture(self) -> tuple[SnapshotState, dict[str, Any]]:
         """The state, its chain head and this node's ledger anchor, in one synchronous step."""
@@ -225,6 +278,10 @@ class Compactor:
     async def aclose(self) -> None:
         """Stop: a snapshot being written finishes (its file stays valid), no cut after."""
         self._closed = True
+        if self._hold_timer is not None:
+            self._hold_timer.cancel()
+            self._hold_timer = None
+            self.node_log.release_hold()
         if self._task is not None:
             await asyncio.gather(self._task, return_exceptions=True)
         await self.files.close()

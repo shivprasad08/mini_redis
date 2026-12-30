@@ -14,7 +14,10 @@
 * async mode (option A): the leader applies its own writes when it appends them
   (``speculative``), ahead of the commit; they are skipped when they commit. If such
   an entry is later truncated (the leader was deposed), the store holds a write the
-  log no longer has: the node flags a history mismatch and re-syncs by snapshot;
+  log no longer has: the node flags a history mismatch and re-syncs by snapshot.
+  P7: a snapshot captures committed state only, so the compactor may *hold* early
+  applies (new writes apply at commit) until the commit catches up; the hold is
+  bounded, and ``release_hold`` applies the held writes at once;
 * restart: ``load`` takes the ledger's replay result: the applied position becomes
   the log's base and the uncommitted tail its entries;
 * the truncate invariant: a log is truncated only by a leader's AppendEntries
@@ -89,12 +92,14 @@ class NodeLog:
         self.ahead: Position = ORIGIN  # async leader: applied at append up to here, maybe uncommitted
         # P7: while set, an async leader applies new writes at commit, so its applied state
         # catches up with the commit and a snapshot can capture committed state only
+        # (bounded by the compactor, which calls release_hold when the time is up)
         self.hold_speculative = False
         self.leader_term: int | None = None  # the term this node leads (set by its LogReplicator)
         self.on_safety_violation: Callable[[str], None] | None = None  # halts the node
         self.halted = ""  # fail-stop (fail_stop.halt): refuse AppendEntries until restart
         self.after_apply: Callable[[], None] | None = None  # the applied position moved (P6 reads)
-        self.on_applied_entries: Callable[[int], None] | None = None  # P7: compaction.Compactor
+        # P7: compaction.Compactor; called with the entries newly applied (committed or early)
+        self.on_applied_entries: Callable[[int], None] | None = None
         # P6 stale reads: when this node last had applied everything its leader had
         # committed, as of a message (AppendEntries or heartbeat) received then.
         self.caught_up_at: float | None = None
@@ -135,7 +140,22 @@ class NodeLog:
             if early and self.log.before(entry.position) <= max(self.applied, self.ahead):
                 self.ahead = entry.position
                 self._apply_own(entry)
+                if self.on_applied_entries is not None:
+                    self.on_applied_entries(1)
         return entry, record, future
+
+    def release_hold(self) -> int:
+        """End a hold: apply at once the leader's writes appended while it lasted (their
+        clients are answered now, not at commit). Returns how many were applied."""
+        self.hold_speculative = False
+        count = 0
+        for entry in self.log.after(max(self.applied, self.ahead), len(self.log.entries)):
+            if entry.position not in self._own:
+                break  # not this leader's write: only the commit applies it
+            self.ahead = entry.position
+            self._apply_own(entry)
+            count += 1
+        return count
 
     def drop_unsent(self, position: Position) -> list[Entry]:
         """The leader drops its entry at *position* and every later one (none was sent to
@@ -159,6 +179,7 @@ class NodeLog:
 
     def abandon(self, exc: BaseException) -> None:
         """Leadership ended: pending client writes get *exc* (their outcome is unknown)."""
+        self.hold_speculative = False
         for position in list(self._own):
             self._fail(position, exc)
 
@@ -226,9 +247,11 @@ class NodeLog:
     def apply_committed(self) -> list[Entry]:
         """Apply every committed entry not applied yet, then record the commit."""
         applied = self.log.take_committed()
+        fresh = 0
         for entry in applied:
             if entry.position <= self.ahead:
                 continue  # applied when it was appended (async leader)
+            fresh += 1
             if entry.position in self._own:
                 self._apply_own(entry)
             else:
@@ -237,7 +260,7 @@ class NodeLog:
             if self.ledger is not None and self.ledger.failed is None:
                 self.ledger.append_commit(self.log.commit)
             if self.on_applied_entries is not None:  # P7: the compactor's snapshot trigger
-                self.on_applied_entries(len(applied))
+                self.on_applied_entries(fresh)
             self._caught_up()
             if self.after_apply is not None:
                 self.after_apply()

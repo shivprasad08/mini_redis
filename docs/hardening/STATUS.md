@@ -17,7 +17,7 @@ Last updated: 2026-12-30, on `feat/p7-snapshots` (from `main` at 32e28db).
 | P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | Done (PR #34, merged 2026-12-30) |
 | P7 | Raft snapshots and log compaction (§7): segmented ledger, snapshots of all replicated state written off the loop, log cut behind the previous snapshot, restart from snapshot + log, InstallSnapshot replacing SyncSnapshot / Merkle re-sync / checkpoints on Raft nodes. Item (k) markers stay open; (q) is a separate PR | In progress (`feat/p7-snapshots`): milestone 1 done, milestone 2 next |
 | P8 | Not defined yet | — |
-| P9 | Throughput: the commit lock held across the quorum round trip (f) | Planned |
+| P9 | Throughput: the commit lock held across the quorum round trip (f); GC pauses on the event loop (s) | Planned |
 | P10 | Not defined yet | — |
 | P11 | Client request IDs with server-side deduplication (Raft §8): a write carries a client id and sequence number, the state machine answers a repeat with the first result, so a client can safely retry an outcome-unknown write (today it must not) | Merged into P6 (milestone C, approved 2026-12-30) |
 | P12 | Limits and hardening: parser limits (c, n, o), RA gather (g), FENCED_SET quorum reason (i), fsync off the event loop (k) | Planned |
@@ -49,6 +49,7 @@ From [docs/chaos/baseline_report.md](../chaos/baseline_report.md), section 3:
 | (p) | A stale Bully winner rolls back quorum-acknowledged writes (top severity) | **Fixed** under Raft in P4 (8746447); Bully keeps it (lab mode) |
 | (q) | Snapshot marker from a member that joined during the snapshot | P7 |
 | (r) | Ring rejoin race: a restarted old primary ends one epoch above the failover epoch (lab-only, low) | Not planned unless Ring leaves lab mode |
+| (s) | Full (gen-2) GC pauses of 70–590 ms measured on the event loop with 1M keys (P7 pause benchmark), about half the production lease at worst. Candidate remedies: `gc.freeze()` after startup, tuned GC thresholds | P9 (recorded 2026-12-30) |
 
 Fixed: (l) post-session hang (PR #14, follow-ups in PR #21).
 
@@ -491,6 +492,16 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    every apply (`RaftLog.compact(KEEP_ENTRIES)`); the branch compacts the in-memory log
    only at a cut. Found and fixed while measuring: after a restart the byte trigger
    counted the whole kept log as new growth (an immediate, harmless extra snapshot).
+   Milestone 1 committed (3f7633b), approved 2026-12-30 with the file layout and the
+   VERIFY fields. Fix before milestone 2: the async hold is bounded. It starts only
+   while the commit is moving (it moved within `snapshot_hold_ms`) and lasts at most
+   `snapshot_hold_ms` (default 500, validated below the 2 s write timeout). Then the
+   held writes are applied and answered at once, and the next hold waits for a backoff
+   (from `snapshot_hold_ms`, doubling to 30 s) and for the commit to move again. The
+   trigger is also checked on early applies, each entry counted once. Test: both
+   followers cut off right after a commit, 60 async writes all `+OK`, at most one bounded
+   wait, no snapshot; a follower back, the snapshot is taken. Removing the timer (writes
+   fail) or the gating (24 holds in 60 writes) fails it.
 
 ## Ledger fsync off the event loop: behaviour
 

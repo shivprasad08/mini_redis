@@ -73,7 +73,12 @@ def _compactor(node: Any, log: NodeLog) -> Compactor:
         machine,
         SnapshotFiles(config.data_dir if node.ledger is not None else None),
         node.ledger,
-        Thresholds(config.snapshot_log_bytes, config.snapshot_log_entries, config.snapshot_trailing_entries),
+        Thresholds(
+            config.snapshot_log_bytes,
+            config.snapshot_log_entries,
+            config.snapshot_trailing_entries,
+            config.snapshot_hold_ms / 1000,
+        ),
         node.node_id,
     )
     log.on_applied_entries = compactor.on_applied

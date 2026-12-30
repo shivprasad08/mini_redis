@@ -31,7 +31,14 @@ from miniredis.state_snapshot import StateMachine
 from miniredis.state_snapshot_files import SnapshotFiles
 from miniredis.storage import Store
 from miniredis.txn.participant import Participant
-from tests.test_leader_recovery import NODE_IDS, _free_ports, _wait_until, leader_write, steer_election
+from tests.test_leader_recovery import (
+    NODE_IDS,
+    LocalCluster,
+    _free_ports,
+    _wait_until,
+    leader_write,
+    steer_election,
+)
 from tests.test_persistence import PersistentCluster, _cmd, _single_node
 
 NOW = 1_700_000_000.0
@@ -200,9 +207,11 @@ async def test_an_async_leader_holds_early_applies_until_a_snapshot_can_capture(
     await node.writes(3)
     taken = len(node.compactor.history)
     node.log.ahead = (1, node.seq + 2)  # as if an async leader applied two entries at append
-    node.append(Write("SET", b"x", b"1"))  # committed and applied: a snapshot is due
+    node.compactor.on_applied(2)  # ... and reported them: a snapshot is due
     assert len(node.compactor.history) == taken and not node.compactor.running
     assert node.log.hold_speculative, "new writes are applied at commit meanwhile"
+    node.append(Write("SET", b"x", b"1"))  # committed: still ahead of what was applied early
+    assert node.log.hold_speculative and len(node.compactor.history) == taken
     node.log.ahead = (1, node.seq)  # the commit caught up with what it applied early
     assert node.compactor.trigger()
     assert not node.log.hold_speculative
@@ -418,3 +427,77 @@ async def test_while_held_an_async_leader_applies_its_writes_at_commit() -> None
     assert store.get(b"k") == b"1" and log.ahead == first.position, "held: not applied at append"
     log.advance_commit(second.position)
     assert store.get(b"k") == b"2" and done.done(), "applied at its commit"
+
+
+class AsyncSnapCluster(LocalCluster):
+    """Async mode, a snapshot every 20 entries, a 600 ms hold."""
+
+    def config(self, node_id: str):
+        config = super().config(node_id)
+        config.snapshot_log_entries = 20
+        config.snapshot_trailing_entries = 5
+        config.snapshot_hold_ms = HOLD_MS
+        return config
+
+
+HOLD_MS = 600
+
+
+async def test_a_snapshot_due_never_stalls_async_writes_and_is_taken_once_the_commit_catches_up(
+    tmp_path: Path,
+) -> None:
+    """Both followers stop receiving entries right after a commit: the trigger comes due on
+    the leader's early applies, its hold cannot end (nothing commits), so it is abandoned
+    after snapshot_hold_ms, the held writes are answered then, and no hold starts again
+    while the commit is stuck. A follower back: the commit catches up and the snapshot
+    is taken."""
+    cluster = AsyncSnapCluster(write_mode="async", data_dir=tmp_path)
+    try:
+        await cluster.start(*NODE_IDS)
+        await steer_election(cluster, "node-a")
+        node = cluster.nodes["node-a"]
+        log, compactor = node.election.node_log, node.compactor
+        for i in range(5):
+            assert await leader_write(cluster, "node-a", "SET", "k", str(i)) == b"+OK"
+        await _wait_until(lambda: log.commit == log.last(), 5, "the first writes committed")
+        before = len(compactor.history)
+        for follower in ("node-b", "node-c"):
+            cluster.faults.block("node-a", follower, {"AppendEntries"})
+        commit = log.commit
+        latencies = []
+        for i in range(60):
+            started = asyncio.get_running_loop().time()
+            assert await cluster.command("node-a", "SET", "k", f"x{i}") == b"+OK", "acknowledged"
+            latencies.append(asyncio.get_running_loop().time() - started)
+        assert log.commit == commit, "nothing committed: both followers were cut off"
+        assert compactor.due(), "the snapshot trigger was reached"
+        assert len(compactor.history) == before, "no snapshot of uncommitted state"
+        assert compactor.holds >= 1 and compactor.holds_abandoned == compactor.holds
+        assert not log.hold_speculative and log.ahead == log.last(), "early applies resumed"
+        assert max(latencies) < HOLD_MS / 1000 + 0.7, (
+            f"a write waited at most the hold: {max(latencies):.2f}s"
+        )
+        assert sorted(latencies)[len(latencies) // 2] < 0.1, "the other writes did not wait"
+
+        cluster.faults.unblock("node-a", "node-b", {"AppendEntries"})
+        await _wait_until(lambda: log.commit == log.last(), 10, "the commit caught up")
+        await _wait_until(lambda: len(compactor.history) > before, 10, "the snapshot was taken")
+        assert tuple(compactor.history[-1]["position"]) <= log.commit
+        assert await cluster.command("node-a", "GET", "k") == b"x59"
+    finally:
+        await cluster.close()
+
+
+async def test_an_expired_hold_applies_the_held_writes_at_once() -> None:
+    store = Store()
+    log = NodeLog(store, ReplicationProgress("n"), None, "n")
+    log.hold_speculative = True
+    entries = []
+    for value in (b"1", b"2"):
+        entries.append(log.append(1, Write("SET", b"k", value), lambda e, v=value: store.set(b"k", v), True))
+    assert store.get(b"k") is None and not any(done.done() for _, _, done in entries)
+    assert log.release_hold() == 2
+    assert store.get(b"k") == b"2" and all(done.done() for _, _, done in entries)
+    assert log.ahead == entries[-1][0].position and not log.hold_speculative
+    log.advance_commit(entries[-1][0].position)
+    assert store.get(b"k") == b"2", "not applied twice at commit"
