@@ -19,7 +19,7 @@ import pytest
 
 from miniredis import ledger as ledger_module
 from miniredis.ledger import verify_file
-from tests.test_leader_recovery import _free_ports, _wait_until, leader_write
+from tests.test_leader_recovery import _free_ports, _wait_until, leader_write, setup_write
 from tests.test_ledger_fsync import GatedFsync
 from tests.test_persistence import _cmd, _single_node, pcluster  # noqa: F401
 
@@ -192,7 +192,7 @@ async def test_a_failed_fsync_halts_the_leader_until_a_restart(pcluster, case: s
       left the entry on the leader's disk, and a restarted node-a holding it could win an
       election and commit it, so "never applied" is not provable."""
     cluster = await pcluster(write_mode="quorum")
-    assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
+    assert await setup_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
     leader = cluster.nodes["node-a"]
     commit = leader.ledger._commit  # the Raft log's commit record is not waited for: let it settle
     await _wait_until(lambda: commit.durable == commit.written, 5, "every record so far is fsynced")

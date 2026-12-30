@@ -24,10 +24,12 @@ from miniredis.election.raft_core import (
 from miniredis.election.raft_state import STATE_FILE, RaftStateStore
 from tests.test_leader_recovery import (  # noqa: F401
     NODE_IDS,
+    STEADY_LEADER_TIMEOUT_MS,
     LocalCluster,
     _wait_until,
     assert_one_primary_observed,
     cluster_factory,
+    setup_write,
 )
 
 VOTERS = ("a", "b", "c")
@@ -215,10 +217,10 @@ def raft_cluster(cluster_factory, tmp_path: Path):  # noqa: F811  # the fixture 
 
 
 async def test_a_raft_cluster_elects_one_leader_that_accepts_writes(raft_cluster) -> None:
-    cluster = raft_cluster(write_mode="quorum")
+    cluster = raft_cluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
-    assert await cluster.command(leader, "SET", "k", "v") == b"+OK"
+    assert await setup_write(cluster, leader, "SET", "k", "v") == b"+OK"
     for node in NODE_IDS:
         await _wait_until(lambda n=node: cluster.nodes[n].store.get(b"k") == b"v", 5, f"{node} has k")
     await assert_one_primary_observed(cluster, leader)
@@ -249,7 +251,7 @@ async def test_a_leader_failure_elects_a_new_leader_in_a_higher_term(raft_cluste
     await cluster.stop(old)
     new = await wait_for_leader(cluster)
     assert new != old and cluster.nodes[new].election.election_epoch > term
-    assert await cluster.command(new, "SET", "k", "after") == b"+OK"
+    assert await setup_write(cluster, new, "SET", "k", "after") == b"+OK"
     await assert_one_primary_observed(cluster, new)
 
 

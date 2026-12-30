@@ -19,10 +19,11 @@ from miniredis.replication.raft_log import Entry
 from tests.test_durability import _gate
 from tests.test_leader_recovery import (  # noqa: F401
     NODE_IDS,
+    STEADY_LEADER_TIMEOUT_MS,
     _free_ports,
     _wait_until,
     cluster_factory,
-    leader_write,
+    setup_write,
 )
 from tests.test_persistence import _cmd, _single_node, pcluster  # noqa: F401
 from tests.test_raft import raft_cluster, wait_for_leader  # noqa: F401, F811
@@ -126,10 +127,11 @@ async def test_a_restarted_follower_keeps_its_log_and_catches_up(raft_cluster) -
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
     follower = next(n for n in NODE_IDS if n != leader)
-    assert await cluster.command(leader, "SET", "a", "1") == b"+OK"
+    assert await setup_write(cluster, leader, "SET", "a", "1") == b"+OK"
     await _wait_until(lambda: cluster.nodes[follower].store.get(b"a") == b"1", 5, "follower has a")
     await cluster.stop(follower)
-    assert await cluster.command(leader, "SET", "b", "2") == b"+OK"  # leader + the other follower
+    other = next(n for n in NODE_IDS if n not in (leader, follower))
+    assert await setup_write(cluster, leader, "SET", "b", "2", followers=[other]) == b"+OK"  # leader + other
     await cluster.start(follower)
     await _wait_until(lambda: cluster.nodes[follower].store.get(b"b") == b"2", 10, "follower catches up")
     assert cluster.nodes[follower].store.get(b"a") == b"1"
@@ -221,7 +223,7 @@ async def test_a_leader_that_steps_down_with_an_entry_in_flight_answers_outcome_
     their reply, is held back) when node-a steps down: the reply is exactly "outcome
     unknown", node-a keeps the entry, and every node ends with the write."""
     cluster = await pcluster(write_mode="quorum")
-    assert await leader_write(cluster, "node-a", "SET", "k", "old") == b"+OK"
+    assert await setup_write(cluster, "node-a", "SET", "k", "old") == b"+OK"
     followers = ("node-b", "node-c")
     for f in followers:
         commit = cluster.nodes[f].ledger._commit
@@ -247,7 +249,7 @@ async def test_a_truncate_outside_append_entries_halts_the_node(pcluster, who: s
     """The truncate invariant (P5): outside a leader's AppendEntries, only the leader of
     an entry's term may drop it. Anything else is refused and halts the node (fail-stop)."""
     cluster = await pcluster(write_mode="quorum")
-    assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
+    assert await setup_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
     name = "node-b" if who == "follower" else "node-a"
     node = cluster.nodes[name]
     if who == "deposed_leader":
@@ -265,7 +267,7 @@ async def test_an_append_entries_conflict_below_the_commit_halts_the_follower(pc
     """A leader's AppendEntries that would truncate a committed entry means divergent
     committed histories: the follower refuses it, truncates nothing and halts (fail-stop)."""
     cluster = await pcluster(write_mode="quorum")
-    assert await leader_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
+    assert await setup_write(cluster, "node-a", "SET", "k", "v") == b"+OK"
     follower = cluster.nodes["node-b"]
     log = follower.election.node_log
     await _wait_until(lambda: log.commit == log.last() and log.applied == log.last(), 5, "node-b committed")
@@ -303,16 +305,13 @@ def _append(follower, prev, entries, commit) -> replication_pb2.AppendEntriesReq
     )
 
 
-# A 4.5 s lease for the tests that only need one committed write before they talk to a
-# follower directly: with the default (1 s) a loaded runner can stall node-a past its
-# lease while that write is in flight, and its outcome is then unknown, never retried
-# (CI run 52604547982, windows py3.11). node-a's first timeout is 20-40% of this.
-STEADY_LEADER_TIMEOUT_MS = 5000
+# The tests that only need one committed write before they talk to a follower directly
+# run with STEADY_LEADER_TIMEOUT_MS (CI run 52604547982, windows py3.11).
 
 
 async def _committed_follower(cluster, node_id: str = "node-b"):
     assert cluster.raft_election_timeout_ms == STEADY_LEADER_TIMEOUT_MS
-    assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
+    assert await setup_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
     follower = cluster.nodes[node_id]
     log = follower.election.node_log
     await _wait_until(
@@ -376,12 +375,12 @@ async def test_a_halted_follower_catches_up_after_a_restart_without_a_new_write(
     """The never_sent rejoin stall: node-c halts, the leader commits a write with node-b,
     node-c restarts from its disk and must catch up from the leader's retries alone."""
     cluster = await pcluster(write_mode="quorum")
-    assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
+    assert await setup_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
     node_c = cluster.nodes["node-c"]
     log_c = node_c.election.node_log
     await _wait_until(lambda: log_c.applied == log_c.last(), 5, "node-c applied before")
     node_c.ledger._commit.fail("fsync failed: injected")  # node-c halts
-    assert await leader_write(cluster, "node-a", "SET", "x", "1", followers=["node-b"]) == b"+OK"
+    assert await setup_write(cluster, "node-a", "SET", "x", "1", followers=["node-b"]) == b"+OK"
     await asyncio.sleep(0.5)  # the leader's sender has had its exchanges with halted node-c
     await cluster.stop("node-c")
     await cluster.start("node-c")
@@ -391,7 +390,7 @@ async def test_a_halted_follower_catches_up_after_a_restart_without_a_new_write(
 
 async def test_a_cluster_with_one_halted_node_elects_and_commits_with_the_other_two(pcluster) -> None:  # noqa: F811
     cluster = await pcluster(write_mode="quorum")
-    assert await leader_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
+    assert await setup_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
     cluster.nodes["node-c"].ledger._commit.fail("fsync failed: injected")  # node-c halts
     node_a = cluster.nodes["node-a"]
     term = node_a.election.election_epoch
@@ -407,7 +406,7 @@ async def test_a_cluster_with_one_halted_node_elects_and_commits_with_the_other_
     leader = cluster.primaries()[0]
     assert leader in ("node-a", "node-b") and cluster.nodes[leader].election.election_epoch > term
     assert (
-        await leader_write(
+        await setup_write(
             cluster, leader, "SET", "after", "2", followers=[n for n in ("node-a", "node-b") if n != leader]
         )
         == b"+OK"

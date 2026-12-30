@@ -27,6 +27,7 @@ from tests.test_leader_recovery import (  # noqa: F401
     _Ctx,
     _wait_until,
     cluster_factory,
+    setup_write,
 )
 from tests.test_raft import raft_cluster, wait_for_leader  # noqa: F401, F811
 
@@ -202,7 +203,7 @@ async def test_a_quorum_acknowledged_write_survives_the_leaders_failure(raft_clu
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
     behind, ahead = (n for n in NODE_IDS if n != leader)
-    assert await cluster.command(leader, "SET", "k", "old") == b"+OK"
+    assert await setup_write(cluster, leader, "SET", "k", "old") == b"+OK"
     await _wait_until(lambda: cluster.nodes[behind].store.get(b"k") == b"old", 5, "old everywhere")
     cluster.faults.block(leader, behind, {"ReplicateWrite", "AppendEntries"})
     assert await cluster.command(leader, "SET", "k", "new") == b"+OK"  # leader + ahead

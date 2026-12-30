@@ -23,7 +23,14 @@ from miniredis.election.raft_reads import RaftReads
 from miniredis.redirect import NO_LEADER
 from miniredis.replication.node_log import NodeLog
 from miniredis.storage import Store
-from tests.test_leader_recovery import NODE_IDS, LocalCluster, _wait_until, cluster_factory  # noqa: F401
+from tests.test_leader_recovery import (  # noqa: F401
+    NODE_IDS,
+    STEADY_LEADER_TIMEOUT_MS,
+    LocalCluster,
+    _wait_until,
+    cluster_factory,
+    setup_write,
+)
 from tests.test_raft import VOTERS, core, elect, raft_cluster, wait_for_leader  # noqa: F401, F811
 
 NOOP_REFUSAL = "TRYAGAIN read not confirmed (this term's first entry is not applied yet)"
@@ -221,6 +228,11 @@ def test_an_unknown_read_consistency_is_rejected() -> None:
 
 
 # ── a cluster (quorum mode) ─────────────────────────────────────────────────
+#
+# These tests assert on one leader's reads: they run with the 4.5 s lease of
+# STEADY_LEADER_TIMEOUT_MS, and put their data in place with setup_write (a client
+# session), so a write whose outcome is unknown after a lease step-down under load is
+# retried, not failed (CI run 52690729000, windows py3.13).
 
 
 async def _session(cluster: LocalCluster, node_id: str, *commands: tuple[str, ...]) -> list[bytes]:
@@ -251,11 +263,13 @@ def _served(cluster: LocalCluster, node_id: str) -> dict[str, int]:
 
 @pytest.mark.parametrize("consistency", ["lease", "readindex"])
 async def test_reads_from_the_leader_and_a_follower_see_the_latest_write(raft_cluster, consistency) -> None:  # noqa: F811
-    cluster = raft_cluster(write_mode="quorum", read_consistency=consistency)
+    cluster = raft_cluster(
+        write_mode="quorum", read_consistency=consistency, raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS
+    )
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
     follower = next(n for n in NODE_IDS if n != leader)
-    assert await cluster.command(leader, "SET", "k", "v") == b"+OK"
+    assert await setup_write(cluster, leader, "SET", "k", "v") == b"+OK"
     assert await cluster.command(leader, "GET", "k") == b"v"
     assert await cluster.command(follower, "GET", "k") == b"v", "a follower read waits for the write"
     assert await cluster.command(follower, "EXISTS", "k") == b":1"
@@ -268,15 +282,17 @@ async def test_reads_from_the_leader_and_a_follower_see_the_latest_write(raft_cl
 
 
 async def test_a_lagging_follower_never_serves_a_stale_value_unless_asked_to(raft_cluster) -> None:  # noqa: F811
-    cluster = raft_cluster(write_mode="quorum")
+    cluster = raft_cluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
     lagging = next(n for n in NODE_IDS if n != leader)
-    assert await cluster.command(leader, "SET", "k", "old") == b"+OK"
+    assert await setup_write(cluster, leader, "SET", "k", "old") == b"+OK"
     await _wait_until(lambda: cluster.nodes[lagging].store.get(b"k") == b"old", 5, f"{lagging} has old")
 
     cluster.faults.block(leader, lagging, {"AppendEntries"})  # heartbeats still reach it
-    assert await cluster.command(leader, "SET", "k", "new") == b"+OK", "the leader and the other follower"
+    other = next(n for n in NODE_IDS if n not in (leader, lagging))
+    # committed by the leader and the other follower
+    assert await setup_write(cluster, leader, "SET", "k", "new", followers=[other]) == b"+OK"
     assert cluster.nodes[lagging].store.get(b"k") == b"old"
     reply = await cluster.command(lagging, "GET", "k")
     assert reply.startswith(b"-TRYAGAIN read not confirmed (not applied up to the read index"), reply
@@ -302,10 +318,12 @@ async def test_a_lagging_follower_never_serves_a_stale_value_unless_asked_to(raf
 
 
 async def test_an_isolated_leader_in_readindex_mode_refuses_reads(raft_cluster) -> None:  # noqa: F811
-    cluster = raft_cluster(write_mode="quorum", read_consistency="readindex")
+    cluster = raft_cluster(
+        write_mode="quorum", read_consistency="readindex", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS
+    )
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
-    assert await cluster.command(leader, "SET", "k", "v") == b"+OK"
+    assert await setup_write(cluster, leader, "SET", "k", "v") == b"+OK"
     cluster.faults.isolate(leader)
     reply = await cluster.command(leader, "GET", "k")
     assert reply.startswith(b"-TRYAGAIN "), reply

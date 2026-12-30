@@ -14,7 +14,7 @@ Last updated: 2026-12-30, on `feat/p6-reads-redirects-sessions` (from `main` at 
 | P3 | Correctness testing: chaos runs, linearizability checker, property tests, baseline report | Done (PR #1; follow-ups #11–#14, #20, #21) |
 | P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Done (PR #28, merged 2026-12-29) |
-| P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | In progress (plan approved 2026-12-30): Done on the branch (milestones A, B, C committed; final acceptance passed 2026-12-30); awaiting push and PR |
+| P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | Done (PR #34, merged 2026-12-30) |
 | P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
 | P8 | Not defined yet | — |
 | P9 | Throughput: the commit lock held across the quorum round trip (f) | Planned |
@@ -413,6 +413,21 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      2183 passed, 4 skipped, exit 0; 0 leak-check failures (3.11: one Ring item (r)
      non-strict xfail did not xpass).
    - Gate: lint ok; 2183 passed, 4 skipped, 10 xfailed, 2 xpassed.
+   Merged as PR #34 (a792e21).
+8. `test/session-setup-writes` (test-only): CI run 52690729000 on `main` (windows py3.13)
+   failed `test_reads_from_the_leader_and_a_follower_see_the_latest_write[lease]`: its
+   setup `SET` got `-ERR write outcome unknown (the leader stepped down)` (lease expired
+   under load). Setup writes that only put data in place now go through `setup_write`
+   (tests/test_leader_recovery.py: SESSION OPEN, then REQ), so an unknown outcome is
+   retried with the same seq and applied at most once; tests that check write replies
+   still write directly. The tests that need one stable leader (test_raft_reads.py's
+   cluster tests, the first test_raft.py cluster test) also use `STEADY_LEADER_TIMEOUT_MS`.
+   Reproduced with a 1.5 s loop freeze after the proposal: a direct SET gets the CI
+   reply, the session write ends `+OK` with one REQ entry on every node.
+   Verification: the 15 affected tests (18 cases) 30/30 on Windows while the full suite
+   ran alongside (6 rounds, all passed), 30/30 in python:3.11 and 3.13 containers; gate
+   (CI's lint: ruff 0.17.7, mypy 2.5.0) lint ok, 2184 passed.
+   See flaky_tests.md.
 
 ## Ledger fsync off the event loop: behaviour
 
