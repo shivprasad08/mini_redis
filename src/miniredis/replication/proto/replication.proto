@@ -5,6 +5,9 @@ service ReplicationService {
   rpc ReplicateWrite (WriteOp) returns (Ack);
   // P5 (Raft): log replication; ReplicateWrite stays for the Bully and Ring lab modes.
   rpc AppendEntries (AppendEntriesRequest) returns (AppendEntriesReply);
+  // P7 (Raft section 7): a leader's snapshot file, streamed in chunks, for a follower that
+  // needs entries the leader compacted (or whose store holds entries its log lost).
+  rpc InstallSnapshot (stream InstallSnapshotChunk) returns (InstallSnapshotReply);
   rpc GetProgress (ProgressRequest) returns (ProgressResponse);
   rpc SyncSnapshot (SyncSnapshotRequest) returns (SyncSnapshotResponse);
   // Merkle anti-entropy: a frozen view of the primary at one replication sequence.
@@ -61,7 +64,7 @@ message AppendEntriesRequest {
   uint64 commit_term = 6;        // the leader's commit position
   int64 commit_seq = 7;
   uint64 lamport_timestamp = 8;
-  bool install_snapshot = 9;     // the leader no longer holds the entries this follower needs
+  reserved 9;                    // install_snapshot (P5): replaced by InstallSnapshot (P7)
   string sender_id = 10;         // M17 FIFO link stamp
   uint64 link_seq = 11;
   string link_incarnation = 12;
@@ -75,6 +78,36 @@ message AppendEntriesReply {
   uint64 hint_term = 5;          // refusal: the follower's commit position
   int64 hint_seq = 6;
   uint64 lamport_timestamp = 7;
+  // P7: refusal: this node's store holds entries its log lost (it led in async mode and
+  // its early-applied entries were truncated): only a snapshot repairs it.
+  bool needs_snapshot = 8;
+}
+
+// P7: InstallSnapshot. The first chunk carries the header (term ... content_bytes); every
+// chunk carries the next bytes of the snapshot content (state_snapshot_codec layout,
+// checksum included) at offset. Chunks are at most 1 MiB (gRPC's limit is 4 MB). A
+// broken stream is started again from offset 0.
+message InstallSnapshotChunk {
+  uint64 term = 1;
+  string leader_id = 2;
+  uint64 last_term = 3;          // the snapshot's position: its last entry
+  int64 last_seq = 4;
+  string chain_head = 5;         // the ledger chain head right after that entry
+  int64 content_bytes = 6;       // the whole content's size
+  int64 offset = 7;
+  bytes data = 8;
+  uint64 lamport_timestamp = 9;
+}
+
+message InstallSnapshotReply {
+  uint64 term = 1;
+  bool success = 2;              // installed, or already held: the follower matches up to match
+  uint64 match_term = 3;
+  int64 match_seq = 4;
+  uint64 hint_term = 5;          // refusal: the follower's commit position
+  int64 hint_seq = 6;
+  bool busy = 7;                 // refusal: a global (Chandy-Lamport) snapshot is recording: retry
+  uint64 lamport_timestamp = 8;
 }
 
 message Ack {
@@ -136,8 +169,7 @@ message SyncSnapshotResponse {
   uint64 log_epoch = 11;      // P4: the source's log position at the snapshot point
   int64 log_sequence = 12;
   uint64 term = 13;           // P4: the source's current term
-  repeated ClientSession sessions = 14;  // P6: the client session table at the snapshot point
-  int64 session_clock_ms = 15;           // P6: the session table's log clock
+  reserved 14, 15;            // P6 session table: sessions need the Raft log (InstallSnapshot, P7)
 }
 
 // M17 Chandy-Lamport snapshot messages. Markers travel on the same FIFO link as
@@ -206,21 +238,7 @@ message MerkleBeginResponse {
   uint64 log_epoch = 14;      // P4: the source's log position at sequence S
   int64 log_sequence = 15;
   uint64 term = 16;           // P4: the source's current term
-  repeated ClientSession sessions = 17;  // P6: the client session table at sequence S
-  int64 session_clock_ms = 18;
-}
-
-// P6: one client session (miniredis.sessions): exactly-once state carried by snapshots.
-message ClientSession {
-  string client_id = 1;       // "<term>.<seq>" of its SESSION entry
-  int64 last_active_ms = 2;   // on the session table's log clock
-  int64 lowest_kept = 3;      // sequence numbers below this have no cached reply
-  repeated CachedReply replies = 4;
-}
-
-message CachedReply {
-  int64 seq = 1;
-  bytes reply = 2;            // the RESP reply, byte for byte
+  reserved 17, 18;            // P6 session table: sessions need the Raft log (InstallSnapshot, P7)
 }
 
 // A transaction as the snapshot source knows it, so an installing replica can

@@ -30,7 +30,7 @@ import logging
 import os
 import re
 import struct
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -67,6 +67,8 @@ class SnapshotInfo:
     size: int
     local: dict[str, Any] = field(default_factory=dict)  # this node's trailer (ledger anchor)
     content: bytes | None = None  # memory-only snapshots
+    content_bytes: int = 0  # the content's size, checksum included (what InstallSnapshot sends)
+    chain_head: str = ""  # the ledger chain head right after its last entry
 
 
 class SnapshotFiles:
@@ -126,13 +128,36 @@ class SnapshotFiles:
         if self.directory is None:
             data = b"".join(encode(snap))
             content = data + hashlib.sha256(data).digest()
-            info = SnapshotInfo(snap.position, None, len(content), dict(local), content)
+            info = SnapshotInfo(
+                snap.position, None, len(content), dict(local), content, len(content), snap.chain_head
+            )
             self._memory[snap.position] = info
             return info
         if self._executor is None:
             self._executor = ThreadPoolExecutor(1, thread_name_prefix="snapshot-writer")
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, self._write_sync, snap, local)
+
+    async def chunks(self, info: SnapshotInfo, size: int = CHUNK) -> AsyncIterator[bytes]:
+        """The content of *info* in pieces of *size* bytes, read off the event loop (a
+        stream pins the snapshot first, so its file is not deleted meanwhile)."""
+        if info.content is not None:
+            for offset in range(0, len(info.content), size):
+                yield info.content[offset : offset + size]
+            return
+        assert info.path is not None
+        offset = 0
+        while offset < info.content_bytes:
+            # Opened and closed for each piece: no handle outlives a read, so a stream that
+            # broke while its generator is still open never keeps the file from being
+            # deleted (Windows refuses to delete an open file).
+            piece = await asyncio.to_thread(
+                _read_piece, info.path, offset, min(size, info.content_bytes - offset)
+            )
+            if not piece:
+                raise OSError(f"snapshot {info.path.name} is shorter than its content")
+            offset += len(piece)
+            yield piece
 
     def _step(self, name: str) -> None:
         if self.fault is not None:
@@ -162,7 +187,9 @@ class SnapshotFiles:
         self._step("renamed")
         sync_directory(self.directory)
         self._step("durable")
-        return self._confirm(snap.position, local, length)
+        info = self._confirm(snap.position, local, length)
+        info.chain_head = snap.chain_head
+        return info
 
     def _confirm(self, position: Position, local: dict[str, Any], length: int) -> SnapshotInfo:
         """Read the file back in pieces: the content (*length* bytes, checksum included)
@@ -184,37 +211,7 @@ class SnapshotFiles:
             meta_position = None
         if remaining or stored != digest.digest() or trailer != local or meta_position != list(position):
             raise OSError(f"snapshot {file_name(position)} did not read back as written")
-        return SnapshotInfo(position, path, path.stat().st_size, dict(local))
-
-    async def write_received(self, position: Position, content: bytes, local: dict[str, Any]) -> SnapshotInfo:
-        """InstallSnapshot (M2): a leader's content, checked, made durable with this
-        node's trailer."""
-        if self.directory is None:
-            split(content)  # raises SnapshotFormatError
-            info = SnapshotInfo(position, None, len(content), dict(local), content)
-            self._memory[position] = info
-            return info
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(1, thread_name_prefix="snapshot-writer")
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, self._write_received_sync, position, content, local)
-
-    def _write_received_sync(self, position: Position, content: bytes, local: dict[str, Any]) -> SnapshotInfo:
-        assert self.directory is not None
-        split(content)  # the content's own checksum, before anything is written
-        self.directory.mkdir(parents=True, exist_ok=True)
-        final = self.path(position)
-        tmp = self.directory / f".{final.name}.tmp"
-        with open(tmp, "wb") as handle:
-            handle.write(content)
-            handle.write(local_trailer(local))
-            handle.flush()
-            os.fsync(handle.fileno())
-        self._step("written")
-        os.replace(tmp, final)
-        sync_directory(self.directory)
-        self._step("durable")
-        return self._confirm(position, local, len(content))
+        return SnapshotInfo(position, path, path.stat().st_size, dict(local), content_bytes=length)
 
     # ── keeping, pinning, deleting ───────────────────────────────────
 
@@ -226,25 +223,33 @@ class SnapshotFiles:
             if self._pins.get(position):
                 self._doomed.add(position)
                 continue
-            self._delete(position)
-            deleted.append(position)
+            if self._delete(position):
+                deleted.append(position)
         return deleted
 
-    def drop_older_than(self, position: Position) -> None:
-        """An installed snapshot replaces the log: older snapshots no longer anchor it."""
-        for older in self.positions():
-            if older < position:
-                if self._pins.get(older):
-                    self._doomed.add(older)
+    def drop_others(self, position: Position) -> None:
+        """An installed snapshot restarts the log: no other snapshot anchors it now."""
+        for other in self.positions():
+            if other != position:
+                if self._pins.get(other):
+                    self._doomed.add(other)
                 else:
-                    self._delete(older)
+                    self._delete(other)
 
-    def _delete(self, position: Position) -> None:
-        self._doomed.discard(position)
+    def _delete(self, position: Position) -> bool:
+        """Delete one snapshot; False if the file system refused (kept doomed)."""
         if self.directory is None:
+            self._doomed.discard(position)
             self._memory.pop(position, None)
-            return
-        self.path(position).unlink(missing_ok=True)
+            return True
+        try:
+            self.path(position).unlink(missing_ok=True)
+        except OSError as exc:  # e.g. still open elsewhere (Windows): the next prune retries
+            logger.warning("Snapshot %s not deleted yet: %s", self.path(position).name, exc)
+            self._doomed.add(position)
+            return False
+        self._doomed.discard(position)
+        return True
 
     def pin(self, position: Position) -> None:
         self._pins[position] = self._pins.get(position, 0) + 1
@@ -265,3 +270,9 @@ class SnapshotFiles:
         if self._executor is not None:
             executor, self._executor = self._executor, None
             await asyncio.get_running_loop().run_in_executor(None, executor.shutdown, True)
+
+
+def _read_piece(path: Path, offset: int, size: int) -> bytes:
+    with open(path, "rb") as handle:
+        handle.seek(offset)
+        return handle.read(size)

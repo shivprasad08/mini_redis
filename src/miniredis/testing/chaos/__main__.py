@@ -54,6 +54,15 @@ def parse(argv: list[str] | None = None) -> RunConfig:
         "--stress-shape", choices=["p", "item-a"], default="p", help="with --stress: item (p) or item (a)"
     )
     parser.add_argument("--project", default="miniredis-chaos", help="container name prefix")
+    parser.add_argument(
+        "--sessions", action="store_true", help="P6: writes in client sessions, unknown outcomes retried"
+    )
+    parser.add_argument(
+        "--snapshot-entries", type=int, default=0, help="P7: nodes snapshot every N entries (0: default)"
+    )
+    parser.add_argument(
+        "--snapshot-trailing", type=int, default=0, help="P7: entries kept after a snapshot (0: default)"
+    )
     parser.add_argument("--subnet-base", default="10.231", help="first two octets of the node networks")
     args = parser.parse_args(argv)
     if args.nemesis == "all":
@@ -84,6 +93,9 @@ def parse(argv: list[str] | None = None) -> RunConfig:
         stress=args.stress,
         stress_shape=args.stress_shape,
         project=args.project,
+        sessions=args.sessions,
+        snapshot_entries=args.snapshot_entries,
+        snapshot_trailing=args.snapshot_trailing,
         repo=Path(__file__).resolve().parents[4],
     )
 

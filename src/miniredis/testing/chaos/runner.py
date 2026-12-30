@@ -56,6 +56,17 @@ class RunConfig:
     stress_shape: str = "p"  # "p" (stress_schedule) or "item-a" (item_a_schedule)
     project: str = "miniredis-chaos"  # container name prefix, one per concurrent run
     repo: Path = Path(".")
+    sessions: bool = False  # P6: clients send writes in sessions (REQ), retrying unknown outcomes
+    snapshot_entries: int = 0  # P7: nodes snapshot every this many entries (0: their default)
+    snapshot_trailing: int = 0  # P7: entries kept after a snapshot (0: their default)
+
+    def node_args(self) -> list[str]:
+        args: list[str] = []
+        if self.snapshot_entries:
+            args += ["--snapshot-log-entries", str(self.snapshot_entries)]
+        if self.snapshot_trailing:
+            args += ["--snapshot-trailing-entries", str(self.snapshot_trailing)]
+        return args
 
 
 def free_ports(count: int) -> list[int]:
@@ -83,6 +94,7 @@ class Run:
             config.subnet_base,
             config.write_mode,
             config.project,
+            config.node_args(),
         )
         self.compose_file = self.dir / "docker-compose.chaos.yml"
         self.endpoints = [Endpoint(n, "127.0.0.1", self.topology.host_ports[n]) for n in names]
@@ -189,7 +201,7 @@ class Run:
             )
             workload = Workload(
                 self.endpoints, recorder, tracker, random.Random(cfg.seed),
-                clients=cfg.clients, keys=cfg.keys, reads=cfg.reads,
+                clients=cfg.clients, keys=cfg.keys, reads=cfg.reads, sessions=cfg.sessions,
             )  # fmt: skip
             self.say(f"workload: {cfg.clients} clients, {cfg.keys} keys, {cfg.duration_s:.0f} s, "
                      f"{len(faults)} faults ({', '.join(f.kind for f in faults) or 'none'})")  # fmt: skip
@@ -216,7 +228,12 @@ class Run:
         )
         (self.dir / "verdict.txt").write_text(render_verdict(verdict) + "\n", encoding="utf-8")
         print(render_verdict(verdict))
-        return {**verdict_json(verdict), "operations": counts(records), "faults": nemesis.events}
+        return {
+            **verdict_json(verdict),
+            "operations": counts(records),
+            "sessions": workload.stats,
+            "faults": nemesis.events,
+        }
 
     async def final_reads(self, recorder: HistoryRecorder, tracker: PrimaryTracker) -> None:
         """After healing, read every key once from the primary: lost writes show up."""
@@ -265,6 +282,7 @@ class Run:
                 "seed": cfg.seed, "nodes": cfg.nodes, "duration_s": cfg.duration_s,
                 "write_mode": cfg.write_mode, "nemeses": cfg.nemeses, "stress": cfg.stress, "stress_shape": cfg.stress_shape, "clients": cfg.clients,
                 "keys": cfg.keys, "reads": cfg.reads, "directory": str(self.dir),
+                "sessions": cfg.sessions, "node_args": cfg.node_args(),
                 "seed_reproduces": "the fault schedule and the operation mix, not the outcome",
             },
             "notes": self.notes,

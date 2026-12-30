@@ -14,8 +14,9 @@ queries, membership updates) and replaces the write path:
   followers apply at commit; a failover can lose it, item (e));
 * one sender per follower, one request in flight: it sends the entries after
   the follower's ``next`` position with the leader's commit, follows the
-  follower's hint (its commit position) after a refusal, asks for a snapshot
-  when the hint is older than the leader's log, and retries after a failure;
+  follower's hint (its commit position) after a refusal, streams a snapshot
+  instead when the hint is older than the leader's log or the follower answered
+  ``needs_snapshot`` (``snapshot_sender``, P7), and retries after a failure;
 * the commit is the highest position a majority of voters hold, current-term
   entries only (``raft_log.commit_position``), counting the leader's own
   entries once they are durable;
@@ -46,6 +47,7 @@ from miniredis.replication.node_log import NodeLog, OutcomeUnknown, Write
 from miniredis.replication.proto import replication_pb2
 from miniredis.replication.raft_log import ORIGIN, Entry, Position, commit_position
 from miniredis.replication.replicator import Replicator, _describe_error
+from miniredis.replication.snapshot_sender import SnapshotSender
 
 logger = logging.getLogger(__name__)
 
@@ -57,12 +59,20 @@ class NotLeading(Exception):
     """A write proposed to a closed replicator: nothing was appended, so it is not applied."""
 
 
-class LogReplicator(Replicator):
+class LogReplicator(SnapshotSender, Replicator):
     def __init__(
-        self, node_log: NodeLog, *args: Any, on_ready: Callable[[], None] | None = None, **kwargs: Any
+        self,
+        node_log: NodeLog,
+        *args: Any,
+        on_ready: Callable[[], None] | None = None,
+        snapshots: Any = None,
+        **kwargs: Any,
     ):
         super().__init__(*args, **kwargs)
         self.node_log = node_log
+        self.snapshots = snapshots  # compaction.Compactor (InstallSnapshot's source) or None
+        self._snapshot_needed: set[str] = set()  # targets that answered needs_snapshot
+        self.snapshots_sent = 0
         self._on_ready = on_ready
         self._ready = False
         self._closed = False
@@ -233,6 +243,7 @@ class LogReplicator(Replicator):
                 self._senders.pop(target).cancel()
                 self._wake.pop(target, None)
                 self._next.pop(target, None)
+                self._snapshot_needed.discard(target)
         for target in self._targets:
             self._start_sender(target)
         self._advance()
@@ -243,22 +254,28 @@ class LogReplicator(Replicator):
             await wake.wait()
             wake.clear()
             while not self._closed and target in self._senders and self._pending(target):
-                if not await self._send_once(target):
+                try:
+                    sent = await self._send_once(target)
+                except Exception:  # a bug or a local I/O error must not end this follower's sender
+                    logger.exception("Sending to %s failed; retrying", target)
+                    sent = False
+                if not sent:
                     await asyncio.sleep(RETRY_S)
 
     def _pending(self, target: str) -> bool:
         log = self.node_log.log
         prev = self._next.get(target, log.commit)
-        if not log.contains(prev):
-            return True  # a snapshot is needed
+        if self._needs_snapshot(target, prev):
+            return True
         return bool(log.after(prev, 1)) or self._commit_sent.get(target, ORIGIN) < log.commit
 
     async def _send_once(self, target: str) -> bool:
         """One AppendEntries to *target*; False after a failure (retry later)."""
         log = self.node_log.log
         prev = self._next.get(target, log.commit)
-        install = not log.contains(prev)
-        entries = [] if install else log.after(prev, BATCH)
+        if self._needs_snapshot(target, prev):
+            return await self._send_snapshot(target)
+        entries = log.after(prev, BATCH)
         commit = log.commit
         request = replication_pb2.AppendEntriesRequest(
             term=self._epoch,
@@ -268,13 +285,9 @@ class LogReplicator(Replicator):
             entries=[entry_to_proto(e) for e in entries],
             commit_term=commit[0],
             commit_seq=commit[1],
-            install_snapshot=install,
             lamport_timestamp=await self._lamport_clock.tick(),
         )
         carried = entries[-1].position if entries else ORIGIN  # the last entry it transmits
-        if install:  # the follower drops its uncommitted entries when it installs the snapshot
-            node = self._target_to_node_id.get(target, target)
-            self._match[node] = min(self._match.get(node, ORIGIN), prev)
         before = self._sent.get(target, ORIGIN)
         self._sent[target] = max(before, carried)  # possibly transmitted from here on, whatever happens
         call = self._call(target, request)
@@ -298,6 +311,9 @@ class LogReplicator(Replicator):
             return False
         if self._closed or target not in self._senders:
             return False
+        if reply.needs_snapshot:  # its store holds entries its log lost: only a snapshot repairs it
+            self._snapshot_needed.add(target)
+            return True
         if reply.success:
             match = (reply.match_term, reply.match_seq)
             self._commit_sent[target] = commit

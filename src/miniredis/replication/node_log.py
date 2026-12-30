@@ -14,7 +14,7 @@
 * async mode (option A): the leader applies its own writes when it appends them
   (``speculative``), ahead of the commit; they are skipped when they commit. If such
   an entry is later truncated (the leader was deposed), the store holds a write the
-  log no longer has: the node flags a history mismatch and re-syncs by snapshot.
+  log no longer has: the node sets ``needs_snapshot`` and the leader sends one.
   P7: a snapshot captures committed state only, so the compactor may *hold* early
   applies (new writes apply at commit) until the commit catches up; the hold is
   bounded, and ``release_hold`` applies the held writes at once;
@@ -94,6 +94,10 @@ class NodeLog:
         # catches up with the commit and a snapshot can capture committed state only
         # (bounded by the compactor, which calls release_hold when the time is up)
         self.hold_speculative = False
+        # P7: this node's store holds entries its log lost (it led in async mode and its
+        # early-applied entries were truncated): only a leader's snapshot repairs it
+        self.needs_snapshot = False
+        self.installing = False  # a leader's snapshot is being installed: AppendEntries wait
         self.leader_term: int | None = None  # the term this node leads (set by its LogReplicator)
         self.on_safety_violation: Callable[[str], None] | None = None  # halts the node
         self.halted = ""  # fail-stop (fail_stop.halt): refuse AppendEntries until restart
@@ -219,13 +223,12 @@ class NodeLog:
             # Entries this node applied as an async leader are gone from the log, not
             # from the store: only a snapshot of the leader's state repairs that.
             logger.warning(
-                "Node %s: entries after %s it applied as leader were truncated; re-syncing",
+                "Node %s: entries after %s it applied as leader were truncated; it needs a snapshot",
                 self.node_id,
                 result.truncated_to,
             )
             self.ahead = result.truncated_to
-            if self.progress is not None:
-                self.progress.record_history_mismatch()
+            self.needs_snapshot = True
         return result, record
 
     def reset(self, base: Position) -> None:

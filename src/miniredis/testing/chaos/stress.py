@@ -56,6 +56,8 @@ class Outcome:
     primaries_hit: int = 0  # pause/isolate faults that found a primary
     detail: str = ""
     directory: str = ""
+    installs: int = 0  # P7: InstallSnapshots completed (follower log lines)
+    session_retries: int = 0  # P6: session writes re-sent after an unknown outcome
 
 
 def classify(checker: str, found: int, recheck: str | None) -> str:
@@ -84,13 +86,16 @@ def report(outcomes: list[Outcome], header: str) -> str:
         "",
         f"{len(outcomes)} runs: " + ", ".join(f"{total[name]} {name}" for name in OUTCOMES),
         "",
-        "| Seed | Outcome | Checker | Conflicts | ok ops | Primaries hit | First conflict |",
-        "|---|---|---|---|---|---|---|",
+        f"InstallSnapshots: {sum(o.installs for o in outcomes)}; "
+        f"session retries: {sum(o.session_retries for o in outcomes)}",
+        "",
+        "| Seed | Outcome | Checker | Conflicts | ok ops | Primaries hit | Installs | First conflict |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for o in sorted(outcomes, key=lambda o: o.seed):
         lines.append(
             f"| {o.seed} | {o.outcome} | {o.checker} | {o.conflicts} | {o.ok_operations} "
-            f"| {o.primaries_hit} | {o.detail} |"
+            f"| {o.primaries_hit} | {o.installs} | {o.detail} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -105,7 +110,22 @@ async def python(log: Path, *args: str) -> int:
         return await proc.wait()
 
 
+def installs(directory: Path) -> int:
+    """InstallSnapshots the run's followers completed, from their logs."""
+    marker = "installed the leader's snapshot"
+    return sum(
+        path.read_text(encoding="utf-8", errors="replace").count(marker)
+        for path in (directory / "logs").glob("node-*.log")
+    )
+
+
 async def judge(seed: int, directory: Path, log: Path, budget_s: float) -> Outcome:
+    outcome = await _judge(seed, directory, log, budget_s)
+    outcome.installs = installs(directory)
+    return outcome
+
+
+async def _judge(seed: int, directory: Path, log: Path, budget_s: float) -> Outcome:
     verdict = json.loads((directory / "verdict.json").read_text(encoding="utf-8"))
     checker, history = verdict["status"], directory / "history.jsonl"
     if checker not in (LINEARIZABLE, VIOLATION, INCONCLUSIVE):
@@ -130,6 +150,7 @@ async def judge(seed: int, directory: Path, log: Path, budget_s: float) -> Outco
         sum(bool(e["targets"]) for e in hit),
         found[0].describe() if found else "",
         str(directory),
+        session_retries=verdict.get("sessions", {}).get("session_retries", 0),
     )
 
 
@@ -139,7 +160,9 @@ async def one(seed: int, slot: int, args: argparse.Namespace, out: Path) -> Outc
         log, "miniredis.testing.chaos", "--stress", "--no-build", "--nemesis", "none",
         "--seed", str(seed), "--duration", str(args.duration), "--budget", str(args.budget),
         "--stress-shape", args.shape, "--nodes", str(SHAPE_NODES[args.shape]), "--reads", args.reads,
-        "--out", str(runs), "--project", f"miniredis-stress{slot}", "--subnet-base", f"10.{231 + slot}",
+        "--out", str(runs), "--project", f"{args.project}{slot}", "--subnet-base", f"10.{231 + slot}",
+        "--snapshot-entries", str(args.snapshot_entries), "--snapshot-trailing", str(args.snapshot_trailing),
+        *(["--sessions"] if args.sessions else []),
     )  # fmt: skip
     verdicts = sorted(runs.glob("*/verdict.json"))
     if not verdicts:
@@ -159,7 +182,10 @@ async def stress(args: argparse.Namespace, out: Path, version: str) -> int:
         await docker("build", "-q", "-t", IMAGE, str(REPO))
     image = (await docker("image", "inspect", "-f", "{{.Id}}", IMAGE)).strip()
     header = (
-        f"Stress runs ({args.shape} shape, {SHAPE_NODES[args.shape]} nodes, reads at {args.reads}), seeds {args.first_seed}-{args.first_seed + args.runs - 1}, {args.duration:.0f} s each, "
+        f"Stress runs ({args.shape} shape, {SHAPE_NODES[args.shape]} nodes, reads at {args.reads}"
+        f"{', sessions' if args.sessions else ''}"
+        f"{f', snapshot every {args.snapshot_entries} entries' if args.snapshot_entries else ''}"
+        f"{f' keeping {args.snapshot_trailing}' if args.snapshot_trailing else ''}), seeds {args.first_seed}-{args.first_seed + args.runs - 1}, {args.duration:.0f} s each, "
         f"{args.parallel} at a time; commit {version}, image {image[7:19]}"
     )
     print(header, flush=True)
@@ -202,6 +228,10 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--out", type=Path, default=Path("artifacts") / "stress")
     parser.add_argument("--no-build", action="store_true", help=f"reuse the {IMAGE} image")
+    parser.add_argument("--sessions", action="store_true", help="P6: writes in client sessions")
+    parser.add_argument("--snapshot-entries", type=int, default=0, help="P7: snapshot every N entries")
+    parser.add_argument("--snapshot-trailing", type=int, default=0, help="P7: entries kept after one")
+    parser.add_argument("--project", default="miniredis-stress", help="container name prefix (+ slot)")
     args = parser.parse_args(argv)
     if args.runs < 1 or not 1 <= args.parallel <= 8:
         parser.error("--runs must be at least 1 and --parallel between 1 and 8")

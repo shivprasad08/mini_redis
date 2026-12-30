@@ -47,6 +47,7 @@ from typing import Any
 
 from miniredis.ledger import LedgerCorruptionError, LedgerRecord
 from miniredis.ledger_log import LOG_VERSION
+from miniredis.ledger_segments import remove_superseded
 from miniredis.state_snapshot import SnapshotState, StateMachine
 from miniredis.state_snapshot_codec import SnapshotFormatError, decode, read_meta
 from miniredis.state_snapshot_files import SnapshotFiles, SnapshotInfo, file_name
@@ -123,10 +124,15 @@ class Compactor:
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    async def idle(self) -> None:
+        """Return once no snapshot of this node's is being written (or cut)."""
+        if self._task is not None:
+            await asyncio.gather(self._task, return_exceptions=True)
+
     def trigger(self) -> bool:
         """Take a snapshot now if none is running and the state is committed."""
         log = self.node_log
-        if self._closed or self.running:
+        if self._closed or self.running or log.installing:
             return False
         if self.ledger is not None and self.ledger.failed is not None:
             return False
@@ -184,6 +190,25 @@ class Compactor:
             released,
             self._backoff,
         )
+
+    def snapshot_for_follower(self) -> SnapshotInfo | None:
+        """Leader: the snapshot to send a follower that needs entries before the log's
+        base (InstallSnapshot), or None while one is being taken: none covers the base
+        yet (e.g. after a restart the base is the applied position)."""
+        latest = self.latest
+        if latest is not None and latest.position >= self.node_log.log.base:
+            return latest
+        if not self.running:
+            self.trigger()
+        return None
+
+    def adopt_installed(self, info: SnapshotInfo) -> None:
+        """A leader's snapshot was installed (``install_service``): it is the only one."""
+        self.latest, self.previous = info, None
+        self._entries = 0
+        self._bytes_mark = self.ledger.durable_offset if self.ledger is not None else 0
+        self.history.append({"position": list(info.position), "bytes": info.size, "installed": True})
+        del self.history[:-20]
 
     def capture(self) -> tuple[SnapshotState, dict[str, Any]]:
         """The state, its chain head and this node's ledger anchor, in one synchronous step."""
@@ -304,7 +329,9 @@ class Compactor:
                 continue
             self._candidates.append(_Candidate(position, content, local))
         assert self.ledger is not None
-        return list(self.ledger.open(marks=[int(c.local["records"]) for c in self._candidates]))
+        records = list(self.ledger.open(marks=[int(c.local["records"]) for c in self._candidates]))
+        remove_superseded(self.ledger.directory, self.ledger.segments)
+        return records
 
     def restore(self, records: list[LedgerRecord]) -> Restored | None:
         """Restore the newest usable snapshot; None when the log starts at genesis and
@@ -337,7 +364,18 @@ class Compactor:
             return None
         candidate, snap = chosen
         self.machine.restore(snap)
-        infos = [SnapshotInfo(c.position, self._path(c.position), len(c.content), c.local) for c, _ in usable]
+        infos = [
+            SnapshotInfo(
+                c.position,
+                self._path(c.position),
+                len(c.content),
+                c.local,
+                None,
+                len(c.content),
+                s.chain_head,
+            )
+            for c, s in usable
+        ]
         self.latest = infos[0]
         self.previous = infos[1] if len(infos) > 1 else None
         split_at = int(candidate.local["records"]) - scan.first_record

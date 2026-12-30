@@ -57,7 +57,7 @@ async def test_apply_at_append_waits_while_an_earlier_entry_is_unapplied() -> No
     assert future.result() == b"+OK" and leader.calls == [(1, 2)]
 
 
-async def test_a_deposed_async_leader_resyncs_when_its_applied_entries_are_truncated() -> None:
+async def test_a_deposed_async_leader_needs_a_snapshot_when_its_applied_entries_are_truncated() -> None:
     leader = Leader()
     leader.start_term(1)
     leader.log.append(1, Write("SET", b"k", b"lost"), leader.setter(b"k", b"lost"), True)
@@ -65,7 +65,7 @@ async def test_a_deposed_async_leader_resyncs_when_its_applied_entries_are_trunc
     # A new leader (term 2) never had (1, 2): it continues from (1, 1).
     result, _ = leader.log.accept((1, 1), [Entry(2, 1, Write(NOOP))], (2, 1))
     assert result.success and result.truncated_to == (1, 1)
-    assert leader.progress.snapshot().history_mismatch, "the store holds a write the log lost"
+    assert leader.log.needs_snapshot, "the store holds a write the log lost"
     assert leader.log.ahead == (1, 1)
     leader.log.apply_committed()
     assert leader.log.applied == (2, 1), "later entries are applied normally (not skipped)"

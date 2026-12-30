@@ -17,7 +17,7 @@ from miniredis.testing.chaos.nemesis import (
     item_a_schedule,
     stress_schedule,
 )
-from miniredis.testing.chaos.stress import Outcome, classify, exit_code, report
+from miniredis.testing.chaos.stress import Outcome, classify, exit_code, installs, report
 from miniredis.testing.chaos.stress import parse as parse_stress
 from miniredis.testing.linearizability import INF, Operation, check
 from miniredis.testing.zones import conflicts
@@ -165,6 +165,23 @@ def test_stress_options() -> None:
     assert parse(["--stress"]).stress_shape == "p"
     with pytest.raises(SystemExit):
         parse_stress(["--parallel", "9"])
+
+
+def test_session_and_snapshot_options_reach_the_nodes_and_the_report(tmp_path: Path) -> None:
+    flags = ["--sessions", "--snapshot-entries", "300", "--snapshot-trailing", "50"]
+    args = parse_stress(flags)
+    assert (args.sessions, args.snapshot_entries, args.snapshot_trailing) == (True, 300, 50)
+    config = parse(flags)
+    assert config.sessions
+    assert config.node_args() == ["--snapshot-log-entries", "300", "--snapshot-trailing-entries", "50"]
+    assert parse([]).node_args() == [] and not parse([]).sessions
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    line = "INFO Node node-b installed the leader's snapshot at (2, 301)\n"
+    (logs / "node-b.log").write_text(line * 2, encoding="utf-8")
+    (logs / "node-c.log").write_text(line, encoding="utf-8")
+    (logs / "toxiproxy.log").write_text(line, encoding="utf-8")
+    assert installs(tmp_path) == 3
 
 
 # ── outcomes ────────────────────────────────────────────────────────────────

@@ -575,7 +575,8 @@ async def test_snapshot_fallback_past_a_missed_commit_releases_its_keys(tcluster
     """node-b votes YES, then misses the TXN entry and the decision; the leader's log no
     longer has the entry (compacted past it) and Merkle repair is unavailable, so it
     catches up by full snapshot to a position past the commit. It must not keep the keys
-    locked forever (that entry is never re-sent)."""
+    locked forever (that entry is never re-sent). P7: a Raft follower catches up through
+    InstallSnapshot (the leader's snapshot is past the commit), not a full SyncSnapshot."""
     cluster = await tcluster(persistent=True)
     b = cluster.nodes["node-b"]
     cluster.faults.block("node-a", "node-b", {"AppendEntries", "Decide"})
@@ -591,16 +592,18 @@ async def test_snapshot_fallback_past_a_missed_commit_releases_its_keys(tcluster
         leader_log.log.applied
     )  # as after a snapshot and more writes: node-b needs a snapshot
 
-    before = len(b.repairs)
+    installer = b.replica_servicer._installer
+    assert installer is not None
+    before = installer.installed
     cluster.faults.heal()  # replication back, decision still lost, Merkle still unavailable
     cluster.faults.block("node-a", "node-b", {"Decide"})
     cluster.faults.block("node-b", "node-a", {"MerkleBegin"})
     assert await cluster.command("node-a", "SET", "trigger", "1") == b"+OK"  # arrives as a gap
     await _wait_until_or_dump(
         cluster,
-        lambda: any(r["method"] == "full_snapshot" and r["ok"] for r in b.repairs[before:]),
+        lambda: installer.installed > before,
         15,
-        "full snapshot",
+        "node-b installed the leader's snapshot",
     )
     cluster.faults.heal()
     await _wait_until_or_dump(

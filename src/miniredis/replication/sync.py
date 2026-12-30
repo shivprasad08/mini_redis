@@ -23,7 +23,6 @@ from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 from miniredis.replication.replica_servicer import ReplicaServicer
 from miniredis.replication.replicator import _describe_error
-from miniredis.sessions import state_from_messages
 from miniredis.storage import Store
 
 logger = logging.getLogger("miniredis.replication.replicator")  # same logger name as before the move
@@ -123,7 +122,6 @@ async def sync_state_from_primary(
         for item in resp.items
     ]
     watermarks = {key.encode("utf-8"): token for key, token in resp.fencing_watermarks.items()}
-    sessions = state_from_messages(resp.sessions, resp.session_clock_ms)  # P6 client sessions
     record = None
     if ledger is not None:
         # Write-ahead checkpoint (it continues the leader's chain); it replaces a Raft log's uncommitted tail.
@@ -136,7 +134,6 @@ async def sync_state_from_primary(
                 adopt_head=resp.ledger_head,
                 items=items,
                 watermarks=watermarks,
-                sessions=sessions,
             )
         except LedgerWriteError as exc:
             logger.error("Not installing snapshot from %s: %s", primary_grpc_address, exc)
@@ -145,7 +142,6 @@ async def sync_state_from_primary(
     # No await between replacing the keyspace and resetting progress, so a
     # concurrent ReplicateWrite never observes a half-restored node.
     store.replace_all(items, watermarks)
-    store.sessions.restore(sessions)
     replica_servicer.reset_state(resp.epoch, resp.sequence)
     if progress is not None:
         progress.restore_from_snapshot(
@@ -382,7 +378,6 @@ async def _merkle_repair(
                         result.reason = f"key {key!r} differs but is locked by undecided transaction {txid}"
                         return result
             watermarks = {k.encode("utf-8"): t for k, t in begin.fencing_watermarks.items()}
-            sessions = state_from_messages(begin.sessions, begin.session_clock_ms)
             record = None
             if ledger is not None:
                 try:
@@ -394,14 +389,12 @@ async def _merkle_repair(
                         adopt_head=begin.ledger_head,
                         changes=changes,
                         watermarks=watermarks,
-                        sessions=sessions,
                     )
                 except LedgerWriteError as exc:
                     result.reason = f"repair not persisted: {exc}"
                     return result
             store.apply_repair(changes)
             store.replace_watermarks(watermarks)
-            store.sessions.restore(sessions)
             replica_servicer.reset_state(begin.epoch, begin.sequence)
             if progress is not None:
                 progress.restore_from_snapshot(

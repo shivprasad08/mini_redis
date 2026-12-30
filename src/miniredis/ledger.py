@@ -42,8 +42,8 @@ committed transaction whose effects arrived inside an installed snapshot::
 
 A ``null`` value is a deletion. Replaying the log up to a repair record and then
 applying its changes yields exactly the leader's state at (E, S); like a checkpoint,
-the chain head afterwards is ``adopt`` when present. Both records carry the client
-session table as ``"sessions"`` once it was used (P6, ``miniredis.sessions``).
+the chain head afterwards is ``adopt`` when present. Both records may carry a client
+session table as ``"sessions"`` (P6 Raft nodes; read only: P7 writes none).
 
 ``epoch``/``seq`` are the authoritative leadership epoch and per-epoch
 replication sequence; ``deadline_ms`` is the absolute expiry deadline on the
@@ -642,7 +642,6 @@ class WriteLedger:
         adopt_head: str,
         items: list[tuple[bytes, bytes, float | None]],
         watermarks: dict[bytes, str],
-        sessions: dict[str, Any] | None = None,
     ) -> LedgerRecord:
         payload = {
             "v": FORMAT_VERSION,
@@ -655,7 +654,7 @@ class WriteLedger:
             "watermarks": {b64(k): str(t) for k, t in watermarks.items()},
             "prev": self._state.head,
         }
-        return self._append({**payload, **({"sessions": sessions} if sessions else {})})
+        return self._append(payload)
 
     def append_repair(
         self,
@@ -666,7 +665,6 @@ class WriteLedger:
         adopt_head: str,
         changes: list[tuple[bytes, bytes | None, float | None]],
         watermarks: dict[bytes, str],
-        sessions: dict[str, Any] | None = None,
     ) -> LedgerRecord:
         """Write-ahead record of a Merkle repair: the changed keys and the adopted head."""
         payload = {
@@ -683,7 +681,7 @@ class WriteLedger:
             "watermarks": {b64(k): str(t) for k, t in watermarks.items()},
             "prev": self._state.head,
         }
-        return self._append({**payload, **({"sessions": sessions} if sessions else {})})
+        return self._append(payload)
 
     def _append(self, payload: dict[str, Any]) -> LedgerRecord:
         """Validate, write and flush one record; its fsync follows on the ledger's thread.

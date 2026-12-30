@@ -2,13 +2,13 @@
 
 ``attach_node_log`` gives a Raft node its ``NodeLog`` (the follower's AppendEntries
 servicer and the leader's ``LogReplicator`` share it), its linearizable reads
-(``RaftReads``, P6) and its snapshots and log compaction (``compaction.Compactor``,
-P7); ``open_ledger`` and ``recover`` rebuild the state at startup: the newest usable
-snapshot, then the ledger after it: committed entries into the store, the uncommitted
-tail into the log, and only committed records to the transaction manager; ``guarded_repair``
-is REPAIR under the log: a re-sync replaces the log, so only a pending one runs
-(the leader asked for it, or this node's own early-applied entries were truncated);
-any other would drop entries this node acknowledged and the leader may count.
+(``RaftReads``, P6) and its snapshots, log compaction and InstallSnapshot
+(``compaction.Compactor``, ``install_service.Installer``, P7); ``open_ledger`` and
+``recover`` rebuild the state at startup: the newest usable snapshot, then the ledger
+after it: committed entries into the store, the uncommitted tail into the log, and
+only committed records to the transaction manager. ``guarded_repair`` is REPAIR: a
+Raft node refuses it (it catches up through InstallSnapshot only: a repair pulled
+from the leader could drop entries it acknowledged, which the leader may count).
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from miniredis.ledger import LedgerCorruptionError, LedgerRecord
 from miniredis.ledger_replay import replay_log
 from miniredis.membership.config import VoterConfig
 from miniredis.redirect import LeaderHint
+from miniredis.replication.install_service import Installer
 from miniredis.replication.node_log import NodeLog
 from miniredis.state_snapshot import StateMachine
 from miniredis.state_snapshot_files import SnapshotFiles
@@ -50,7 +51,15 @@ def attach_node_log(node: Any) -> None:
     )
     election.reads = reads
     node.dispatcher.set_reads(reads)  # P6: linearizable GET and EXISTS
-    node.compactor = _compactor(node, log)
+    node.compactor = election.compactor = _compactor(node, log)
+    node.replica_servicer.attach_installer(
+        Installer(
+            node.compactor,
+            lambda position: node.replica_servicer.reset_state(*position),
+            lambda: not node._snapshot_recording(),
+            lambda reason: fail_stop.halt(node, reason, cause="snapshot install failed"),
+        )
+    )
 
 
 def _compactor(node: Any, log: NodeLog) -> Compactor:
@@ -87,17 +96,13 @@ def _compactor(node: Any, log: NodeLog) -> Compactor:
     return compactor
 
 
-REPAIR_NOT_PENDING = (
-    "the Raft log keeps this replica in sync; a re-sync runs only when the leader requests one "
-    "(none is pending)"
-)
+REPAIR_ON_RAFT = "Raft nodes catch up through InstallSnapshot"
 
 
 def guarded_repair(node: Any) -> Callable[[], Awaitable[tuple[bool, dict[str, Any]]]]:
     async def repair() -> tuple[bool, dict[str, Any]]:
-        log_node = getattr(node.election, "node_log", None) is not None
-        if log_node and node.election.role != "primary" and not node.progress.snapshot().history_mismatch:
-            return False, {"error": REPAIR_NOT_PENDING}
+        if getattr(node.election, "node_log", None) is not None:
+            return False, {"error": REPAIR_ON_RAFT}
         return await node.repair_now()
 
     return repair

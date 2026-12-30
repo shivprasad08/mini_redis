@@ -7,7 +7,6 @@ the keys that differ (deletions included), then adopts (epoch, S, digest).
 
 from __future__ import annotations
 
-import asyncio
 import json
 import random
 from pathlib import Path
@@ -140,22 +139,28 @@ def _same_data(cluster: MemberCluster, a: str, b: str) -> bool:
     ) == sorted(cluster.nodes[b].store.snapshot_items())
 
 
-async def test_gap_is_repaired_by_transferring_only_differing_keys(mcluster) -> None:
-    cluster = await mcluster()
+async def test_gap_is_repaired_by_transferring_only_differing_keys(tmp_path: Path) -> None:
+    """Bully (lab mode): a replica that missed writes repairs by Merkle diff. (Raft
+    followers catch up through InstallSnapshot instead, P7: tests/test_install_snapshot.py.)"""
+    cluster = MemberCluster(tmp_path, election_algo="bully")
+    await cluster.start(*CORE)
+    await steer_election(cluster, "node-a", timeout=10)
+    try:
+        await _gap_repair(cluster)
+    finally:
+        await cluster.close()
+
+
+async def _gap_repair(cluster: MemberCluster) -> None:
     await _fill(cluster, 300)
     b = cluster.nodes["node-b"]
     before = len(b.repairs)  # node-b's startup catch-up (empty store: full snapshot) is not part of this test
-    cluster.faults.block("node-a", "node-b", {"AppendEntries"})  # node-b misses these writes
+    cluster.faults.block("node-a", "node-b", {"ReplicateWrite"})  # node-b misses these writes
     missed = {"key1": "new1", "key2": "new2", "fresh1": "f1", "fresh2": "f2"}
     for key, value in missed.items():
         assert await leader_write(cluster, "node-a", "SET", key, value) == b"+OK"
     for key in ("key3", "key4"):
         assert await leader_write(cluster, "node-a", "DEL", key) == b":1"
-    # The leader's log no longer has what node-b misses (as after a snapshot and more
-    # writes): it asks node-b to re-synchronize, and node-b repairs by Merkle diff.
-    leader_log = cluster.nodes["node-a"].election.node_log
-    await _wait_until(lambda: leader_log.applied == leader_log.last(), 5, "the leader applied the writes")
-    leader_log.log.compact_to(leader_log.log.applied)
     cluster.faults.heal()
     assert await leader_write(cluster, "node-a", "SET", "trigger", "t") == b"+OK"
 
@@ -247,55 +252,6 @@ async def test_primary_view_is_frozen_at_one_sequence(mcluster) -> None:
         await channel.close()
 
 
-async def test_repair_during_concurrent_writes_converges(mcluster) -> None:
-    """A leader-requested re-sync while writes continue: node-b misses entries the
-    leader's log no longer has, the leader asks it to re-sync, and node-b repairs by
-    Merkle diff while the leader and node-c keep committing writes. node-b refuses
-    AppendEntries until its repair is installed, so its store stays still while it is
-    compared, and the leader neither steps down nor loses its term meanwhile."""
-    cluster = await mcluster(persistent=False)
-    await _fill(cluster, 100)
-    a, b = cluster.nodes["node-a"], cluster.nodes["node-b"]
-    term = a.election.election_epoch
-    stop = asyncio.Event()
-
-    async def writer() -> int:
-        i = 0
-        while not stop.is_set():
-            assert await leader_write(cluster, "node-a", "SET", f"w{i % 30}", str(i)) == b"+OK"
-            i += 1
-        return i
-
-    cluster.faults.block("node-a", "node-b", {"AppendEntries"})
-    task = asyncio.create_task(writer())
-    try:
-        await asyncio.sleep(0.3)
-        b.store.set(b"rogue", b"x")  # a divergence only a state transfer can repair
-        await _wait_until(lambda: a.election.node_log.applied > (term, 101), 5, "writes committed")
-        a.election.node_log.log.compact_to(
-            a.election.node_log.log.applied
-        )  # as after a snapshot and more writes
-        before = len(b.repairs)
-        cluster.faults.heal()
-        await _wait_until(
-            lambda: any(r["method"] == "merkle" and r["ok"] for r in b.repairs[before:]),
-            15,
-            "node-b repaired by Merkle diff while writes continue",
-        )
-        await asyncio.sleep(0.3)
-    finally:
-        stop.set()
-        writes = await task
-    assert writes > 20
-    assert cluster.primaries() == ["node-a"] and a.election.election_epoch == term, "no step-down"
-    await _wait_until(
-        lambda: cluster.in_sync("node-b", "node-a") and _same_data(cluster, "node-a", "node-b"),
-        15,
-        "converged",
-    )
-    assert b.store.get(b"rogue") is None
-
-
 async def test_keys_locked_by_an_undecided_transaction_are_not_changed(mcluster) -> None:
     cluster = await mcluster(persistent=False)
     await _fill(cluster, 50)
@@ -357,8 +313,8 @@ async def test_debug_commands_are_refused_without_the_flag(mcluster) -> None:
 
 
 async def test_repair_command_fixes_corrupted_and_dropped_keys(tmp_path: Path) -> None:
-    """Bully (lab mode): REPAIR repairs any replica on demand. Under the Raft log it runs
-    only when a re-sync is pending (test_repair_is_refused_under_the_log_unless_pending)."""
+    """Bully (lab mode): REPAIR repairs any replica on demand. Raft nodes refuse it
+    (test_repair_is_refused_on_raft_nodes)."""
     cluster = DebugCluster(tmp_path, election_algo="bully")
     await cluster.start(*CORE)
     try:
@@ -432,11 +388,11 @@ async def test_repair_command_fixes_corrupted_and_dropped_keys(tmp_path: Path) -
         await cluster.close()
 
 
-async def test_repair_is_refused_under_the_log_unless_a_resync_is_pending(tmp_path: Path) -> None:
-    """B1 (P5): a re-sync replaces the follower's log, dropping entries it acknowledged
-    that the leader may count; so REPAIR runs only when the leader requested a re-sync."""
+async def test_repair_is_refused_on_raft_nodes(tmp_path: Path) -> None:
+    """B1 (P5), P7: a repair pulled from the leader could drop entries the follower
+    acknowledged and the leader may count; Raft nodes catch up through InstallSnapshot."""
     from miniredis.gateway import serve
-    from miniredis.replication.log_wiring import REPAIR_NOT_PENDING
+    from miniredis.replication.log_wiring import REPAIR_ON_RAFT
     from tests.test_gateway import http
     from tests.test_leader_recovery import _free_ports
 
@@ -446,16 +402,14 @@ async def test_repair_is_refused_under_the_log_unless_a_resync_is_pending(tmp_pa
         await steer_election(cluster, "node-a", timeout=10)
         await _fill(cluster, 20)
         assert await cluster.command("node-b", "DEBUG", "CORRUPT", "key0", "bad") == b"+OK"
-        assert (
-            await cluster.command("node-b", "REPAIR") == f"-ERR REPAIR refused: {REPAIR_NOT_PENDING}".encode()
-        )
+        assert await cluster.command("node-b", "REPAIR") == f"-ERR REPAIR refused: {REPAIR_ON_RAFT}".encode()
         assert await cluster.command("node-b", "GET", "key0") == b"bad", "nothing was changed"
-        assert (await cluster.command("node-a", "REPAIR")).startswith(b"-ERR REPAIR refused: this node is")
+        assert await cluster.command("node-a", "REPAIR") == f"-ERR REPAIR refused: {REPAIR_ON_RAFT}".encode()
         port = _free_ports(1)[0]
         server = await serve([f"127.0.0.1:{cluster.tcp[n]}" for n in CORE], "127.0.0.1", port)
         try:
             status, body = await http(port, "POST", "/repair/node-b")
-            assert status == 409 and REPAIR_NOT_PENDING in body["error"], body
+            assert status == 409 and REPAIR_ON_RAFT in body["error"], body
             status, html = await http(port, "GET", "/")
             assert "Not run: " in html, "the dashboard shows the refusal, not an HTTP error"
         finally:

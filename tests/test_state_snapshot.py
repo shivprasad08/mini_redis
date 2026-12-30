@@ -296,6 +296,48 @@ async def test_files_are_confirmed_kept_two_deep_and_pins_defer_deletion(tmp_pat
     await files.close()
 
 
+async def test_a_stream_holds_no_file_open_between_its_chunks(tmp_path: Path) -> None:
+    """A stream that broke may leave its chunk generator open until gRPC drops it; the
+    file must still be deletable meanwhile (Windows refuses to delete an open file)."""
+    node = Node()
+    node.run(("SET", b"a", b"x" * 500, None, None))
+    files = SnapshotFiles(tmp_path)
+    info = await files.write(node.capture(), {"records": 1})
+    stream = files.chunks(info, size=64)
+    first = await stream.__anext__()
+    assert first and info.content_bytes > 128, "suspended in the middle of the file"
+    files.path(info.position).unlink()  # PermissionError here if a handle were held
+    with pytest.raises(OSError):
+        await stream.__anext__()  # the next piece: the file is gone
+    await stream.aclose()
+    await files.close()
+
+
+async def test_a_refused_delete_is_retried_by_the_next_prune(tmp_path: Path, monkeypatch) -> None:
+    node = Node()
+    files = SnapshotFiles(tmp_path)
+    positions = []
+    for i in range(3):
+        node.run(("SET", b"a", b"%d" % i, None, None))
+        positions.append((await files.write(node.capture(), {"records": i})).position)
+    oldest = files.path(positions[0])
+    real_unlink = Path.unlink
+    refused: list[Path] = []
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == oldest and not refused:
+            refused.append(self)
+            raise PermissionError(13, "in use by another process")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert files.prune() == [], "refused: kept, not raised"
+    assert oldest.exists() and positions[0] in files._doomed
+    assert files.prune() == [positions[0]] and not oldest.exists()
+    assert positions[0] not in files._doomed
+    await files.close()
+
+
 @pytest.mark.parametrize("step", ["writing", "written", "renamed", "durable"])
 async def test_a_crash_while_writing_leaves_the_previous_snapshot(tmp_path: Path, step: str) -> None:
     node = Node()

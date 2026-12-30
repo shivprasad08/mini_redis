@@ -294,6 +294,16 @@ def _decode(line: bytes, line_no: int) -> Any:
         raise LedgerCorruptionError(line_no, f"unparsable record: {exc}") from None
 
 
+def remove_superseded(directory: Path, kept: list[Segment]) -> None:
+    """Delete the segment files older than the first one a scan kept: a reset header
+    (an installed snapshot) superseded them, and a crash came before their deletion."""
+    first = kept[0].index if kept else None
+    for index, path in list_segments(directory):
+        if first is not None and index < first:
+            logger.info("Deleting superseded ledger segment %s", path.name)
+            path.unlink(missing_ok=True)
+
+
 def discard_torn_tail(result: ScanResult) -> None:
     """Move an incomplete trailing record aside and truncate the newest segment to its
     last complete record; delete the newest segment if nothing is left in it."""

@@ -185,32 +185,34 @@ async def test_async_mode_answers_at_append_and_followers_apply_at_commit(raft_c
     await _wait_until(lambda: log.commit == log.last(), 5, "committed")
 
 
-async def test_a_follower_refusing_entries_while_it_resyncs_causes_no_step_down(raft_cluster) -> None:  # noqa: F811
-    """B1: while a re-sync is pending a follower refuses AppendEntries (its log is about
-    to be replaced). Refusals are not term changes: the leader keeps its lease and term,
-    no node campaigns, and writes still commit with the other follower."""
+async def test_a_follower_refusing_entries_until_it_has_a_snapshot_causes_no_step_down(raft_cluster) -> None:  # noqa: F811
+    """B1: a follower that needs a snapshot (P7: its store holds entries its log lost)
+    refuses AppendEntries until the leader's InstallSnapshot replaced its state. Refusals
+    are not term changes: the leader keeps its lease and term, no node campaigns, and
+    writes still commit with the other follower."""
     cluster = raft_cluster(write_mode="quorum", raft_timing=PRODUCTION_RAFT_TIMING)
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
     lead = cluster.nodes[leader]
     follower, other = (n for n in NODE_IDS if n != leader)
     term = lead.election.election_epoch
-    cluster.faults.block(follower, leader, {"MerkleBegin", "SyncSnapshot"})  # the re-sync cannot finish
-    cluster.nodes[follower].progress.record_history_mismatch()
+    cluster.faults.block(leader, follower, {"InstallSnapshot"})  # the snapshot cannot arrive
+    cluster.nodes[follower].election.node_log.needs_snapshot = True
     before = cluster.nodes[follower].store.get(b"k")
     for i in range(15):  # 3 s: past the 1 s lease and the 1.5 s election timeout
         assert await cluster.command(leader, "SET", "k", str(i)) == b"+OK"
         await asyncio.sleep(0.2)
-    assert cluster.nodes[follower].store.get(b"k") == before, "the re-syncing follower applied nothing"
-    assert cluster.nodes[follower].progress.snapshot().history_mismatch
+    assert cluster.nodes[follower].store.get(b"k") == before, "the follower applied nothing"
+    assert cluster.nodes[follower].election.node_log.needs_snapshot
     assert cluster.primaries() == [leader]
     assert {cluster.nodes[n].election.election_epoch for n in NODE_IDS} == {term}, "no new election"
     assert cluster.nodes[other].store.get(b"k") == b"14"
     cluster.faults.heal()
     await _wait_until(
-        lambda: cluster.nodes[follower].store.get(b"k") == b"14", 10, "re-synced, then caught up"
+        lambda: cluster.nodes[follower].store.get(b"k") == b"14", 10, "installed, then caught up"
     )
-    assert not cluster.nodes[follower].progress.snapshot().history_mismatch
+    assert not cluster.nodes[follower].election.node_log.needs_snapshot
+    assert lead.dispatcher.replicator.snapshots_sent >= 1, "through InstallSnapshot"
     assert lead.election.election_epoch == term
 
 

@@ -51,6 +51,7 @@ NOT_PRIMARY = "node is not primary"
 
 class RaftElection(LeadershipMixin):
     node_log: Any = None  # NodeLog: replicate through the Raft log (P5, raft_leader.py)
+    compactor: Any = None  # compaction.Compactor: the leader's InstallSnapshot source (P7)
     reads: Any = None  # RaftReads: linearizable reads (P6, raft_reads.py), with a node_log
     """Raft election for one node, with the same interface as BullyElection."""
 

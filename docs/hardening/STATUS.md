@@ -15,7 +15,7 @@ Last updated: 2026-12-30, on `feat/p7-snapshots` (from `main` at 32e28db).
 | P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Done (PR #28, merged 2026-12-29) |
 | P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | Done (PR #34, merged 2026-12-30) |
-| P7 | Raft snapshots and log compaction (§7): segmented ledger, snapshots of all replicated state written off the loop, log cut behind the previous snapshot, restart from snapshot + log, InstallSnapshot replacing SyncSnapshot / Merkle re-sync / checkpoints on Raft nodes. Item (k) markers stay open; (q) is a separate PR | In progress (`feat/p7-snapshots`): milestone 1 done, milestone 2 next |
+| P7 | Raft snapshots and log compaction (§7): segmented ledger, snapshots of all replicated state written off the loop, log cut behind the previous snapshot, restart from snapshot + log, InstallSnapshot replacing SyncSnapshot / Merkle re-sync / checkpoints on Raft nodes. Item (k) markers stay open; (q) is a separate PR | In progress (`feat/p7-snapshots`): milestones 1 and 2 committed; M2 stress and containers wait for Docker |
 | P8 | Not defined yet | — |
 | P9 | Throughput: the commit lock held across the quorum round trip (f); GC pauses on the event loop (s) | Planned |
 | P10 | Not defined yet | — |
@@ -485,8 +485,8 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    one node, 100 keys overwritten, 16 pipelined clients): data directory on the branch
    flat at 95-110 MB from 300k to 2M writes, restart 3.1 / 2.8 / 3.7 s at 500k / 1M /
    2M; on `main` 46 MB per 100k writes, growing (233 MB at 500k), restart 19.9 s at
-   500k; 467 MB at 1M (restart 45.9 s, measured while the test gate ran: inflated;
-   the 2M point is still running). Restart on the branch is the hash-chain scan of the kept segments
+   500k; 467 MB at 1M (restart 45.9 s) and 935 MB at 2M (restart 119.9 s), both
+   measured while other work ran on the machine (inflated, the trend holds). Restart on the branch is the hash-chain scan of the kept segments
    (two snapshot intervals plus up to one segment), bounded by the thresholds. Writes
    on the branch are ~8x faster in this run: `main` rebuilds a 10,000-entry index on
    every apply (`RaftLog.compact(KEEP_ENTRIES)`); the branch compacts the in-memory log
@@ -502,6 +502,38 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    followers cut off right after a commit, 60 async writes all `+OK`, at most one bounded
    wait, no snapshot; a follower back, the snapshot is taken. Removing the timer (writes
    fail) or the gating (24 holds in 60 writes) fails it.
+   Milestone 2 (InstallSnapshot and consolidation):
+   - `InstallSnapshot` (client-streaming, 1 MiB chunks, header in the first, no resume):
+     the leader streams its latest durable snapshot (pinned for the stream; one is
+     taken first if none covers the log's base); the follower installs only a newer
+     one, keeps the entries after it if it holds its last entry, refuses AppendEntries
+     while installing, answers busy while an M17 global snapshot records, and writes
+     the merged state as its own snapshot (`replication/install_service.py`,
+     `replication/snapshot_sender.py`). `AppendEntriesReply.needs_snapshot` replaces the
+     `install_snapshot` flag and the history-mismatch round trip.
+   - Removed on Raft nodes: SyncSnapshot via the reconciler, the leader-requested
+     Merkle re-sync, `guarded_repair` (REPAIR refused), checkpoint/repair records, the
+     session fields of SyncSnapshot and Merkle. Kept for Bully/Ring: SyncSnapshot,
+     Merkle, v1 checkpoint/repair records, `_sync_from`.
+   - Simulator `testing/raft_snapshot_sim.py` + `raft_snapshot_scenarios.py`: 1,000
+     seeds clean; six mutations (cut before durable, older install, no session table,
+     overlapping replay after install and after restart, uncommitted snapshot, unpinned
+     stream) each caught on 20/20 seeds by a scripted window, four also by random runs.
+   - Found by the gate and fixed: on Windows, deleting a pinned snapshot when a broken
+     stream ended raised PermissionError (the chunk generator still held the file) and
+     ended that follower's sender for good (4/18 runs of the compaction cluster test
+     under load). Chunks now open the file per piece, a refused delete is retried by the
+     next prune, and a sender survives any error (32/32 after; regression tests).
+   - Chaos tooling: `--sessions` (writes as REQ in client sessions, an unknown outcome
+     re-sent with its seq and recorded as one operation) and `--snapshot-entries` /
+     `--snapshot-trailing` through Compose; the stress report counts InstallSnapshots.
+   - Gate p7g: lint ok; 2,275 passed. One earlier gate failure,
+     `test_returning_old_primary_does_not_override_the_new_leader`, did not reproduce in
+     7 runs (2 under load); its log shows gRPC bytes on a RESP port: the harness port
+     race already seen in P5.
+   - Open: stress (snapshot every 300 entries, 50 trailing, sessions; `--reads any`,
+     item-a, p; 30 seeds each) and the 3.11/3.12/3.13 containers: the Docker daemon
+     stopped responding on 2026-12-30 during the first smoke run.
 
 ## Ledger fsync off the event loop: behaviour
 
