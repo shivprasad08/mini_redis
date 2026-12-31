@@ -330,9 +330,10 @@ async def test_zero_simulated_latency_preserves_normal_replication() -> None:
     replicator = Replicator([target], total_cluster_size=2, simulate_latency_ms=0)
 
     try:
-        await replicator.propagate("SET", b"latency-zero", b"ok")
-        await asyncio.sleep(0.1)
-        assert store.get(b"latency-zero") == b"ok"
+        await replicator.propagate("SET", b"latency-zero", b"ok")  # fire-and-forget
+        async with asyncio.timeout(5):  # applied without any simulated delay (CI: 0.1 s was too short)
+            while store.get(b"latency-zero") != b"ok":
+                await asyncio.sleep(0.01)
     finally:
         await replicator.aclose()
         await server.stop(grace=0)

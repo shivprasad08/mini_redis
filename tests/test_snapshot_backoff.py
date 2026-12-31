@@ -6,22 +6,27 @@ warning). Now each failure doubles the pause from 0.15 s up to 5 s (+-20% jitter
 only progress resets it (an install that completes, an AppendEntries that succeeds),
 and the warning is logged once, then at most once per 30 s.
 
-Bounds used below, from the shortest schedule (every pause drawn at -20%): attempts
-start at 0, 0.12, 0.36, 0.84, 1.80, 3.72, 7.56, 11.56, 15.56, 19.56 s, then every
-4 s. So a follower down for 20 s gets at most 10 attempts, and one refusing for 6 s
-gets at most 6.
+Upper bounds, from the shortest schedule (every pause drawn at -20%, attempts taking
+no time): attempts start at 0, 0.12, 0.36, 0.84, 1.80, 3.72, 7.56, 11.56, 15.56,
+19.56 s, then every 4 s. So any 20 s holds at most 10 attempts and any 6 s at most 6.
+No lower bound on the count: an attempt can take seconds (a connection timeout), so
+the cluster tests check each reply's kind, that the backoff doubles from one failed
+stream to the next, and that each gap is at least the backoff minus the jitter.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import grpc
 import pytest
 
-from miniredis.replication import snapshot_sender
+from miniredis.links import NotSent
+from miniredis.replication import install_service, snapshot_sender
 from miniredis.replication.install_service import Installer
 from miniredis.replication.snapshot_sender import (
     BACKOFF_CAP_S,
@@ -37,6 +42,7 @@ from tests.test_install_snapshot import _behind_compacted_leader
 from tests.test_leader_recovery import _wait_until
 
 SENDER_LOGGER = snapshot_sender.logger.name
+INSTALL_LOGGER = install_service.logger.name
 
 
 def _shortest_schedule(window_s: float) -> int:
@@ -97,17 +103,55 @@ def test_the_warning_is_logged_once_then_at_most_once_per_interval(caplog: pytes
 # ── clusters ────────────────────────────────────────────────────────
 
 
-def _record_streams(monkeypatch: pytest.MonkeyPatch) -> list[tuple[float, str]]:
-    """Every InstallSnapshot stream a leader starts: (loop time, target)."""
-    started: list[tuple[float, str]] = []
+@dataclass
+class Attempt:
+    """One InstallSnapshot stream the leader started."""
+
+    at: float  # loop time it started
+    target: str
+    backoff: float  # the target's backoff when it started: set by the previous failure
+    kind: str = "pending"  # busy | refused | installed | unreachable | <other gRPC code>
+
+
+def _record_streams(monkeypatch: pytest.MonkeyPatch) -> list[Attempt]:
+    """Every InstallSnapshot stream a leader starts, with the reply it got."""
+    attempts: list[Attempt] = []
     real = SnapshotSender._stream
 
     async def stream(self: Any, target: str, info: SnapshotInfo) -> Any:
-        started.append((asyncio.get_running_loop().time(), target))
-        return await real(self, target, info)
+        attempt = Attempt(asyncio.get_running_loop().time(), target, self.stream_backoff.backoff(target))
+        attempts.append(attempt)
+        try:
+            reply = await real(self, target, info)
+        except NotSent:
+            attempt.kind = "unreachable"
+            raise
+        except grpc.aio.AioRpcError as exc:
+            attempt.kind = "unreachable" if exc.code() == grpc.StatusCode.UNAVAILABLE else exc.code().name
+            raise
+        except Exception:
+            attempt.kind = "error"
+            raise
+        attempt.kind = "busy" if reply.busy else "installed" if reply.success else "refused"
+        return reply
 
     monkeypatch.setattr(SnapshotSender, "_stream", stream)
-    return started
+    return attempts
+
+
+def _check_backoff(attempts: list[Attempt]) -> None:
+    """Consecutive failed streams to one follower: the backoff doubles up to its cap (a
+    failure never resets it), and the next stream starts no sooner than that backoff
+    minus the jitter, however long each attempt took."""
+    failed = [a for a in attempts if a.kind not in ("pending", "installed")]
+    for previous, attempt in zip(failed, failed[1:], strict=False):
+        expected = min(BACKOFF_CAP_S, previous.backoff * 2) if previous.backoff else BACKOFF_START_S
+        assert attempt.backoff == pytest.approx(expected), (previous, attempt)
+        assert attempt.at - previous.at >= attempt.backoff * (1 - BACKOFF_JITTER) - 0.02, (previous, attempt)
+
+
+def _most_in_a_window(attempts: list[Attempt], window_s: float) -> int:
+    return max((sum(a.at <= b.at < a.at + window_s for b in attempts) for a in attempts), default=0)
 
 
 def _target(cluster: SnapCompactCluster, leader: str, node: str) -> str:
@@ -118,53 +162,74 @@ def _target(cluster: SnapCompactCluster, leader: str, node: str) -> str:
 async def test_a_follower_down_for_20s_gets_a_bounded_number_of_streams_and_installs_once_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """node-c is down while node-a's log is compacted past it: at most 10 streams in 20 s
-    (139 before the backoff), one warning; once node-c is back it installs the snapshot
-    within the backoff cap and the backoff is reset."""
+    """node-c is down while node-a's log is compacted past it: every stream finds it
+    unreachable, the backoff grows (at most 10 streams in any 20 s, was 139), one
+    warning; once node-c is back it installs the snapshot within the backoff cap plus
+    the peer channel's reconnect backoff, and the backoff is reset."""
     caplog.set_level(logging.INFO, logger=SENDER_LOGGER)
-    started = _record_streams(monkeypatch)
+    attempts = _record_streams(monkeypatch)
     cluster = await _behind_compacted_leader(tmp_path)
     try:
-        a = cluster.nodes["node-a"]
-        replicator, target = a.dispatcher.replicator, _target(cluster, "node-a", "node-c")
+        replicator = cluster.nodes["node-a"].dispatcher.replicator
+        target = _target(cluster, "node-a", "node-c")
         loop = asyncio.get_running_loop()
-        await _wait_until(lambda: any(t == target for _, t in started), 10, "a first stream")
-        first = next(at for at, t in started if t == target)
-        await asyncio.sleep(max(0.0, first + 20.0 - loop.time()))
-        attempts = [at for at, t in started if t == target and at < first + 20.0]
-        assert 5 <= len(attempts) <= 10, f"{len(attempts)} streams in 20 s"
-        assert replicator.stream_backoff.backoff(target) == BACKOFF_CAP_S
+
+        def mine() -> list[Attempt]:
+            return [a for a in attempts if a.target == target]
+
+        await _wait_until(lambda: bool(mine()), 10, "a first stream")
+        down_until = mine()[0].at + 20.0
+        await asyncio.sleep(max(0.0, down_until - loop.time()))  # the outage itself
+        await _wait_until(lambda: sum(a.kind != "pending" for a in mine()) >= 4, 40, "four streams failed")
+        outage = mine()
+        assert {a.kind for a in outage} <= {"unreachable", "pending"}, [a.kind for a in outage]
+        assert _most_in_a_window(outage, 20.0) <= 10, [round(a.at - outage[0].at, 2) for a in outage]
+        _check_backoff(outage)
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING and r.name == SENDER_LOGGER]
-        assert len(warnings) == 1, [r.getMessage() for r in warnings]
+        span = loop.time() - outage[0].at
+        assert 1 <= len(warnings) <= 1 + int(span // WARN_EVERY_S), [r.getMessage() for r in warnings]
 
         sent = replicator.snapshots_sent
+        backoff = replicator.stream_backoff.backoff(target)
         back = loop.time()
         await cluster.start("node-c")
-        await _wait_until(lambda: replicator.snapshots_sent > sent, 20, "node-c installed the snapshot")
-        assert loop.time() - back < BACKOFF_CAP_S * (1 + BACKOFF_JITTER) + 10
+        await _wait_until(lambda: replicator.snapshots_sent > sent, 30, "node-c installed the snapshot")
+        # the pause it was in, a stream that may still find the channel reconnecting
+        # (peer channels cap that at 1 s) and the next pause, plus the install itself
+        assert loop.time() - back < 2 * (BACKOFF_CAP_S * (1 + BACKOFF_JITTER)) + 1.0 + 10, backoff
         assert replicator.stream_backoff.backoff(target) == 0.0, "reset by the install"
         await _wait_until(lambda: cluster.in_sync("node-c", "node-a"), 20, "node-c caught up")
     finally:
         await cluster.close()
 
 
-def _refuse(how: str, monkeypatch: pytest.MonkeyPatch, cluster: SnapCompactCluster) -> list[bool]:
+def _refuse(
+    how: str, monkeypatch: pytest.MonkeyPatch, cluster: SnapCompactCluster
+) -> tuple[list[bool], list[int]]:
     """Make node-c refuse every stream (busy, refused, or a checksum failure) while the
-    returned flag is set."""
-    refusing = [True]
+    returned flag is set; the counter counts the refusals node-c itself made."""
+    refusing, refusals = [True], [0]
     if how == "busy":
         real_busy = Installer.busy
-        monkeypatch.setattr(Installer, "busy", lambda self: refusing[0] or real_busy(self))
+
+        def busy(self: Installer) -> bool:
+            if refusing[0]:
+                refusals[0] += 1
+                return True
+            return real_busy(self)
+
+        monkeypatch.setattr(Installer, "busy", busy)
     elif how == "refused":
         real_install = Installer.install
 
         async def install(self: Installer, position: Any, chain_head: str, content: bytes) -> Any:
             if refusing[0]:
+                refusals[0] += 1
                 return False, self.compactor.node_log.commit
             return await real_install(self, position, chain_head, content)
 
         monkeypatch.setattr(Installer, "install", install)
-    else:  # one flipped byte: the follower's checksum check refuses it
+    else:  # one flipped byte: node-c's checksum check refuses it (counted from its log)
         files = cluster.nodes["node-a"].compactor.files
         real_chunks = files.chunks
 
@@ -177,33 +242,44 @@ def _refuse(how: str, monkeypatch: pytest.MonkeyPatch, cluster: SnapCompactClust
                 yield piece
 
         setattr(files, "chunks", chunks)  # noqa: B010  # node-a only
-    return refusing
+    return refusing, refusals
 
 
 @pytest.mark.parametrize("how", ["busy", "refused", "checksum"])
 async def test_a_follower_that_keeps_refusing_stays_backed_off_until_it_installs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, how: str
 ) -> None:
-    """A refusal is not progress: the backoff keeps growing (at most 6 streams in 6 s,
-    no tight loop). Once node-c accepts, it installs and the backoff is reset."""
-    started = _record_streams(monkeypatch)
+    """Every stream node-c answers gets the refusal under test (not a connection
+    failure); a refusal is not progress: the backoff keeps doubling, at most 6 streams
+    in any 6 s. Once node-c accepts, it installs and the backoff is reset."""
+    caplog.set_level(logging.WARNING, logger=INSTALL_LOGGER)
+    attempts = _record_streams(monkeypatch)
     cluster = await _behind_compacted_leader(tmp_path)
     try:
-        refusing = _refuse(how, monkeypatch, cluster)
-        replicator, target = (
-            cluster.nodes["node-a"].dispatcher.replicator,
-            _target(cluster, "node-a", "node-c"),
-        )
-        started.clear()
+        refusing, refusals = _refuse(how, monkeypatch, cluster)
+        replicator = cluster.nodes["node-a"].dispatcher.replicator
+        target = _target(cluster, "node-a", "node-c")
+        expected = "busy" if how == "busy" else "refused"
+
+        def mine() -> list[Attempt]:
+            return [a for a in attempts if a.target == target]
+
         await cluster.start("node-c")
         installer = cluster.nodes["node-c"].replica_servicer._installer
-        await _wait_until(lambda: any(t == target for _, t in started), 10, "a first stream")
-        first = next(at for at, t in started if t == target)
-        loop = asyncio.get_running_loop()
-        await asyncio.sleep(max(0.0, first + 6.0 - loop.time()))
-        attempts = [at for at, t in started if t == target and at < first + 6.0]
-        assert 4 <= len(attempts) <= 6, f"{len(attempts)} streams in 6 s"
-        assert replicator.stream_backoff.backoff(target) >= 1.2, "still backing off"
+        await _wait_until(
+            lambda: sum(a.kind == expected for a in mine()) >= 4, 40, f"four {expected} replies"
+        )
+        streams = mine()
+        first = next(i for i, a in enumerate(streams) if a.kind == expected)
+        answered = [a for a in streams[first:] if a.kind != "pending"]
+        assert all(a.kind == expected for a in answered), [a.kind for a in streams]
+        if how == "checksum":  # node-c's own log names the checksum failure
+            checks = [r for r in caplog.records if "refusing a snapshot" in r.getMessage()]
+            assert len(checks) >= len(answered), [r.getMessage() for r in checks]
+        else:
+            assert refusals[0] >= len(answered), (refusals[0], len(answered))
+        assert _most_in_a_window(streams, 6.0) <= 6, [round(a.at - streams[0].at, 2) for a in streams]
+        _check_backoff(streams)
         assert installer is not None and installer.installed == 0
 
         refusing[0] = False

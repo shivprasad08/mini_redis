@@ -569,6 +569,16 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      linearizable, 0 inconclusive; InstallSnapshots 9 / 38 / 22 (p `--reads any`,
      item-a, p) against 10 / 38 / 22 on a84cb12 for the same seeds. Full stress and
      containers ran on a84cb12.
+   - PR CI run 52946894347 failed three tests, none caused by P7's product code:
+     the refusal backoff test (mine: it counted connection failures after node-c's
+     restart and backoff carried over from setup; now it checks each reply's kind, the
+     doubling backoff and the gaps, keeping the upper bounds; 199/200 under load, the
+     other a harness port race); `test_participant_voting_no_aborts_everywhere` (a bug
+     on main, also in runs 52703652680 and 52119769529: recovery counted an abort it
+     only repeated after reading a stale in-doubt list; the decision was always right;
+     fixed in 7b8c985); `test_zero_simulated_latency_preserves_normal_replication` (a
+     fixed 0.1 s sleep; now a condition wait). Peer channels already cap gRPC's
+     reconnect backoff at 1 s: after a 30 s outage node-c was reached in 0.7-5.3 s.
 
 ## Ledger fsync off the event loop: behaviour
 
