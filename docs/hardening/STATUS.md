@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-30, on `feat/p7-snapshots` (from `main` at 32e28db).
+Last updated: 2026-12-31, on `feat/p7-snapshots` (from `main` at 32e28db).
 
 ## Phases
 
@@ -15,7 +15,7 @@ Last updated: 2026-12-30, on `feat/p7-snapshots` (from `main` at 32e28db).
 | P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Done (PR #28, merged 2026-12-29) |
 | P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | Done (PR #34, merged 2026-12-30) |
-| P7 | Raft snapshots and log compaction (§7): segmented ledger, snapshots of all replicated state written off the loop, log cut behind the previous snapshot, restart from snapshot + log, InstallSnapshot replacing SyncSnapshot / Merkle re-sync / checkpoints on Raft nodes. Item (k) markers stay open; (q) is a separate PR | In progress (`feat/p7-snapshots`): milestones 1 and 2 committed; M2 stress and containers wait for Docker |
+| P7 | Raft snapshots and log compaction (§7): segmented ledger, snapshots of all replicated state written off the loop, log cut behind the previous snapshot, restart from snapshot + log, InstallSnapshot replacing SyncSnapshot / Merkle re-sync / checkpoints on Raft nodes. Item (k) markers stay open; (q) is a separate PR | In progress (`feat/p7-snapshots`): milestones 1 and 2 committed; M2 stress 90/90 linearizable, containers 3.11/3.12/3.13 pass |
 | P8 | Not defined yet | — |
 | P9 | Throughput: the commit lock held across the quorum round trip (f); GC pauses on the event loop (s) | Planned |
 | P10 | Not defined yet | — |
@@ -531,9 +531,29 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      `test_returning_old_primary_does_not_override_the_new_leader`, did not reproduce in
      7 runs (2 under load); its log shows gRPC bytes on a RESP port: the harness port
      race already seen in P5.
-   - Open: stress (snapshot every 300 entries, 50 trailing, sessions; `--reads any`,
-     item-a, p; 30 seeds each) and the 3.11/3.12/3.13 containers: the Docker daemon
-     stopped responding on 2026-12-30 during the first smoke run.
+   - Stress (2026-12-31, commit a84cb12, image `miniredis:chaos` 2a4f8e67e3c5, seeds
+     1-30, 130 s, one run at a time, sessions, snapshot every 300 entries keeping 50):
+     p `--reads any` 30/30 linearizable, 61 InstallSnapshots, 3,918 session retries
+     (`artifacts/stress/20261231-090219`); item-a (5 nodes) 30/30, 243 installs, 2,829
+     retries (`20261231-101855`); p 30/30, 111 installs, 4,907 retries
+     (`20261231-113912`). 0 violations, 0 inconclusive, 0 errors.
+   - Containers (leak check on): 3.11, 3.12, 3.13 each 2,275 passed, 4 skipped,
+     10 xfailed, 2 xpassed, exit 0. The first 3.13 attempt failed in `pip install`
+     before any test ran; the rerun passed.
+   - Checked for the M2 report: the bounded hold is unchanged by M2 (22 tests; removing
+     its timer fails the async-stall test). Mid-install crash points (writing, written,
+     renamed, durable, header written, header not durable, torn header) and streams
+     broken by either side's crash recover consistently (16 tests, 3/3). Random
+     simulator runs, 100 seeds per mutation: cut before durable 2, older install 29,
+     no session table 70, overlapping replay 67, uncommitted snapshot 3, unpinned
+     stream 43; the two rare ones rely on their scripted scenarios (20/20).
+     `test_returning_old_primary_does_not_override_the_new_leader`: 30/30 on main and
+     30/30 on the branch.
+   - Open (proposal, not implemented): the follower sender retries a failed send every
+     0.15 s with no backoff. A follower down for 20 s gets 139 InstallSnapshot
+     attempts, each reading the first chunk (1 MiB at real sizes) and logging a
+     warning. Candidate: exponential backoff for snapshot streams (0.15 s doubling to
+     5 s, reset on any reply) and rate-limited warnings.
 
 ## Ledger fsync off the event loop: behaviour
 
