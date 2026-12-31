@@ -565,6 +565,10 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      (`test_the_snapshot_a_follower_needs_is_taken_by_the_trigger_committed_state_only`).
    - `artifacts/` added to `.dockerignore` (already in `.gitignore`): the build context
      drops from 6,069 MiB to 25 MiB after the stress runs.
+   - Stress smoke on 69c65e5 (the backoff), seeds 1-5 per shape, same settings: 15/15
+     linearizable, 0 inconclusive; InstallSnapshots 9 / 38 / 22 (p `--reads any`,
+     item-a, p) against 10 / 38 / 22 on a84cb12 for the same seeds. Full stress and
+     containers ran on a84cb12.
 
 ## Ledger fsync off the event loop: behaviour
 
