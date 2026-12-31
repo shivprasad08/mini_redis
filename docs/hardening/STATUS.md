@@ -549,11 +549,22 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      stream 43; the two rare ones rely on their scripted scenarios (20/20).
      `test_returning_old_primary_does_not_override_the_new_leader`: 30/30 on main and
      30/30 on the branch.
-   - Open (proposal, not implemented): the follower sender retries a failed send every
-     0.15 s with no backoff. A follower down for 20 s gets 139 InstallSnapshot
-     attempts, each reading the first chunk (1 MiB at real sizes) and logging a
-     warning. Candidate: exponential backoff for snapshot streams (0.15 s doubling to
-     5 s, reset on any reply) and rate-limited warnings.
+   - Snapshot-stream backoff (approved 2026-12-31): a follower down for 20 s used to get
+     139 InstallSnapshot attempts (one per 0.15 s, each reading the first 1 MiB chunk
+     and logging a warning). A failed stream (down, broken, busy, refused, bad checksum)
+     now backs off per follower, 0.15 s doubling to 5 s with +-20% jitter
+     (`snapshot_sender.StreamBackoff`). Only progress resets it: a completed install or
+     a successful AppendEntries. A refusal no longer continues at once from the
+     follower's hint: it waits out the backoff. The first failure is logged, then at
+     most one summary line per 30 s. AppendEntries retries keep the fixed 0.15 s.
+     `tests/test_snapshot_backoff.py`: at most 10 streams in a 20 s outage (measured 9),
+     at most 6 in 6 s against a follower that answers busy, refuses or fails the
+     checksum (measured 5 each); then the install completes and the backoff resets.
+   - The on-demand snapshot for a follower (none covers the log's base) goes through
+     `Compactor.trigger`, so the committed-only rule and the bounded hold apply
+     (`test_the_snapshot_a_follower_needs_is_taken_by_the_trigger_committed_state_only`).
+   - `artifacts/` added to `.dockerignore` (already in `.gitignore`): the build context
+     drops from 6,069 MiB to 25 MiB after the stress runs.
 
 ## Ledger fsync off the event loop: behaviour
 

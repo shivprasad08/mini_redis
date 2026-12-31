@@ -11,6 +11,7 @@ checks the wiring: snapshots bound the log, a restart restores and VERIFY anchor
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -216,6 +217,32 @@ async def test_an_async_leader_holds_early_applies_until_a_snapshot_can_capture(
     assert node.compactor.trigger()
     assert not node.log.hold_speculative
     await node.settle()
+    await node.close()
+
+
+async def test_the_snapshot_a_follower_needs_is_taken_by_the_trigger_committed_state_only(
+    tmp_path: Path,
+) -> None:
+    """InstallSnapshot's on-demand snapshot (none covers the log's base) goes through
+    ``trigger``: an async leader ahead of its commit is not captured, its hold is bounded
+    (abandoned after hold_s), and once the commit catches up the snapshot taken holds
+    committed state only."""
+    node = await Harness(tmp_path, entries=1_000).open()  # the threshold never comes due
+    node.compactor.thresholds = dataclasses.replace(node.compactor.thresholds, hold_s=0.2)
+    await node.writes(3)
+    assert node.compactor.latest is None
+    node.log.ahead = (1, node.seq + 2)  # as if an async leader applied two entries at append
+    assert node.compactor.snapshot_for_follower() is None
+    assert not node.compactor.running and node.compactor.history == [], "not captured ahead of the commit"
+    assert node.log.hold_speculative and node.compactor.holds == 1, "the trigger's hold"
+    await asyncio.sleep(0.4)
+    assert not node.log.hold_speculative and node.compactor.holds_abandoned == 1, "bounded"
+    node.log.ahead = (1, node.seq)  # the commit caught up with what it applied early
+    assert node.compactor.snapshot_for_follower() is None
+    assert node.compactor.running, "taken now, by the trigger"
+    await node.settle()
+    latest = node.compactor.snapshot_for_follower()
+    assert latest is not None and latest.position == node.log.commit == (1, node.seq)
     await node.close()
 
 

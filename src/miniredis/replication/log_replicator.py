@@ -47,12 +47,12 @@ from miniredis.replication.node_log import NodeLog, OutcomeUnknown, Write
 from miniredis.replication.proto import replication_pb2
 from miniredis.replication.raft_log import ORIGIN, Entry, Position, commit_position
 from miniredis.replication.replicator import Replicator, _describe_error
-from miniredis.replication.snapshot_sender import SnapshotSender
+from miniredis.replication.snapshot_sender import SnapshotSender, StreamBackoff
 
 logger = logging.getLogger(__name__)
 
 BATCH = 64  # entries per AppendEntries
-RETRY_S = 0.15  # pause after a failed send (one heartbeat interval)
+RETRY_S = 0.15  # pause after a failed send (one heartbeat interval); streams back off from it
 
 
 class NotLeading(Exception):
@@ -72,6 +72,7 @@ class LogReplicator(SnapshotSender, Replicator):
         self.node_log = node_log
         self.snapshots = snapshots  # compaction.Compactor (InstallSnapshot's source) or None
         self._snapshot_needed: set[str] = set()  # targets that answered needs_snapshot
+        self.stream_backoff = StreamBackoff()  # failed InstallSnapshot streams, per target
         self.snapshots_sent = 0
         self._on_ready = on_ready
         self._ready = False
@@ -244,6 +245,7 @@ class LogReplicator(SnapshotSender, Replicator):
                 self._wake.pop(target, None)
                 self._next.pop(target, None)
                 self._snapshot_needed.discard(target)
+                self.stream_backoff.forget(target)
         for target in self._targets:
             self._start_sender(target)
         self._advance()
@@ -260,7 +262,7 @@ class LogReplicator(SnapshotSender, Replicator):
                     logger.exception("Sending to %s failed; retrying", target)
                     sent = False
                 if not sent:
-                    await asyncio.sleep(RETRY_S)
+                    await asyncio.sleep(self.stream_backoff.pause(target, RETRY_S))
 
     def _pending(self, target: str) -> bool:
         log = self.node_log.log
@@ -318,6 +320,7 @@ class LogReplicator(SnapshotSender, Replicator):
             match = (reply.match_term, reply.match_seq)
             self._commit_sent[target] = commit
             self._next[target] = max(self._next.get(target, ORIGIN), match)
+            self.stream_backoff.progress(target)
             node = self._target_to_node_id.get(target, target)
             self._match[node] = max(self._match.get(node, ORIGIN), match)
             self._advance()
