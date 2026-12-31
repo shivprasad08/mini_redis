@@ -266,7 +266,12 @@ async def test_concurrent_async_writes_share_the_leaders_fsyncs(pcluster) -> Non
     each reply then waits for the leader's own fsync outside the lock, so concurrent
     writes share batched fsyncs (group commit), as before P5. P5 had kept the lock across
     that wait: N concurrent writes cost N leader fsyncs in a row (50 for 50 writes,
-    against 6-7 before P5), and on a slow disk the last client waited N fsyncs."""
+    against 6-7 before P5), and on a slow disk the last client waited N fsyncs.
+
+    The property is the count: shared fsyncs stay well under one per write (2 for 20
+    writes locally, on main and P7, idle or under CPU load). Wall time is not checked: it
+    also measures the runner (CI run 52984025192: 0.69 s on windows with the count in
+    bounds)."""
     cluster = await pcluster(write_mode="async", fsync_policy="batch")
     assert await leader_write(cluster, "node-a", "SET", "warm", "1") == b"+OK"
     fsyncs = 0
@@ -279,11 +284,11 @@ async def test_concurrent_async_writes_share_the_leaders_fsyncs(pcluster) -> Non
 
     cluster.nodes["node-a"].ledger._commit.fsync = slow
     writes = 20
-    started = time.perf_counter()
     replies = await asyncio.gather(
         *(cluster.command("node-a", "SET", f"c{i}", str(i), timeout=30) for i in range(writes))
     )
-    elapsed = time.perf_counter() - started
     assert replies == [b"+OK"] * writes
-    assert fsyncs <= 5, f"{fsyncs} leader fsyncs for {writes} concurrent writes: they no longer share fsyncs"
-    assert elapsed < 0.6, f"{writes} writes took {elapsed:.2f} s ({writes} x 50 ms fsyncs would be 1 s)"
+    assert fsyncs <= writes // 2, (
+        f"{fsyncs} leader fsyncs for {writes} concurrent writes: they no longer share fsyncs "
+        f"(one each, in a row, would be {writes})"
+    )

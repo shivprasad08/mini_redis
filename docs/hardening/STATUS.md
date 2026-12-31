@@ -601,6 +601,23 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      runs in the reconciler task, which `node.stop()` cancels and awaits (cleanup bounded:
      session end 1 s). Regression `test_a_node_stopped_mid_repair_closes_its_channel` holds
      MerkleNodes on an event (no sleeps): fails 6/6 without the fix, passes 5/5 with it.
+   - PR CI run 52984025192 (sim sweeps passed on the new seeds), two test races, no P7
+     regression. (1) `test_reachable_undecided_coordinator_aborts_despite_a_down_participant`
+     (ubuntu py3.11, macos py3.13): the same line failed the same way on main (runs
+     52692898126, 52703652680, since P6's follower reads). A restarted node-b learned ABORT
+     over the 2PC RPC before the leader's first LeaderHeartbeat reached it, so its unlocked
+     read got `TRYAGAIN no leader elected yet` (reproduced by holding LeaderHeartbeat and
+     AppendEntries to node-b). Locked-key reads are answered before the read barrier. Now
+     `_follow_the_primary` waits until the read nodes follow the one primary; also before
+     the reads in the same test after node-a's return, and in
+     `test_removed_participant_does_not_lock_keys_forever`. Startup is not slower: first
+     leader median 0.47 s on main vs 0.56 s on P7 (ranges 0.38-0.60 / 0.36-0.64), node
+     restart 7-13 ms both, 10 runs each. (2)
+     `test_concurrent_async_writes_share_the_leaders_fsyncs` (windows py3.11): 0.69 s
+     against a 0.6 s wall-time bound, with the fsync count check passing. Leader fsyncs for
+     the 20 writes: 2 on main and 2 on P7 in 10/10 runs each (also 10/10 under 6 CPU
+     burners); about 0.13 s. The test now asserts the count only (at most half the writes;
+     one each in a row would be 20); no wall-time check.
 
 ## Ledger fsync off the event loop: behaviour
 

@@ -198,6 +198,26 @@ async def _exec_in_background(cluster: TxnCluster, ops) -> asyncio.Task:
 TRANSFER = [("SET", "acct:a", "50"), ("SET", "acct:b", "150")]
 
 
+async def _follow_the_primary(cluster: TxnCluster, *nodes: str) -> str:
+    """Wait until one primary leads and each of *nodes* is it or follows it; return it.
+
+    An unlocked read on a replica goes through the leader (a Raft follower read), so a
+    node that restarted and knows no leader yet answers ``-TRYAGAIN no leader elected
+    yet``. A restarted node can learn a 2PC decision over the transaction RPC before the
+    leader's first AppendEntries reaches it (CI run 52984025192, and on main in runs
+    52692898126 and 52703652680). Reads of a locked key are refused before that point.
+    """
+
+    def ready() -> bool:
+        primaries = cluster.primaries()
+        return len(primaries) == 1 and all(
+            n == primaries[0] or cluster.follows(n, primaries[0]) for n in nodes
+        )
+
+    await _wait_until_or_dump(cluster, ready, 15, f"{', '.join(nodes)} serve reads (a known primary)")
+    return cluster.primaries()[0]
+
+
 # ── normal operation ─────────────────────────────────────────────────
 
 
@@ -527,13 +547,14 @@ async def test_reachable_undecided_coordinator_aborts_despite_a_down_participant
         15,
         "ABORT even though node-b is unreachable",
     )
-    primary = cluster.primaries()[0]
+    primary = await _follow_the_primary(cluster, "node-a")
     assert await cluster.get(primary, "acct:a") is None, "keys unlocked, no partial state"
     assert await cluster.get("node-a", "acct:b") is None
     await cluster.start("node-b")  # returns PREPARED from its ledger and learns the decision
     await _wait_until_or_dump(
         cluster, lambda: cluster.state("node-b", txid) == "ABORTED", 15, "node-b learns ABORT"
     )
+    await _follow_the_primary(cluster, "node-b")
     assert await cluster.get("node-b", "acct:a") is None
 
 
@@ -564,6 +585,7 @@ async def test_removed_participant_does_not_lock_keys_forever(tcluster) -> None:
         15,
         "aborted",
     )
+    await _follow_the_primary(cluster, "node-c", "node-d")
     for node in ("node-c", "node-d"):
         assert await cluster.get(node, "acct:a") is None, node
 
