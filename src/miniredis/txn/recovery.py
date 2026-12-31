@@ -161,11 +161,14 @@ class Recovery:
                     return
                 self._coordinator.metrics["commits"] += 1
         else:
+            # Counted only when recovery aborted it here: an in-doubt list read just before
+            # the coordinator's ABORT arrived names a transaction already aborted (by its
+            # coordinator, counted there); recovery only sends the decision again.
             if local.state == PREPARED:
                 record = participant.log("ABORT", local, reason)
                 participant.finish(local, ABORTED, reason)
                 await participant.durable(record)
-            self._coordinator.abort_count("recovery")
+                self._coordinator.abort_count("recovery")
         local.participants = local.participants or everyone
         await asyncio.gather(
             *(self._peers.send_decide(n, txid, decision, reason) for n in everyone if n != self.node_id)
