@@ -45,3 +45,6 @@ src/miniredis/**/*_pb2_grpc.py
 
 # M20 runtime ledgers
 data/
+
+# Chaos and stress run output (histories, node logs): gigabytes after a stress run
+artifacts/

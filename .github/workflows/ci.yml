@@ -40,7 +40,7 @@ jobs:
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -73,6 +73,11 @@ jobs:
       - name: Test
         env:
           HYPOTHESIS_PROFILE: ci  # tests/property/conftest.py: derandomized, more examples
+          # Seeded simulator sweeps: 200 seeds per simulator here, rotating with the run
+          # number so five runs cover all 1,000; the nightly workflow runs all 1,000
+          # (tests/sim_seeds.py). Scripted scenarios and mutation tests always run in full.
+          MINIREDIS_SIM_SEEDS: "200"
+          MINIREDIS_SIM_SEED_OFFSET: ${{ github.run_number }}
         run: >-
           pytest --cov=miniredis --cov-report=xml --durations=25
           --junitxml="$RUNNER_TEMP/junit.xml"

@@ -15,10 +15,12 @@ it at once, as a crashed one would not answer. Otherwise the follower:
    applied, all in one synchronous step;
 4. acknowledges only once its new entries are durable, with the position matched.
 
-``install_snapshot`` says the leader no longer holds the entries this follower
-lacks: the follower re-synchronizes from a snapshot (the reconciler does, on the
-history-mismatch flag). Heartbeats (``election/raft.py``) stay separate: an empty
-AppendEntries only carries a commit advance.
+P7: entries the leader compacted come as a snapshot instead (``InstallSnapshot``,
+``install_service``); while one is installed AppendEntries are refused. A follower
+whose store holds entries its log lost (``NodeLog.needs_snapshot``: it led in async
+mode and its early-applied entries were truncated) refuses them and says so in every
+reply, so the leader sends it a snapshot. Heartbeats (``election/raft.py``) stay
+separate: an empty AppendEntries only carries a commit advance.
 
 Mixed into ``ReplicaServicer``; uses its clock, link guard, role and term hooks.
 """
@@ -73,7 +75,6 @@ class AppendEntriesService:
     _lamport_clock: Any
     _link_guard: Any
     _role_provider: Any
-    _progress: Any
     _snapshot_manager: Any
     _node_id: str
 
@@ -97,6 +98,7 @@ class AppendEntriesService:
             hint_term=hint[0],
             hint_seq=hint[1],
             lamport_timestamp=await self._lamport_clock.tick(),
+            needs_snapshot=self._node_log is not None and self._node_log.needs_snapshot,
         )
 
     async def AppendEntries(
@@ -131,18 +133,9 @@ class AppendEntriesService:
             )
             self._notify_newer_epoch(request.term)
             return await self._append_reply(False, hint=hint)
-        if request.install_snapshot:
-            logger.warning(
-                "Node %s lags behind %s's log: re-synchronizing from a snapshot",
-                self._node_id,
-                request.leader_id,
-            )
-            if self._progress is not None:
-                self._progress.record_history_mismatch()
-            return await self._append_reply(False, hint=hint)
-        if self._progress is not None and self._progress.snapshot().history_mismatch:
-            # Re-syncing (P5): the snapshot will replace this log, and the store must stay
-            # still while it is compared. Refused, not a term change: the leader retries.
+        if node_log.needs_snapshot or node_log.installing:
+            # P7: a snapshot will replace this log (and the store). Refused, not a term
+            # change: the leader sends the snapshot, then AppendEntries again.
             return await self._append_reply(False, hint=hint)
 
         prev = (request.prev_term, request.prev_seq)

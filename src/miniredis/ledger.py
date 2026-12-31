@@ -1,13 +1,13 @@
 """
 Persistent hash-chained write log (M20).
 
-Every committed mutation is appended to ``<data-dir>/ledger.jsonl`` *before* it is applied
-to the in-memory store (write-ahead), and the store is rebuilt from the log when the node restarts.
+Every committed mutation is appended to ``<data-dir>/ledger.jsonl`` (P7: its segments) *before* it
+is applied to the store (write-ahead); a restart rebuilds the store from it.
 
 Record format (version 1)
 ─────────────────────────
-Version 2 records (Raft log entries, ``commit`` and ``truncate``, P5) are described
-in ``ledger_log.py``; replay is in ``ledger_replay.py``.
+Version 2 records (Raft log entries, ``commit`` and ``truncate``, P5): ``ledger_log.py``; replay:
+``ledger_replay.py``; segment files and their version 3 headers (P7): ``ledger_segments.py``.
 
 One JSON object per line, terminated by ``\\n``:
 
@@ -42,8 +42,8 @@ committed transaction whose effects arrived inside an installed snapshot::
 
 A ``null`` value is a deletion. Replaying the log up to a repair record and then
 applying its changes yields exactly the leader's state at (E, S); like a checkpoint,
-the chain head afterwards is ``adopt`` when present. Both records carry the client
-session table as ``"sessions"`` once it was used (P6, ``miniredis.sessions``).
+the chain head afterwards is ``adopt`` when present. Both records may carry a client
+session table as ``"sessions"`` (P6 Raft nodes; read only: P7 writes none).
 
 ``epoch``/``seq`` are the authoritative leadership epoch and per-epoch
 replication sequence; ``deadline_ms`` is the absolute expiry deadline on the
@@ -112,9 +112,7 @@ import hashlib
 import json
 import logging
 import os
-import sys
-import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -193,6 +191,7 @@ class ChainState:
     committed: tuple[int, int] = (0, 0)
     committed_head: str = GENESIS_HASH
     tail: list[tuple[tuple[int, int], str]] = field(default_factory=list)
+    tail_records: list[int] = field(default_factory=list)  # P7: each tail entry's record number
 
     def copy(self) -> ChainState:
         return ChainState(
@@ -203,6 +202,7 @@ class ChainState:
             self.committed,
             self.committed_head,
             list(self.tail),
+            list(self.tail_records),
         )
 
 
@@ -346,8 +346,11 @@ class VerifyReport:
     error: str | None = None
     torn_tail_bytes: int = 0
     path: str = ""
+    segments: list[str] | None = None  # P7: listed once the ledger has more than one segment
+    snapshot: dict[str, Any] | None = None  # P7: the snapshot the kept segments continue from
 
     def as_dict(self) -> dict[str, Any]:
+        extra = {k: v for k, v in (("segments", self.segments), ("snapshot", self.snapshot)) if v is not None}
         return {
             "ok": self.ok,
             "path": self.path,
@@ -358,6 +361,7 @@ class VerifyReport:
             "first_invalid_line": self.first_invalid_line,
             "error": self.error,
             "torn_tail_bytes": self.torn_tail_bytes,
+            **extra,
         }
 
 
@@ -406,37 +410,6 @@ def verify_file(path: Path) -> VerifyReport:
     )
 
 
-class _DirLock:
-    """Exclusive OS-level lock on <dir>/LOCK, released when the process exits."""
-
-    def __init__(self, directory: Path) -> None:
-        self._file = open(directory / "LOCK", "a+b")  # noqa: SIM115  # handle intentionally outlives this scope (closed in release()/close())
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                self._file.seek(0)
-                msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(self._file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            self._file.close()
-            raise LedgerError(f"data directory {directory} is in use by another process") from exc
-
-    def release(self) -> None:
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                self._file.seek(0)
-                msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)
-        except OSError:
-            pass
-        self._file.close()
-
-
 class WriteLedger:
     """Append-only hash-chained log for one node."""
 
@@ -445,6 +418,7 @@ class WriteLedger:
         directory: str | os.PathLike[str],
         fsync_policy: str = "always",
         fsync_interval_ms: int | None = None,
+        segment_bytes: int | None = None,
     ) -> None:
         if fsync_policy not in FSYNC_POLICIES:
             raise ValueError(f"fsync policy must be one of {FSYNC_POLICIES}")
@@ -456,48 +430,70 @@ class WriteLedger:
         self._commit = GroupCommit(str(self.path), window, fsync_policy != "interval", LedgerWriteError)
         self._state = ChainState()
         self._file: Any | None = None
-        self._lock: _DirLock | None = None
+        self._lock: Any | None = None
+        self.opened: Any = None  # ledger_segments.ScanResult of open()
+        self.anchor: Callable[[], Any] | None = None  # P7: VERIFY checks the log continues this snapshot
+        self.segment_bytes = segment_bytes or 16 * 1024 * 1024  # P7: rotate here (ledger_segments)
+        self.segments: list[Any] = []  # ledger_segments.Segment, oldest first; the last is appended to
 
     # ── lifecycle ────────────────────────────────────────────────────
 
-    def open(self) -> list[LedgerRecord]:
-        """Lock the directory, validate the ledger and return its records for replay."""
+    def open(self, marks: Iterable[int] = ()) -> list[LedgerRecord]:
+        """Lock, validate every segment, return the records to replay (scan in ``opened``)."""
         self.directory.mkdir(parents=True, exist_ok=True)
-        self._lock = _DirLock(self.directory)
+        self._lock = _segs.DirLock(self.directory)
         try:
-            data = self.path.read_bytes() if self.path.exists() else b""
-            records, state, torn = scan(data)  # raises LedgerCorruptionError: fail closed
-            if torn:
-                complete = len(data) - torn
-                torn_path = self.path.with_name(f"{LEDGER_FILE}.torn-{int(time.time() * 1000)}")
-                torn_path.write_bytes(data[complete:])
-                with open(self.path, "r+b") as handle:
-                    handle.truncate(complete)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                logger.warning(
-                    "Ledger %s: discarded interrupted trailing append (%d bytes, saved to %s)",
-                    self.path,
-                    torn,
-                    torn_path.name,
-                )
-            self._state = state
-            self._file = open(self.path, "ab")  # noqa: SIM115  # handle intentionally outlives this scope (closed in release()/close())
-            self._commit.attach(self._file.fileno(), self._file.tell())
+            scan = self.opened = _segs.scan_segments(self.directory, marks)  # raises: fail closed
+            _segs.discard_torn_tail(scan)
+            self.segments = scan.segments or [_segs.Segment(0, self.path, 0)]
+            self.path, self.segments[-1].open = self.segments[-1].path, True
+            self._state = state = scan.state
+            self._file = open(self.path, "ab")  # noqa: SIM115  # handle intentionally outlives this scope (closed in close())
+            self._commit.attach(self._file.fileno(), scan.end)
         except BaseException:
             self._lock.release()
             self._lock = None
             raise
         logger.info(
-            "Ledger %s: %d records, epoch=%s seq=%s head=%s (fsync=%s)",
-            self.path,
+            "Ledger %s: %d records in %d segment(s), epoch=%s seq=%s head=%s (fsync=%s)",
+            self.directory,
             state.records,
+            len(self.segments),
             state.epoch,
             state.seq,
             state.head[:12],
             self.fsync_policy,
         )
-        return records
+        return scan.records
+
+    def rotate(self, reset: ChainState | None = None) -> None:
+        """Continue in a new segment file (P7). With *reset* (a snapshot install) the new
+        segment restarts the log at that state and supersedes every older segment."""
+        assert self._file is not None
+        index = self.segments[-1].index + 1
+        path = self.directory / _segs.segment_name(index)
+        state = reset if reset is not None else self._state
+        line = _segs.header_line(index, state, reset=reset is not None)
+        try:
+            new = open(path, "xb")  # noqa: SIM115  # handle intentionally outlives this scope
+            new.write(line)
+            new.flush()
+        except OSError as exc:
+            self._commit.fail(f"segment rotation failed: {type(exc).__name__}: {exc}")
+            raise LedgerWriteError(self._commit.failure) from exc
+        retired, old = self.segments[-1], self._file
+        self._commit.rotate(
+            new.fileno(),
+            _segs.closer(retired, old),
+            lambda: _segs.sync_directory(self.directory),
+        )
+        self._file, self.path, self._state = new, path, state.copy()
+        self.segments.append(_segs.Segment(index, path, state.records, len(line), open=True))
+        self._commit.wrote(self._commit.written + len(line))
+
+    def compact(self, keep_from_record: int) -> int:
+        """Delete the segments holding only records before *keep_from_record* (P7)."""
+        return len(_segs.delete_before(self.segments, keep_from_record, self.segments[-1].index))
 
     async def start(self) -> None:
         self._commit.start()
@@ -545,12 +541,16 @@ class WriteLedger:
         return self._commit.durable
 
     def head(self) -> dict[str, Any]:
-        return {
-            "records": self._state.records,
-            "epoch": self._state.epoch,
-            "seq": self._state.seq,
-            "hash": self._state.head,
-        }
+        state = self._state
+        return {"records": state.records, "epoch": state.epoch, "seq": state.seq, "hash": state.head}
+
+    @property
+    def chain_state(self) -> ChainState:  # P7: the compactor's anchor (record count, tail, heads)
+        return self._state
+
+    async def wait_written(self) -> None:
+        """P7: return once every record written so far is durable (as the policy acknowledges)."""
+        await self._commit.wait(self._commit.written)
 
     # ── appends ──────────────────────────────────────────────────────
 
@@ -642,7 +642,6 @@ class WriteLedger:
         adopt_head: str,
         items: list[tuple[bytes, bytes, float | None]],
         watermarks: dict[bytes, str],
-        sessions: dict[str, Any] | None = None,
     ) -> LedgerRecord:
         payload = {
             "v": FORMAT_VERSION,
@@ -655,7 +654,7 @@ class WriteLedger:
             "watermarks": {b64(k): str(t) for k, t in watermarks.items()},
             "prev": self._state.head,
         }
-        return self._append({**payload, **({"sessions": sessions} if sessions else {})})
+        return self._append(payload)
 
     def append_repair(
         self,
@@ -666,7 +665,6 @@ class WriteLedger:
         adopt_head: str,
         changes: list[tuple[bytes, bytes | None, float | None]],
         watermarks: dict[bytes, str],
-        sessions: dict[str, Any] | None = None,
     ) -> LedgerRecord:
         """Write-ahead record of a Merkle repair: the changed keys and the adopted head."""
         payload = {
@@ -683,7 +681,7 @@ class WriteLedger:
             "watermarks": {b64(k): str(t) for k, t in watermarks.items()},
             "prev": self._state.head,
         }
-        return self._append({**payload, **({"sessions": sessions} if sessions else {})})
+        return self._append(payload)
 
     def _append(self, payload: dict[str, Any]) -> LedgerRecord:
         """Validate, write and flush one record; its fsync follows on the ledger's thread.
@@ -709,6 +707,9 @@ class WriteLedger:
         self._state = trial
         end = self._commit.written + len(line)
         self._commit.wrote(end)
+        self.segments[-1].size += len(line)
+        if self.segments[-1].size >= self.segment_bytes:
+            self.rotate()
         return LedgerRecord(payload, digest, end)
 
     async def wait_durable(self, record: LedgerRecord) -> None:
@@ -718,15 +719,10 @@ class WriteLedger:
     # ── verification ─────────────────────────────────────────────────
 
     def verify(self) -> VerifyReport:
-        """Re-read the file from disk and check it independently of in-memory state."""
+        """Re-read every segment from disk and check them independently of in-memory state."""
         if self._file is not None:
             self._file.flush()
-        report = verify_file(self.path)
-        if report.ok and (report.records, report.head_hash) != (self._state.records, self._state.head):
-            report.ok = False
-            report.error = (
-                f"file has {report.records} records ending at {report.head_hash[:12]}, but this node "
-                f"committed {self._state.records} records ending at {self._state.head[:12]} "
-                "(file truncated or rewritten while running)"
-            )
-        return report
+        return _segs.verify_directory(self.directory, self._state, self.path, self.anchor)
+
+
+from miniredis import ledger_segments as _segs  # noqa: E402  # segments build on this module

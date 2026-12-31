@@ -161,11 +161,18 @@ class RecordingClient:
             "error": "",
         }
         entry["invoke_ts"] = self.recorder.clock()
+        result, reply, error = await self.exchange(args)
+        if result != OK:
+            return self.finish(entry, result, error)
+        return self.finish_ok(entry, reply)
+
+    async def exchange(self, args: list[bytes]) -> tuple[str, Any, str]:
+        """Send one command and read its reply, recording nothing: (result, reply, error)."""
         try:
             await self._connect()
         except (OSError, TimeoutError) as exc:  # nothing was sent
             await self.close()
-            return self._finish(entry, FAIL, f"connect: {exc!r}")
+            return FAIL, None, f"connect: {exc!r}"
         assert self._writer is not None
         try:
             self._writer.write(encode_array([encode_bulk_string(a) for a in args]))
@@ -173,17 +180,21 @@ class RecordingClient:
             reply = await asyncio.wait_for(self._read_reply(), self.timeout_s)
         except (OSError, TimeoutError) as exc:
             await self.close()
-            return self._finish(entry, UNKNOWN, f"{type(exc).__name__}: {exc}")
+            return UNKNOWN, None, f"{type(exc).__name__}: {exc}"
         if isinstance(reply, ErrorReply):
             message = str(reply)
-            return self._finish(entry, classify_error(message), message)
+            return classify_error(message), None, message
+        return OK, reply, ""
+
+    def finish_ok(self, entry: dict[str, Any], reply: Any) -> dict[str, Any]:
+        op = entry["op"]
         if op == "get":
             entry["value"] = None if reply is None else bytes(reply).decode("utf-8", errors="replace")
         elif op == "del":
             entry["output"] = reply if isinstance(reply, int) else None
-        return self._finish(entry, OK, "")
+        return self.finish(entry, OK, "")
 
-    def _finish(self, entry: dict[str, Any], result: str, error: str) -> dict[str, Any]:
+    def finish(self, entry: dict[str, Any], result: str, error: str) -> dict[str, Any]:
         entry["complete_ts"] = None if result == UNKNOWN else self.recorder.clock()
         entry["result"] = result
         entry["error"] = error

@@ -198,6 +198,26 @@ async def _exec_in_background(cluster: TxnCluster, ops) -> asyncio.Task:
 TRANSFER = [("SET", "acct:a", "50"), ("SET", "acct:b", "150")]
 
 
+async def _follow_the_primary(cluster: TxnCluster, *nodes: str) -> str:
+    """Wait until one primary leads and each of *nodes* is it or follows it; return it.
+
+    An unlocked read on a replica goes through the leader (a Raft follower read), so a
+    node that restarted and knows no leader yet answers ``-TRYAGAIN no leader elected
+    yet``. A restarted node can learn a 2PC decision over the transaction RPC before the
+    leader's first AppendEntries reaches it (CI run 52984025192, and on main in runs
+    52692898126 and 52703652680). Reads of a locked key are refused before that point.
+    """
+
+    def ready() -> bool:
+        primaries = cluster.primaries()
+        return len(primaries) == 1 and all(
+            n == primaries[0] or cluster.follows(n, primaries[0]) for n in nodes
+        )
+
+    await _wait_until_or_dump(cluster, ready, 15, f"{', '.join(nodes)} serve reads (a known primary)")
+    return cluster.primaries()[0]
+
+
 # ── normal operation ─────────────────────────────────────────────────
 
 
@@ -527,13 +547,14 @@ async def test_reachable_undecided_coordinator_aborts_despite_a_down_participant
         15,
         "ABORT even though node-b is unreachable",
     )
-    primary = cluster.primaries()[0]
+    primary = await _follow_the_primary(cluster, "node-a")
     assert await cluster.get(primary, "acct:a") is None, "keys unlocked, no partial state"
     assert await cluster.get("node-a", "acct:b") is None
     await cluster.start("node-b")  # returns PREPARED from its ledger and learns the decision
     await _wait_until_or_dump(
         cluster, lambda: cluster.state("node-b", txid) == "ABORTED", 15, "node-b learns ABORT"
     )
+    await _follow_the_primary(cluster, "node-b")
     assert await cluster.get("node-b", "acct:a") is None
 
 
@@ -564,6 +585,7 @@ async def test_removed_participant_does_not_lock_keys_forever(tcluster) -> None:
         15,
         "aborted",
     )
+    await _follow_the_primary(cluster, "node-c", "node-d")
     for node in ("node-c", "node-d"):
         assert await cluster.get(node, "acct:a") is None, node
 
@@ -575,7 +597,8 @@ async def test_snapshot_fallback_past_a_missed_commit_releases_its_keys(tcluster
     """node-b votes YES, then misses the TXN entry and the decision; the leader's log no
     longer has the entry (compacted past it) and Merkle repair is unavailable, so it
     catches up by full snapshot to a position past the commit. It must not keep the keys
-    locked forever (that entry is never re-sent)."""
+    locked forever (that entry is never re-sent). P7: a Raft follower catches up through
+    InstallSnapshot (the leader's snapshot is past the commit), not a full SyncSnapshot."""
     cluster = await tcluster(persistent=True)
     b = cluster.nodes["node-b"]
     cluster.faults.block("node-a", "node-b", {"AppendEntries", "Decide"})
@@ -587,18 +610,22 @@ async def test_snapshot_fallback_past_a_missed_commit_releases_its_keys(tcluster
     await _wait_until_or_dump(
         cluster, lambda: leader_log.applied == leader_log.last(), 5, "the TXN entry is applied"
     )
-    leader_log.log.compact(0)  # as after KEEP_ENTRIES more writes: node-b needs a snapshot
+    leader_log.log.compact_to(
+        leader_log.log.applied
+    )  # as after a snapshot and more writes: node-b needs a snapshot
 
-    before = len(b.repairs)
+    installer = b.replica_servicer._installer
+    assert installer is not None
+    before = installer.installed
     cluster.faults.heal()  # replication back, decision still lost, Merkle still unavailable
     cluster.faults.block("node-a", "node-b", {"Decide"})
     cluster.faults.block("node-b", "node-a", {"MerkleBegin"})
     assert await cluster.command("node-a", "SET", "trigger", "1") == b"+OK"  # arrives as a gap
     await _wait_until_or_dump(
         cluster,
-        lambda: any(r["method"] == "full_snapshot" and r["ok"] for r in b.repairs[before:]),
+        lambda: installer.installed > before,
         15,
-        "full snapshot",
+        "node-b installed the leader's snapshot",
     )
     cluster.faults.heal()
     await _wait_until_or_dump(

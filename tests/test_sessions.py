@@ -9,6 +9,7 @@ survives restarts, snapshots and Merkle repairs."""
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 from typing import Any
 
@@ -18,10 +19,12 @@ from miniredis import sessions
 from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.protocol import Command, encode_bulk_string
 from miniredis.pubsub import PubSub
-from miniredis.replication.proto import replication_pb2
 from miniredis.sessions import DISCARDED, EXPIRED, NEEDS_LOG, UNSUPPORTED, SessionTable
 from miniredis.smart_client import SmartClient, UncertainWriteError
 from miniredis.storage import Store
+from miniredis.testing.chaos.workload import Endpoint, PrimaryTracker, Workload
+from miniredis.testing.history import HistoryRecorder
+from miniredis.testing.linearizability import check, load_jsonl
 from tests.test_leader_recovery import (  # noqa: F401
     NODE_IDS,
     LocalCluster,
@@ -124,7 +127,7 @@ def test_a_full_table_evicts_the_least_recently_active_and_its_retry_is_refused(
     assert (first.count, retry.count) == (1, 0)
 
 
-def test_the_table_round_trips_through_json_and_snapshot_messages() -> None:
+def test_the_table_round_trips_through_json() -> None:
     table = SessionTable()
     table.open("2.5", at_ms=1_234)
     table.apply("2.5", _req(1, at_ms=1_300), _Runs(b"$3\r\n\xff\r\n\r\n"))  # any bytes
@@ -133,8 +136,6 @@ def test_the_table_round_trips_through_json_and_snapshot_messages() -> None:
     copy = SessionTable()
     copy.restore(state)
     assert copy.state() == state and copy.sessions["2.5"].replies[1] == b"$3\r\n\xff\r\n\r\n"
-    via_proto = sessions.state_from_messages(table.messages(replication_pb2), table.clock_ms)
-    assert via_proto == state
     assert SessionTable().state() is None, "an unused table adds nothing to checkpoints"
 
 
@@ -333,34 +334,32 @@ async def test_an_evicted_session_is_refused_on_the_cluster(cluster_factory, tmp
     assert first not in cluster.nodes["node-c"].store.sessions.sessions
 
 
-@pytest.mark.parametrize("method", ["full_snapshot", "merkle"])
-async def test_the_table_survives_restarts_snapshots_and_repairs(
+@pytest.mark.parametrize("keys", [False, True])
+async def test_the_table_survives_restarts_and_snapshot_installs(
     cluster_factory,  # noqa: F811
     tmp_path,
-    method: str,
+    keys: bool,
 ) -> None:
     """node-b misses the session entries; the leader's log no longer has them (as after
-    KEEP_ENTRIES more writes), so node-b catches up by a full snapshot (no keys yet) or
-    a Merkle repair (it has keys). Either way it gets the table, and its checkpoint or
-    repair record replays it after a restart; so does the leader's log."""
+    a snapshot and more writes), so node-b installs the leader's snapshot (P7), with or
+    without keys of its own. It gets the table, and its own copy of that snapshot
+    restores it after a restart; the leader's log replays it too."""
     cluster = await _quorum_cluster(cluster_factory, tmp_path)
     b = cluster.nodes["node-b"]
-    if method == "merkle":
+    if keys:
         assert await _send(cluster, "node-a", "SET", "seed", "1") == b"+OK"
         await _wait_until(lambda: b.store.get(b"seed") == b"1", 5, "node-b has a key")
-    before = len(b.repairs)
     cluster.faults.block("node-a", "node-b", {"AppendEntries"})
     client = (await _send(cluster, "node-a", "SESSION", "OPEN")).decode()
     assert await _send(cluster, "node-a", "REQ", client, "1", "0", "SET", "k", b"\xffv") == b"+OK"
     assert await _send(cluster, "node-a", "REQ", client, "2", "0", "DEL", "missing") == b":0"
     leader_log = cluster.nodes["node-a"].election.node_log
     await _wait_until(lambda: leader_log.applied == leader_log.last(), 5, "the leader applied them")
-    leader_log.log.compact(0)
+    leader_log.log.compact_to(leader_log.log.applied)
     cluster.faults.heal()
     assert await _send(cluster, "node-a", "SET", "trigger", "t") == b"+OK"
-    await _wait_until(
-        lambda: any(r["method"] == method and r["ok"] for r in b.repairs[before:]), 20, f"node-b {method}"
-    )
+    installer = b.replica_servicer._installer
+    await _wait_until(lambda: installer.installed >= 1, 20, "node-b installed the leader's snapshot")
     await _wait_until(lambda: _tables_agree(cluster), 10, "node-b got the session table")
     assert client in b.store.sessions.sessions
     expected = cluster.nodes["node-a"].store.sessions.state()
@@ -573,3 +572,34 @@ async def test_the_smart_client_keeps_at_most_64_seqs_outstanding_per_session() 
     assert sorted(seq for seq, _ in primary.requests) == list(range(1, 152)), "each seq sent once"
     assert all(seq - ack <= 64 for seq, ack in primary.requests)
     assert not primary.evicted and client.peak_window == 64
+
+
+async def test_the_chaos_workload_writes_in_sessions_and_retries_unknown_outcomes(
+    cluster_factory,  # noqa: F811
+    tmp_path,
+) -> None:
+    """The chaos workload with ``sessions`` (P6/P7 stress): every SET and DEL is a REQ in
+    the client's session; replication blocked longer than the client timeout makes
+    outcomes unknown, and each such write is sent again with its seq once healed. The
+    history (one operation per write, over all its attempts) stays linearizable."""
+    cluster = await _quorum_cluster(cluster_factory, tmp_path)
+    endpoints = [Endpoint(n, "127.0.0.1", cluster.tcp[n]) for n in NODE_IDS]
+    tracker, stop, path = PrimaryTracker(endpoints), asyncio.Event(), tmp_path / "history.jsonl"
+    await tracker.poll_once()
+    with HistoryRecorder(path) as recorder:
+        workload = Workload(endpoints, recorder, tracker, random.Random(3), clients=3, keys=2, sessions=True)
+        task = asyncio.create_task(workload.run(stop))
+        await asyncio.sleep(1.0)
+        for follower in ("node-b", "node-c"):
+            cluster.faults.block("node-a", follower, {"AppendEntries"})
+        await asyncio.sleep(1.3)  # longer than the workload's 1 s client timeout
+        cluster.faults.heal()
+        await asyncio.sleep(1.5)
+        stop.set()
+        await task
+    ops = load_jsonl(str(path))
+    writes = [o for o in ops if o.op == "set"]
+    assert workload.stats["sessions_opened"] == 3 and workload.stats["session_retries"] > 0
+    assert len({o.value for o in writes}) == len(writes) > 20, "one operation per write"
+    assert check(ops).status == "linearizable"
+    assert len(cluster.nodes["node-a"].store.sessions.sessions) == 3, "one session per client"

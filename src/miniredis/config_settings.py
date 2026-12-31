@@ -205,6 +205,43 @@ SETTINGS: tuple[Setting, ...] = (
         optional=True,
     ),
     Setting(
+        "ledger_segment_bytes",
+        "--ledger-segment-bytes",
+        "int",
+        16 * 1024 * 1024,
+        "P7: start a new ledger segment file at this size (compaction deletes whole old segments)",
+    ),
+    Setting(
+        "snapshot_log_bytes",
+        "--snapshot-log-bytes",
+        "int",
+        64 * 1024 * 1024,
+        "P7: take a state snapshot once the ledger grew by this many bytes since the last one",
+    ),
+    Setting(
+        "snapshot_log_entries",
+        "--snapshot-log-entries",
+        "int",
+        100_000,
+        "P7: take a state snapshot once this many entries were applied since the last one",
+    ),
+    Setting(
+        "snapshot_trailing_entries",
+        "--snapshot-trailing-entries",
+        "int",
+        1_000,
+        "P7: applied entries kept in memory after a snapshot, so a slightly lagging follower "
+        "gets AppendEntries instead of a whole snapshot",
+    ),
+    Setting(
+        "snapshot_hold_ms",
+        "--snapshot-hold-ms",
+        "int",
+        500,
+        "P7: async mode: the longest a leader applies new writes at commit (not at append) so a "
+        "snapshot captures committed state; then they are applied and the snapshot retried later",
+    ),
+    Setting(
         "seeds",
         "--seed",
         "list",

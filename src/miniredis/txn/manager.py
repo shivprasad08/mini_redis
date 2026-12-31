@@ -148,6 +148,11 @@ class TxnManager:
     def get(self, txid: str) -> Txn | None:
         return self._participant.get(txid)
 
+    @property
+    def participant(self) -> Participant:
+        """The transaction table (P7: captured and restored by ``state_snapshot``)."""
+        return self._participant
+
     def states(self) -> dict[str, str]:
         """txid -> COMMITTED/ABORTED/PREPARED on this node (invariant checks)."""
         return self._participant.states()

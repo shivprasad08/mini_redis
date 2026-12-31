@@ -13,6 +13,7 @@ import grpc
 from miniredis.ledger import LedgerWriteError
 from miniredis.logical_clock import LamportClock, log_lamport_event
 from miniredis.replication.append_service import AppendEntriesService
+from miniredis.replication.install_service import InstallSnapshotService
 from miniredis.replication.progress import ReplicationProgress
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
 from miniredis.replication.state_service import ReplicaStateService
@@ -22,7 +23,10 @@ logger = logging.getLogger("miniredis.replication.replicator")  # same logger na
 
 
 class ReplicaServicer(
-    ReplicaStateService, AppendEntriesService, replication_pb2_grpc.ReplicationServiceServicer
+    ReplicaStateService,
+    AppendEntriesService,
+    InstallSnapshotService,
+    replication_pb2_grpc.ReplicationServiceServicer,
 ):
     """gRPC Servicer for the replica role."""
 

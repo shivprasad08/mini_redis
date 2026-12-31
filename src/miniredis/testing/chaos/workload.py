@@ -4,6 +4,12 @@ Every client sends each operation to the node it believes is primary (a shared
 tracker polls ``ROLE`` on every node), like the smart client. With ``reads="any"``
 GETs go to a random node instead, to measure stale replica reads.
 
+With ``sessions`` (P6) each client opens a session (``SESSION OPEN``) and sends every
+SET and DEL as ``REQ <id> <seq> <ack> ...``; a write whose outcome is unknown is sent
+again with the same seq to whichever node leads, at most ``SESSION_ATTEMPTS`` times in
+all, and is recorded as one operation from its first send to its last reply. An expired
+session is replaced (the write it refused was not applied).
+
 Every SET writes a value no other operation writes (``<client>-<n>``), which the
 checker relies on to bound unknown writes.
 """
@@ -13,10 +19,24 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from miniredis.protocol import CommandParser, encode_array, encode_bulk_string
+from miniredis.sessions import EXPIRED
 from miniredis.testing.history import HistoryRecorder, RecordingClient
+from miniredis.testing.linearizability import FAIL, OK, UNKNOWN
+
+SESSION_ATTEMPTS = 4
+
+
+@dataclass
+class Session:
+    """One chaos client's session: its id once opened, and its last seq."""
+
+    id: bytes | None = None
+    seq: int = 0
 
 
 @dataclass
@@ -102,6 +122,7 @@ class Workload:
         keys: int = 5,
         reads: str = "primary",
         op_timeout_s: float = 1.0,
+        sessions: bool = False,
     ) -> None:
         self.endpoints = {e.node: e for e in endpoints}
         self.recorder = recorder
@@ -110,6 +131,8 @@ class Workload:
         self.keys = [f"k{i}" for i in range(keys)]
         self.reads = reads
         self.op_timeout_s = op_timeout_s
+        self.sessions = sessions
+        self.stats = {"sessions_opened": 0, "session_retries": 0}
         # One generator per client, derived from the run's seed (the operation mix
         # is reproducible; the interleaving is not).
         self._rngs = [random.Random(rng.random()) for _ in range(clients)]
@@ -121,6 +144,7 @@ class Workload:
         rng, name = self._rngs[index], f"c{index}"
         connections: dict[str, RecordingClient] = {}
         written = 0
+        session = Session()
 
         def connection(node: str) -> RecordingClient:
             if node not in connections:
@@ -139,10 +163,14 @@ class Workload:
                     await asyncio.sleep(0.05)  # no primary known: nothing is invoked
                     continue
                 client = connection(node)
+                if kind == "set":
+                    written += 1
                 if kind == "get":
                     entry = await client.get(key)
+                elif self.sessions:
+                    value = f"{name}-{written}" if kind == "set" else None
+                    entry = await self._session_write(session, client, connection, kind, key, value)
                 elif kind == "set":
-                    written += 1
                     entry = await client.set(key, f"{name}-{written}")
                 else:
                     entry = await client.delete(key)
@@ -150,6 +178,50 @@ class Workload:
                     await asyncio.sleep(0.05 + rng.random() * 0.05)
         finally:
             await asyncio.gather(*(c.close() for c in connections.values()))
+
+    async def _session_write(
+        self,
+        session: Session,
+        first: RecordingClient,
+        connection: Callable[[str], RecordingClient],
+        kind: str,
+        key: str,
+        value: str | None,
+    ) -> dict[str, Any]:
+        """One SET or DEL as a session request, recorded once over all its attempts."""
+        entry: dict[str, Any] = {
+            "client_id": first.client_id, "op": kind, "key": key, "value": value,
+            "node": first.node, "output": None, "error": "",
+        }  # fmt: skip
+        entry["invoke_ts"] = first.recorder.clock()
+        if session.id is None:
+            result, reply, error = await first.exchange([b"SESSION", b"OPEN"])
+            if result != OK:  # no session; this write was never sent
+                return first.finish(entry, FAIL, f"SESSION OPEN: {error}")
+            session.id, session.seq = bytes(reply), 0
+            self.stats["sessions_opened"] += 1
+        session.seq += 1
+        seq = session.seq
+        raw = [b"SET", key.encode(), (value or "").encode()] if kind == "set" else [b"DEL", key.encode()]
+        args = [b"REQ", session.id, b"%d" % seq, b"%d" % (seq - 1), *raw]
+        client, sent_unknown, error = first, False, ""
+        for attempt in range(SESSION_ATTEMPTS):
+            if attempt:
+                self.stats["session_retries"] += 1
+                await asyncio.sleep(0.1)
+                leader = self.tracker.primary
+                client = connection(leader) if leader else client
+            result, reply, error = await client.exchange(args)
+            if result == OK:
+                entry["node"] = client.node
+                return client.finish_ok(entry, reply)
+            if EXPIRED in error:
+                session.id = None  # a new session next time
+                break
+            sent_unknown = sent_unknown or result == UNKNOWN
+            if not sent_unknown:
+                break  # refused before anything was sent: not applied, as without sessions
+        return first.finish(entry, UNKNOWN if sent_unknown else FAIL, error)
 
     def _pick_node(self, kind: str, rng: random.Random) -> str | None:
         if kind == "get" and self.reads == "any":

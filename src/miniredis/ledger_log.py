@@ -88,23 +88,28 @@ def advance(state: Any, kind: str, payload: dict[str, Any], claimed: str) -> Non
         state.committed = position
         while state.tail and state.tail[0][0] != position:
             state.tail.pop(0)
+            state.tail_records.pop(0)
         if state.tail:
             state.tail.pop(0)
+            state.tail_records.pop(0)
         return
     if kind == "truncate":
         position = (payload["epoch"], payload["seq"])
         while state.tail and state.tail[-1][0] != position:
             state.tail.pop()
+            state.tail_records.pop()
         state.head = payload["adopt"]
         state.epoch, state.seq = position
         return
     if kind == "op" and payload["v"] == LOG_VERSION:
         state.tail.append(((payload["epoch"], payload["seq"]), claimed))
+        state.tail_records.append(state.records)  # its record number (counted before advance)
         return
     # A version 1 op, a checkpoint or a repair: state that is already decided.
     state.committed = (payload["epoch"], payload["seq"])
     state.committed_head = state.head
     state.tail.clear()
+    state.tail_records.clear()
 
 
 def commit_payload(head: str, position: Position) -> dict[str, Any]:

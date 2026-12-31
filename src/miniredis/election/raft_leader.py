@@ -72,7 +72,8 @@ def start_replicating(election: RaftElection, term: int) -> None:
                 progress.update_role_and_epoch("primary", term)
             election._dispatcher.set_writes_enabled(True)
 
-    replicator = LogReplicator(election.node_log, targets, on_ready=caught_up, **common)
+    snapshots = getattr(election, "compactor", None)  # P7: InstallSnapshot's source
+    replicator = LogReplicator(election.node_log, targets, on_ready=caught_up, snapshots=snapshots, **common)
     election._dispatcher.set_replicator(replicator)
     try:
         replicator.start()

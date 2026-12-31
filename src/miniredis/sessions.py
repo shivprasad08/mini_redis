@@ -248,29 +248,6 @@ class SessionTable:
             for c, (active, kept, replies) in state.get("sessions", {}).items()
         }
 
-    def messages(self, pb2: Any) -> list[Any]:
-        """The table as ``ClientSession`` messages (the clock is sent beside them)."""
-        return [
-            pb2.ClientSession(
-                client_id=c,
-                last_active_ms=s.active_ms,
-                lowest_kept=s.lowest_kept,
-                replies=[pb2.CachedReply(seq=q, reply=r) for q, r in sorted(s.replies.items())],
-            )
-            for c, s in self.sessions.items()
-        ]
-
-
-def state_from_messages(messages: Any, clock_ms: int) -> dict[str, Any] | None:
-    """``SessionTable.state()`` from a snapshot's ``ClientSession`` messages."""
-    table = SessionTable()
-    table.clock_ms = int(clock_ms)
-    for m in messages:
-        table.sessions[m.client_id] = Session(
-            int(m.last_active_ms), int(m.lowest_kept), {int(r.seq): bytes(r.reply) for r in m.replies}
-        )
-    return table.state()
-
 
 def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")

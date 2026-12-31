@@ -16,15 +16,18 @@ import pytest
 
 from miniredis.election import raft_core
 from miniredis.testing.raft_sim import SimConfig, Violation, run_fast_restart, run_seeds
+from tests.sim_seeds import batch_seeds
 
 
 @pytest.mark.parametrize("batch", range(10))
 def test_a_thousand_seeded_runs_keep_every_safety_invariant(batch: int) -> None:
     """Seeds 1-1000 in ten batches of 100, so each test stays far below the per-test
-    timeout on a slow CI runner (each batch takes about 4 s at half a CPU)."""
-    totals = run_seeds(range(batch * 100 + 1, batch * 100 + 101))
-    assert totals["elections"] >= 100, "every run elects a leader"
-    assert totals["acknowledged"] > 5_000, "writes are acknowledged by a majority"
+    timeout on a slow CI runner (each batch takes about 4 s at half a CPU). PR CI runs
+    20 per batch (tests/sim_seeds.py); the thresholds scale per seed."""
+    seeds = batch_seeds(batch, 10, 100)
+    totals = run_seeds(seeds)
+    assert totals["elections"] >= len(seeds), "every run elects a leader"
+    assert totals["acknowledged"] > 50 * len(seeds), "writes are acknowledged by a majority"
     assert totals["refused_writes"] > 0, (
         "leaders whose lease ran out (stalls, partitions) were offered writes"
     )

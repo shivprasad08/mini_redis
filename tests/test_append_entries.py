@@ -48,7 +48,6 @@ class Follower:
         prev: tuple[int, int],
         entries: list[Entry] = (),  # type: ignore[assignment]
         commit: tuple[int, int] = (0, 0),
-        install_snapshot: bool = False,
     ) -> replication_pb2.AppendEntriesReply:
         request = replication_pb2.AppendEntriesRequest(
             term=term,
@@ -58,7 +57,6 @@ class Follower:
             entries=[entry_to_proto(e) for e in entries],
             commit_term=commit[0],
             commit_seq=commit[1],
-            install_snapshot=install_snapshot,
             sender_id="L",
         )
         return await self.servicer.AppendEntries(request, None)  # type: ignore[arg-type]
@@ -189,9 +187,18 @@ async def test_a_primary_refuses_and_reports_the_senders_term(follower: Follower
     assert not reply.success and follower.log.last() == (0, 0) and 2 in follower.newer
 
 
-async def test_install_snapshot_flags_a_resync(follower: Follower) -> None:
-    reply = await follower.append(1, (1, 40), install_snapshot=True)
-    assert not reply.success and follower.progress.snapshot().history_mismatch
+async def test_a_follower_that_needs_a_snapshot_refuses_entries_and_says_so(follower: Follower) -> None:
+    assert (await follower.append(1, (0, 0), [_noop(1)])).success
+    follower.log.needs_snapshot = True  # its store holds entries its log lost (P7)
+    reply = await follower.append(1, (1, 1), [_set(1, 2, b"k", b"v")], commit=(1, 2))
+    assert not reply.success and reply.needs_snapshot and (reply.hint_term, reply.hint_seq) == (0, 0)
+    assert follower.log.last() == (1, 1) and follower.store.get(b"k") is None, "nothing accepted"
+
+
+async def test_entries_wait_while_a_snapshot_is_installed(follower: Follower) -> None:
+    follower.log.installing = True
+    reply = await follower.append(1, (0, 0), [_noop(1)])
+    assert not reply.success and not reply.needs_snapshot and follower.log.last() == (0, 0)
 
 
 async def test_the_acknowledgement_waits_for_durability(follower: Follower, monkeypatch) -> None:

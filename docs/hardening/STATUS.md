@@ -3,7 +3,7 @@
 Phases P1–P17 (`P<n>`, separate from the README's course milestones M1–M20). Read this
 file at the start of every working session; update it on the branch that changes it.
 
-Last updated: 2026-12-30, on `feat/p6-reads-redirects-sessions` (from `main` at d0561e0).
+Last updated: 2026-12-31, on `feat/p7-snapshots` (from `main` at 32e28db).
 
 ## Phases
 
@@ -15,9 +15,9 @@ Last updated: 2026-12-30, on `feat/p6-reads-redirects-sessions` (from `main` at 
 | P4 | Raft leader election: terms, pre-vote, voting rule, leader lease; fixes items (p), (h), (b) | Done (PR #24, merged 2026-12-23): (a) terms, persistence, pre-vote; (b0) sync code moved to `replication/sync.py`; (b) voting rule, replica history checks, term rule on replica RPCs; (c) lease and stickiness tests, timing checks at config load; (d) item (h) fixed; (e) Raft default, items (p) and (b) fixed, 1,000-run simulator; (f) stress 0/30, failover 1.86 s, docs |
 | P5 | Raft log replication: commit on quorum, then apply; fixes (a), (j); quorum becomes the safe default (e) | Done (PR #28, merged 2026-12-29) |
 | P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | Done (PR #34, merged 2026-12-30) |
-| P7 | Snapshots: marker delivery under load (k), markers from new members (q) | Planned |
+| P7 | Raft snapshots and log compaction (§7): segmented ledger, snapshots of all replicated state written off the loop, log cut behind the previous snapshot, restart from snapshot + log, InstallSnapshot replacing SyncSnapshot / Merkle re-sync / checkpoints on Raft nodes. Item (k) markers stay open; (q) is a separate PR | In progress (`feat/p7-snapshots`): milestones 1 and 2 committed; M2 stress 90/90 linearizable, containers 3.11/3.12/3.13 pass |
 | P8 | Not defined yet | — |
-| P9 | Throughput: the commit lock held across the quorum round trip (f) | Planned |
+| P9 | Throughput: the commit lock held across the quorum round trip (f); GC pauses on the event loop (s) | Planned |
 | P10 | Not defined yet | — |
 | P11 | Client request IDs with server-side deduplication (Raft §8): a write carries a client id and sequence number, the state machine answers a repeat with the first result, so a client can safely retry an outcome-unknown write (today it must not) | Merged into P6 (milestone C, approved 2026-12-30) |
 | P12 | Limits and hardening: parser limits (c, n, o), RA gather (g), FENCED_SET quorum reason (i), fsync off the event loop (k) | Planned |
@@ -49,6 +49,7 @@ From [docs/chaos/baseline_report.md](../chaos/baseline_report.md), section 3:
 | (p) | A stale Bully winner rolls back quorum-acknowledged writes (top severity) | **Fixed** under Raft in P4 (8746447); Bully keeps it (lab mode) |
 | (q) | Snapshot marker from a member that joined during the snapshot | P7 |
 | (r) | Ring rejoin race: a restarted old primary ends one epoch above the failover epoch (lab-only, low) | Not planned unless Ring leaves lab mode |
+| (s) | Full (gen-2) GC pauses of 70–590 ms measured on the event loop with 1M keys (P7 pause benchmark), about half the production lease at worst. Candidate remedies: `gc.freeze()` after startup, tuned GC thresholds | P9 (recorded 2026-12-30) |
 
 Fixed: (l) post-session hang (PR #14, follow-ups in PR #21).
 
@@ -454,7 +455,169 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
    same tracker (`GatewayServer`). Regression tests (node and gateway): without the fix
    the node test fails 5/5 in python:3.12 and on Windows (one `_client_connected` task
    pending right after stop()); with it 30/30 on Windows and in python:3.12 and 3.13; gate
-   (CI's lint) 2190 passed.
+   (CI's lint) 2190 passed. Merged as PR #37.
+11. P7 on `feat/p7-snapshots` (plan approved 2026-12-30). Decisions: cut the log only up
+   to the *previous* snapshot; the snapshot carries the committed VoterConfig (adopted
+   only if its version is higher); REPAIR on Raft nodes refused (`-ERR REPAIR refused:
+   Raft nodes catch up through InstallSnapshot`); defaults: 16 MiB segments, snapshot
+   at 64 MiB of log or 100k entries, 1,000 trailing entries. Corrections: capture
+   shares no mutable object with live state (nested state as tuples); snapshots hold
+   only committed state (capture asserts applied == commit; an async leader stops
+   applying early until its commit catches up: `NodeLog.hold_speculative`); a snapshot
+   being streamed is pinned until its stream ends.
+   Milestone 1 (done): segmented ledger (`ledger_segments.py`; `ledger.jsonl` stays
+   segment 0, then `ledger-NNNNNN.jsonl`, each opened by a chain-neutral v3 header);
+   `state_snapshot.py` (one versioned interface; every attribute declared replicated or
+   node-local, checked by a test), `state_snapshot_codec.py` (binary, sha256, local
+   trailer anchoring the ledger), `state_snapshot_files.py` (worker thread: temp, fsync,
+   rename, dir fsync, streamed read-back), `compaction.py` (trigger, cut, restart from
+   the newest valid snapshot with fallback, VERIFY anchor). VERIFY JSON gains `segments`
+   and `snapshot` only when present (golden unchanged). Follower catch-up still uses
+   SyncSnapshot until milestone 2.
+   Pause (scripts/bench_snapshot.py, artifacts/bench/snapshot-pause-*.json; 16-byte
+   keys, 100-byte values): capture 2 ms / 9 ms / 16-32 ms at 10k / 100k / 1M keys (an
+   unlucky gen-2 GC during capture adds 70-590 ms: GC, which can land on any
+   allocation on the loop, not something capture adds); write on the
+   thread 30 ms / 92 ms / 0.8-0.9 s; loop lag during the write at 1M keys max 27 ms
+   over 10 runs (was 81-182 ms: the read-back copied the 133 MB file holding the GIL;
+   now hashed in 1 MiB pieces). No HAMT, no sliced serialization needed.
+   Bounded resources (scripts/bench_compaction.py, artifacts/bench/compaction-*.json;
+   one node, 100 keys overwritten, 16 pipelined clients): data directory on the branch
+   flat at 95-110 MB from 300k to 2M writes, restart 3.1 / 2.8 / 3.7 s at 500k / 1M /
+   2M; on `main` 46 MB per 100k writes, growing (233 MB at 500k), restart 19.9 s at
+   500k; 467 MB at 1M (restart 45.9 s) and 935 MB at 2M (restart 119.9 s), both
+   measured while other work ran on the machine (inflated, the trend holds). Restart on the branch is the hash-chain scan of the kept segments
+   (two snapshot intervals plus up to one segment), bounded by the thresholds. Writes
+   on the branch are ~8x faster in this run: `main` rebuilds a 10,000-entry index on
+   every apply (`RaftLog.compact(KEEP_ENTRIES)`); the branch compacts the in-memory log
+   only at a cut. Found and fixed while measuring: after a restart the byte trigger
+   counted the whole kept log as new growth (an immediate, harmless extra snapshot).
+   Milestone 1 committed (3f7633b), approved 2026-12-30 with the file layout and the
+   VERIFY fields. Fix before milestone 2: the async hold is bounded. It starts only
+   while the commit is moving (it moved within `snapshot_hold_ms`) and lasts at most
+   `snapshot_hold_ms` (default 500, validated below the 2 s write timeout). Then the
+   held writes are applied and answered at once, and the next hold waits for a backoff
+   (from `snapshot_hold_ms`, doubling to 30 s) and for the commit to move again. The
+   trigger is also checked on early applies, each entry counted once. Test: both
+   followers cut off right after a commit, 60 async writes all `+OK`, at most one bounded
+   wait, no snapshot; a follower back, the snapshot is taken. Removing the timer (writes
+   fail) or the gating (24 holds in 60 writes) fails it.
+   Milestone 2 (InstallSnapshot and consolidation):
+   - `InstallSnapshot` (client-streaming, 1 MiB chunks, header in the first, no resume):
+     the leader streams its latest durable snapshot (pinned for the stream; one is
+     taken first if none covers the log's base); the follower installs only a newer
+     one, keeps the entries after it if it holds its last entry, refuses AppendEntries
+     while installing, answers busy while an M17 global snapshot records, and writes
+     the merged state as its own snapshot (`replication/install_service.py`,
+     `replication/snapshot_sender.py`). `AppendEntriesReply.needs_snapshot` replaces the
+     `install_snapshot` flag and the history-mismatch round trip.
+   - Removed on Raft nodes: SyncSnapshot via the reconciler, the leader-requested
+     Merkle re-sync, `guarded_repair` (REPAIR refused), checkpoint/repair records, the
+     session fields of SyncSnapshot and Merkle. Kept for Bully/Ring: SyncSnapshot,
+     Merkle, v1 checkpoint/repair records, `_sync_from`.
+   - Simulator `testing/raft_snapshot_sim.py` + `raft_snapshot_scenarios.py`: 1,000
+     seeds clean; six mutations (cut before durable, older install, no session table,
+     overlapping replay after install and after restart, uncommitted snapshot, unpinned
+     stream) each caught on 20/20 seeds by a scripted window, four also by random runs.
+   - Found by the gate and fixed: on Windows, deleting a pinned snapshot when a broken
+     stream ended raised PermissionError (the chunk generator still held the file) and
+     ended that follower's sender for good (4/18 runs of the compaction cluster test
+     under load). Chunks now open the file per piece, a refused delete is retried by the
+     next prune, and a sender survives any error (32/32 after; regression tests).
+   - Chaos tooling: `--sessions` (writes as REQ in client sessions, an unknown outcome
+     re-sent with its seq and recorded as one operation) and `--snapshot-entries` /
+     `--snapshot-trailing` through Compose; the stress report counts InstallSnapshots.
+   - Gate p7g: lint ok; 2,275 passed. One earlier gate failure,
+     `test_returning_old_primary_does_not_override_the_new_leader`, did not reproduce in
+     7 runs (2 under load); its log shows gRPC bytes on a RESP port: the harness port
+     race already seen in P5.
+   - Stress (2026-12-31, commit a84cb12, image `miniredis:chaos` 2a4f8e67e3c5, seeds
+     1-30, 130 s, one run at a time, sessions, snapshot every 300 entries keeping 50):
+     p `--reads any` 30/30 linearizable, 61 InstallSnapshots, 3,918 session retries
+     (`artifacts/stress/20261231-090219`); item-a (5 nodes) 30/30, 243 installs, 2,829
+     retries (`20261231-101855`); p 30/30, 111 installs, 4,907 retries
+     (`20261231-113912`). 0 violations, 0 inconclusive, 0 errors.
+   - Containers (leak check on): 3.11, 3.12, 3.13 each 2,275 passed, 4 skipped,
+     10 xfailed, 2 xpassed, exit 0. The first 3.13 attempt failed in `pip install`
+     before any test ran; the rerun passed.
+   - Checked for the M2 report: the bounded hold is unchanged by M2 (22 tests; removing
+     its timer fails the async-stall test). Mid-install crash points (writing, written,
+     renamed, durable, header written, header not durable, torn header) and streams
+     broken by either side's crash recover consistently (16 tests, 3/3). Random
+     simulator runs, 100 seeds per mutation: cut before durable 2, older install 29,
+     no session table 70, overlapping replay 67, uncommitted snapshot 3, unpinned
+     stream 43; the two rare ones rely on their scripted scenarios (20/20).
+     `test_returning_old_primary_does_not_override_the_new_leader`: 30/30 on main and
+     30/30 on the branch.
+   - Snapshot-stream backoff (approved 2026-12-31): a follower down for 20 s used to get
+     139 InstallSnapshot attempts (one per 0.15 s, each reading the first 1 MiB chunk
+     and logging a warning). A failed stream (down, broken, busy, refused, bad checksum)
+     now backs off per follower, 0.15 s doubling to 5 s with +-20% jitter
+     (`snapshot_sender.StreamBackoff`). Only progress resets it: a completed install or
+     a successful AppendEntries. A refusal no longer continues at once from the
+     follower's hint: it waits out the backoff. The first failure is logged, then at
+     most one summary line per 30 s. AppendEntries retries keep the fixed 0.15 s.
+     `tests/test_snapshot_backoff.py`: at most 10 streams in a 20 s outage (measured 9),
+     at most 6 in 6 s against a follower that answers busy, refuses or fails the
+     checksum (measured 5 each); then the install completes and the backoff resets.
+   - The on-demand snapshot for a follower (none covers the log's base) goes through
+     `Compactor.trigger`, so the committed-only rule and the bounded hold apply
+     (`test_the_snapshot_a_follower_needs_is_taken_by_the_trigger_committed_state_only`).
+   - `artifacts/` added to `.dockerignore` (already in `.gitignore`): the build context
+     drops from 6,069 MiB to 25 MiB after the stress runs.
+   - Stress smoke on 69c65e5 (the backoff), seeds 1-5 per shape, same settings: 15/15
+     linearizable, 0 inconclusive; InstallSnapshots 9 / 38 / 22 (p `--reads any`,
+     item-a, p) against 10 / 38 / 22 on a84cb12 for the same seeds. Full stress and
+     containers ran on a84cb12.
+   - PR CI run 52946894347 failed three tests, none caused by P7's product code:
+     the refusal backoff test (mine: it counted connection failures after node-c's
+     restart and backoff carried over from setup; now it checks each reply's kind, the
+     doubling backoff and the gaps, keeping the upper bounds; 199/200 under load, the
+     other a harness port race); `test_participant_voting_no_aborts_everywhere` (a bug
+     on main, also in runs 52703652680 and 52119769529: recovery counted an abort it
+     only repeated after reading a stale in-doubt list; the decision was always right;
+     fixed in 7b8c985); `test_zero_simulated_latency_preserves_normal_replication` (a
+     fixed 0.1 s sleep; now a condition wait). Peer channels already cap gRPC's
+     reconnect backoff at 1 s: after a 30 s outage node-c was reached in 0.7-5.3 s.
+   - PR CI run 52963367975 hit the 20-minute job limit (ubuntu py3.12 finished 2,285
+     passed in 19:31, then was cancelled; windows was at 95%). The seeded simulator
+     sweeps dominate (about 11-18 s per 100-seed batch on CI, 30 batches). Now
+     `MINIREDIS_SIM_SEEDS` sets the seeds per simulator (`tests/sim_seeds.py`): unset
+     (local gate) runs all 1,000; PR/push CI sets 200, rotating with the run number
+     (`MINIREDIS_SIM_SEED_OFFSET`) so five runs cover all 1,000; the nightly workflow
+     runs a `simulators` job with 1,000 (py3.11 and 3.13). The read and session sweeps
+     (140 and 60 seeds) and every scripted scenario and mutation test run in full.
+     Thresholds scale per seed, checked on all 50 possible 20-seed slices from
+     per-seed stats (`truncations > 0` is asserted on full batches only). Locally the
+     five simulator files take 45 s at 200 seeds against 145 s at 1,000. Test jobs'
+     timeout raised to 30 minutes. No pytest-xdist (the harness port race).
+   - PR CI run 52972332959 (windows py3.11 and 3.12): teardown leak of a Merkle repair
+     channel (`sync.py` `_merkle_repair`). P7 did not change the channel's lifecycle; the
+     error never appeared on main; P7 moved `test_gap_is_repaired_...` to Bully, which
+     exposed it. Cause: the primary stopped while node-b's repair had a session open; the
+     repair's `finally` waited (up to 1 s) to end the session on the gone primary, and
+     node-b's stop cancelled the reconciler task during that wait, skipping the close.
+     The close now sits in its own `finally`, after the best-effort session end. The repair
+     runs in the reconciler task, which `node.stop()` cancels and awaits (cleanup bounded:
+     session end 1 s). Regression `test_a_node_stopped_mid_repair_closes_its_channel` holds
+     MerkleNodes on an event (no sleeps): fails 6/6 without the fix, passes 5/5 with it.
+   - PR CI run 52984025192 (sim sweeps passed on the new seeds), two test races, no P7
+     regression. (1) `test_reachable_undecided_coordinator_aborts_despite_a_down_participant`
+     (ubuntu py3.11, macos py3.13): the same line failed the same way on main (runs
+     52692898126, 52703652680, since P6's follower reads). A restarted node-b learned ABORT
+     over the 2PC RPC before the leader's first LeaderHeartbeat reached it, so its unlocked
+     read got `TRYAGAIN no leader elected yet` (reproduced by holding LeaderHeartbeat and
+     AppendEntries to node-b). Locked-key reads are answered before the read barrier. Now
+     `_follow_the_primary` waits until the read nodes follow the one primary; also before
+     the reads in the same test after node-a's return, and in
+     `test_removed_participant_does_not_lock_keys_forever`. Startup is not slower: first
+     leader median 0.47 s on main vs 0.56 s on P7 (ranges 0.38-0.60 / 0.36-0.64), node
+     restart 7-13 ms both, 10 runs each. (2)
+     `test_concurrent_async_writes_share_the_leaders_fsyncs` (windows py3.11): 0.69 s
+     against a 0.6 s wall-time bound, with the fsync count check passing. Leader fsyncs for
+     the 20 writes: 2 on main and 2 on P7 in 10/10 runs each (also 10/10 under 6 CPU
+     burners); about 0.13 s. The test now asserts the count only (at most half the writes;
+     one each in a row would be 20); no wall-time check.
 
 ## Ledger fsync off the event loop: behaviour
 
