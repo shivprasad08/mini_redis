@@ -247,7 +247,7 @@ class ReadSimulation(LogSimulation):
             self.elected_at = elected
 
 
-def run_seeds(seeds: range, config: ReadSimConfig | None = None) -> dict[str, int]:
+def run_seeds(seeds: range | list[int], config: ReadSimConfig | None = None) -> dict[str, int]:
     totals: dict[str, int] = {}
     for seed in seeds:
         nodes = 3 if seed % 2 else 5

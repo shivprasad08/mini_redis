@@ -424,7 +424,7 @@ def run_fast_restart(seed: int, lose_data: bool, nodes: int = 3) -> dict[str, in
     return {**sim.stats, "restarted_won": int(leader == victim.id)}
 
 
-def run_seeds(seeds: range, config: SimConfig | None = None) -> dict[str, int]:
+def run_seeds(seeds: range | list[int], config: SimConfig | None = None) -> dict[str, int]:
     totals: dict[str, int] = {}
     for seed in seeds:
         nodes = 3 if seed % 2 else 5

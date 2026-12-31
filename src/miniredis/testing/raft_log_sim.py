@@ -424,7 +424,7 @@ class LogSimulation(Simulation):
         self.apply(node)  # replay: the log up to the commit marker
 
 
-def run_seeds(seeds: range, config: LogSimConfig | None = None) -> dict[str, int]:
+def run_seeds(seeds: range | list[int], config: LogSimConfig | None = None) -> dict[str, int]:
     totals: dict[str, int] = {}
     for seed in seeds:
         nodes = 3 if seed % 2 else 5

@@ -17,14 +17,17 @@ from miniredis.testing.raft_log_scenarios import (
     run_withdrawn_batch,
 )
 from miniredis.testing.raft_log_sim import LogSimConfig, Violation, run_seeds
+from tests.sim_seeds import batch_seeds
 
 
 @pytest.mark.parametrize("batch", range(10))
 def test_a_thousand_seeded_runs_keep_every_log_invariant(batch: int) -> None:
-    """Seeds 1-1000 in ten batches of 100 (about 4 s each here)."""
-    totals = run_seeds(range(batch * 100 + 1, batch * 100 + 101))
-    assert totals["elections"] >= 100, "every run elects a leader"
-    assert totals["committed"] > 5_000, "writes are committed"
+    """Seeds 1-1000 in ten batches of 100 (about 4 s each here). PR CI runs 20 per batch
+    (tests/sim_seeds.py); the thresholds scale per seed."""
+    seeds = batch_seeds(batch, 10, 100)
+    totals = run_seeds(seeds)
+    assert totals["elections"] >= len(seeds), "every run elects a leader"
+    assert totals["committed"] > 50 * len(seeds), "writes are committed"
     assert totals["unknown"] > 0, "some writes time out after they were sent"
     # A leader drops a never-sent write only while it still leads its term (fix 2), and a
     # leader keeps its lease only with a majority up, whose sends are never refused: in
@@ -34,7 +37,9 @@ def test_a_thousand_seeded_runs_keep_every_log_invariant(batch: int) -> None:
     # A write's requests start 5 ms after it is handed over and it is decided 2 s later:
     # random runs never withdraw one (the scripted withdrawn batch does, below).
     assert totals["withdrawn"] == 0
-    assert totals["repairs"] > 0 and totals["truncations"] > 0, "followers' logs are repaired"
+    assert totals["repairs"] > 0, "followers' logs are repaired"
+    if len(seeds) == 100:  # every 100-seed batch truncates; some 20-seed slices do not
+        assert totals["truncations"] > 0, "conflicting entries are truncated"
     assert 0 < totals["settle_ms"] <= LogSimConfig().liveness_bound_s * 1000
 
 

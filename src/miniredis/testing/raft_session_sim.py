@@ -242,7 +242,7 @@ def run_failover_retry(seed: int, **config: Any) -> dict[str, int]:
     }
 
 
-def run_seeds(seeds: range, config: SessionSimConfig | None = None) -> dict[str, int]:
+def run_seeds(seeds: range | list[int], config: SessionSimConfig | None = None) -> dict[str, int]:
     totals: dict[str, int] = {}
     for seed in seeds:
         sim = SessionSimulation(seed, replace(config or SessionSimConfig(), nodes=3 if seed % 2 else 5))

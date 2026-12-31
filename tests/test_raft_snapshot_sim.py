@@ -14,20 +14,24 @@ import pytest
 from miniredis.testing import raft_snapshot_scenarios as scenarios
 from miniredis.testing.raft_sim import Violation
 from miniredis.testing.raft_snapshot_sim import SnapSimConfig, SnapSimulation, run_seeds
+from tests.sim_seeds import batch_seeds
 
 SEEDS = range(1, 21)
 
 
 @pytest.mark.parametrize("batch", range(10))
 def test_a_thousand_seeded_runs_keep_every_snapshot_invariant(batch: int) -> None:
-    """Seeds 1-1000 in ten batches of 100 (about 5 s each here), on 3 and 5 nodes."""
-    totals = run_seeds(range(batch * 100 + 1, batch * 100 + 101))
-    assert totals["elections"] >= 100 and totals["committed"] > 5_000
-    assert totals["snapshots"] > 3_000 and totals["compacted"] > 20_000, "logs are cut"
-    assert totals["installs"] > 100, "lagging followers catch up through InstallSnapshot"
+    """Seeds 1-1000 in ten batches of 100 (about 5 s each here), on 3 and 5 nodes. PR CI
+    runs 20 per batch (tests/sim_seeds.py); the thresholds scale per seed."""
+    seeds = batch_seeds(batch, 10, 100)
+    n = len(seeds)
+    totals = run_seeds(seeds)
+    assert totals["elections"] >= n and totals["committed"] > 50 * n
+    assert totals["snapshots"] > 30 * n and totals["compacted"] > 200 * n, "logs are cut"
+    assert totals["installs"] > n, "lagging followers catch up through InstallSnapshot"
     assert totals["streams"] > totals["installs"], "some streams break (crashes, loss) and are retried"
     assert totals["kept_pinned"] > 0, "a newer snapshot found a file being streamed"
-    assert totals["deduplicated"] > 1_000, "retries are answered from the session table"
+    assert totals["deduplicated"] > 10 * n, "retries are answered from the session table"
     assert 0 < totals["settle_ms"] <= SnapSimConfig().liveness_bound_s * 1000
 
 

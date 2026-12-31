@@ -11,6 +11,7 @@ from miniredis.election import raft_core
 from miniredis.testing.raft_read_scenarios import run_deposed_lease, run_unlearned_commit
 from miniredis.testing.raft_read_sim import ReadSimConfig, ReadSimulation, run_seeds
 from miniredis.testing.raft_sim import Violation
+from tests.sim_seeds import batch_seeds
 
 WIDE_APPLY_LAG_S = 0.2  # nodes apply up to 200 ms after commit: the leader's lag window is wide open
 STALE = "stale read: .* was committed before it arrived"
@@ -28,7 +29,7 @@ STALE = "stale read: .* was committed before it arrived"
 )
 def test_seeded_runs_serve_every_read_linearizably(batch: int, config: ReadSimConfig) -> None:
     """Seeds in batches of 20 (about 3 s each here), on 3 and 5 nodes, with faults."""
-    totals = run_seeds(range(batch * 20 + 1, batch * 20 + 21), config)
+    totals = run_seeds(batch_seeds(batch, 7, 20), config)  # 140 seeds: always all of them
     assert totals["follower"] > 500 and totals["read_index"] > 100, "every kind of read is served"
     assert (totals["lease"] > 100) == config.lease_reads
     assert totals["committed"] > 1_000, "writes are committed meanwhile"

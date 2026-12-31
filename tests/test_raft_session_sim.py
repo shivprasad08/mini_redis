@@ -12,6 +12,7 @@ from miniredis.testing.raft_session_sim import (
     run_seeds,
 )
 from miniredis.testing.raft_sim import Violation
+from tests.sim_seeds import batch_seeds
 
 
 @pytest.mark.parametrize(
@@ -22,7 +23,7 @@ from miniredis.testing.raft_sim import Violation
 def test_seeded_runs_apply_every_request_at_most_once(batch: int, config: SessionSimConfig) -> None:
     """Seeds in batches of 20, on 3 and 5 nodes, with faults. A short TTL makes sessions
     expire during the run (leaders' clocks drift): requests are refused, never re-applied."""
-    totals = run_seeds(range(batch * 20 + 1, batch * 20 + 21), config)
+    totals = run_seeds(batch_seeds(batch, 3, 20), config)  # 60 seeds: always all of them
     assert totals["answered"] > 1_000 and totals["opened"] >= 80
     assert totals["retried"] > 5, "unknown outcomes were retried with their seq"
     assert (totals["expired"] + totals["expired_unknown"] > 0) == (config.ttl_ms < 60_000)

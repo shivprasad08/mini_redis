@@ -411,7 +411,7 @@ class SnapSimulation(LogSimulation):
         return leader
 
 
-def run_seeds(seeds: range, config: SnapSimConfig | None = None) -> dict[str, int]:
+def run_seeds(seeds: range | list[int], config: SnapSimConfig | None = None) -> dict[str, int]:
     totals: dict[str, int] = {}
     for seed in seeds:
         sim = SnapSimulation(seed, replace(config or SnapSimConfig(), nodes=3 if seed % 2 else 5))

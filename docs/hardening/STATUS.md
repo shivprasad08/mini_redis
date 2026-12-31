@@ -579,6 +579,18 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      fixed in 7b8c985); `test_zero_simulated_latency_preserves_normal_replication` (a
      fixed 0.1 s sleep; now a condition wait). Peer channels already cap gRPC's
      reconnect backoff at 1 s: after a 30 s outage node-c was reached in 0.7-5.3 s.
+   - PR CI run 52963367975 hit the 20-minute job limit (ubuntu py3.12 finished 2,285
+     passed in 19:31, then was cancelled; windows was at 95%). The seeded simulator
+     sweeps dominate (about 11-18 s per 100-seed batch on CI, 30 batches). Now
+     `MINIREDIS_SIM_SEEDS` sets the seeds per simulator (`tests/sim_seeds.py`): unset
+     (local gate) runs all 1,000; PR/push CI sets 200, rotating with the run number
+     (`MINIREDIS_SIM_SEED_OFFSET`) so five runs cover all 1,000; the nightly workflow
+     runs a `simulators` job with 1,000 (py3.11 and 3.13). The read and session sweeps
+     (140 and 60 seeds) and every scripted scenario and mutation test run in full.
+     Thresholds scale per seed, checked on all 50 possible 20-seed slices from
+     per-seed stats (`truncations > 0` is asserted on full batches only). Locally the
+     five simulator files take 45 s at 200 seeds against 145 s at 1,000. Test jobs'
+     timeout raised to 30 minutes. No pytest-xdist (the harness port race).
 
 ## Ledger fsync off the event loop: behaviour
 
