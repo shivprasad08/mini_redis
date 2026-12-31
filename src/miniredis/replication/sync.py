@@ -433,11 +433,16 @@ async def _merkle_repair(
         result.reason = f"Merkle repair failed: {_describe_error(exc)}"
         return result
     finally:
-        if session_id:
-            try:
+        # Closed on every path. The session end is best effort (the primary drops an
+        # idle session anyway) and may be cut short: a stop that cancels this task while
+        # it waits here (up to 1 s for a primary that is itself stopping) must not skip
+        # the close (CI run 52972332959 leaked this channel exactly so).
+        try:
+            if session_id:
                 await asyncio.wait_for(
                     stub.MerkleEnd(replication_pb2.MerkleEndRequest(session_id=session_id)), 1.0
                 )
-            except (TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
-                pass
-        await close_peer_channels([channel])
+        except (TimeoutError, grpc.aio.AioRpcError, OSError, ConnectionError):
+            pass
+        finally:
+            await close_peer_channels([channel])  # completes even if this task is cancelled

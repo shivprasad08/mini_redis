@@ -591,6 +591,16 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      per-seed stats (`truncations > 0` is asserted on full batches only). Locally the
      five simulator files take 45 s at 200 seeds against 145 s at 1,000. Test jobs'
      timeout raised to 30 minutes. No pytest-xdist (the harness port race).
+   - PR CI run 52972332959 (windows py3.11 and 3.12): teardown leak of a Merkle repair
+     channel (`sync.py` `_merkle_repair`). P7 did not change the channel's lifecycle; the
+     error never appeared on main; P7 moved `test_gap_is_repaired_...` to Bully, which
+     exposed it. Cause: the primary stopped while node-b's repair had a session open; the
+     repair's `finally` waited (up to 1 s) to end the session on the gone primary, and
+     node-b's stop cancelled the reconciler task during that wait, skipping the close.
+     The close now sits in its own `finally`, after the best-effort session end. The repair
+     runs in the reconciler task, which `node.stop()` cancels and awaits (cleanup bounded:
+     session end 1 s). Regression `test_a_node_stopped_mid_repair_closes_its_channel` holds
+     MerkleNodes on an event (no sleeps): fails 6/6 without the fix, passes 5/5 with it.
 
 ## Ledger fsync off the event loop: behaviour
 

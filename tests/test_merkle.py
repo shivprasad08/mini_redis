@@ -7,6 +7,7 @@ the keys that differ (deletions included), then adopts (epoch, S, digest).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 from pathlib import Path
@@ -19,6 +20,7 @@ from miniredis.ledger_replay import replay
 from miniredis.merkle import LEAVES, bucket_of
 from miniredis.peer_channel import open_peer_channel
 from miniredis.replication.proto import replication_pb2, replication_pb2_grpc
+from miniredis.replication.state_service import ReplicaStateService
 from miniredis.storage import Store
 from tests.test_leader_recovery import _wait_until, leader_write, steer_election
 from tests.test_membership import CORE, MemberCluster
@@ -147,6 +149,44 @@ async def test_gap_is_repaired_by_transferring_only_differing_keys(tmp_path: Pat
     await steer_election(cluster, "node-a", timeout=10)
     try:
         await _gap_repair(cluster)
+    finally:
+        await cluster.close()
+
+
+async def test_a_node_stopped_mid_repair_closes_its_channel(tmp_path: Path, monkeypatch) -> None:
+    """CI run 52972332959 (windows): node-b's Merkle repair had a session open when the
+    cluster stopped. node-a's server went first, the repair's call failed, and while its
+    ``finally`` waited to end the session on the gone primary (up to 1 s), node-b's stop
+    cancelled it: the close after that wait was skipped and the channel leaked (the leak
+    check fails this test then). node-b's stop also stays bounded."""
+    in_repair, never = asyncio.Event(), asyncio.Event()
+    holding = [False]
+    real_nodes = ReplicaStateService.MerkleNodes
+
+    async def held_nodes(self, request, context):  # bound when the server starts: patched first
+        if holding[0]:
+            in_repair.set()
+            await never.wait()  # until node-a's server stops and cancels this handler
+        return await real_nodes(self, request, context)
+
+    monkeypatch.setattr(ReplicaStateService, "MerkleNodes", held_nodes)
+    cluster = MemberCluster(tmp_path, election_algo="bully")
+    await cluster.start(*CORE)
+    await steer_election(cluster, "node-a", timeout=10)
+    try:
+        await _fill(cluster, 300)
+        holding[0] = True
+        cluster.faults.block("node-a", "node-b", {"ReplicateWrite"})  # a gap: node-b repairs
+        for key in ("key1", "key2", "key3"):
+            assert await leader_write(cluster, "node-a", "SET", key, "new") == b"+OK"
+        cluster.faults.heal()
+        assert await leader_write(cluster, "node-a", "SET", "trigger", "t") == b"+OK"
+        await asyncio.wait_for(in_repair.wait(), 20)  # node-b's repair holds a session on node-a
+        await cluster.stop("node-a")  # the primary goes first: node-b's call fails
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await cluster.stop("node-b")  # cancels the repair while it ends its session
+        assert loop.time() - started < 5.0, "node-b's stop is bounded"
     finally:
         await cluster.close()
 
