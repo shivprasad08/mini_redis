@@ -17,6 +17,10 @@ queries, membership updates) and replaces the write path:
   follower's hint (its commit position) after a refusal, streams a snapshot
   instead when the hint is older than the leader's log or the follower answered
   ``needs_snapshot`` (``snapshot_sender``, P7), and retries after a failure;
+* a commit update rides on the next entries (P9 M2b): when the only news for a
+  follower is a newer commit, its sender waits up to ``COMMIT_DELAY_S`` for a
+  proposal to carry it, and sends it alone only if none comes. An idle leader's
+  followers learn the commit a few milliseconds late, never a heartbeat late;
 * the commit is the highest position a majority of voters hold, current-term
   entries only (``raft_log.commit_position``), counting the leader's own
   entries once they are durable;
@@ -54,6 +58,7 @@ logger = logging.getLogger(__name__)
 
 BATCH = 64  # entries per AppendEntries
 RETRY_S = 0.15  # pause after a failed send (one heartbeat interval); streams back off from it
+COMMIT_DELAY_S = 0.002  # P9 M2b: how long a commit update waits for an entry to ride on
 
 
 class NotLeading(Exception):
@@ -75,6 +80,7 @@ class LogReplicator(SnapshotSender, Replicator):
         self._snapshot_needed: set[str] = set()  # targets that answered needs_snapshot
         self.stream_backoff = StreamBackoff()  # failed InstallSnapshot streams, per target
         self.snapshots_sent = 0
+        self.commit_coalesced = 0  # commit updates that waited for an entry to carry them
         self._on_ready = on_ready
         self._ready = False
         self._closed = False
@@ -85,6 +91,7 @@ class LogReplicator(SnapshotSender, Replicator):
         self._inflight: dict[str, tuple[Position, asyncio.Future[Any]]] = {}  # target -> sent before, call
         self._commit_sent: dict[str, Position] = {}
         self._wake: dict[str, asyncio.Event] = {}
+        self._fresh: dict[str, asyncio.Event] = {}  # target -> set when an entry is proposed
         self._senders: dict[str, asyncio.Task[None]] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
 
@@ -135,7 +142,7 @@ class LogReplicator(SnapshotSender, Replicator):
             self._advance()
         else:
             self._spawn(self._when_durable(entry, record))
-        self._kick()
+        self._kick(fresh=True)
         return entry, future, record
 
     @staticmethod
@@ -227,9 +234,12 @@ class LogReplicator(SnapshotSender, Replicator):
 
     # ── senders ──────────────────────────────────────────────────────
 
-    def _kick(self) -> None:
+    def _kick(self, fresh: bool = False) -> None:
         for event in self._wake.values():
             event.set()
+        if fresh:  # a new entry: a commit update waiting to ride on one goes now
+            for event in self._fresh.values():
+                event.set()
 
     def _start_sender(self, target: str) -> None:
         if self._closed or target in self._senders:
@@ -237,6 +247,7 @@ class LogReplicator(SnapshotSender, Replicator):
         self._next[target] = self.node_log.last()
         self._wake[target] = asyncio.Event()
         self._wake[target].set()
+        self._fresh[target] = asyncio.Event()
         self._senders[target] = asyncio.create_task(self._sender(target))
 
     def update_targets(self, targets: list[str], voter_targets: set[str], *args: Any, **kwargs: Any) -> None:
@@ -245,6 +256,7 @@ class LogReplicator(SnapshotSender, Replicator):
             if target not in self._targets:
                 self._senders.pop(target).cancel()
                 self._wake.pop(target, None)
+                self._fresh.pop(target, None)
                 self._next.pop(target, None)
                 self._snapshot_needed.discard(target)
                 self.stream_backoff.forget(target)
@@ -258,6 +270,10 @@ class LogReplicator(SnapshotSender, Replicator):
             await wake.wait()
             wake.clear()
             while not self._closed and target in self._senders and self._pending(target):
+                if self._commit_only(target):
+                    await self._coalesce(target)
+                    if self._closed or target not in self._senders:
+                        break
                 try:
                     sent = await self._send_once(target)
                 except Exception:  # a bug or a local I/O error must not end this follower's sender
@@ -272,6 +288,23 @@ class LogReplicator(SnapshotSender, Replicator):
         if self._needs_snapshot(target, prev):
             return True
         return bool(log.after(prev, 1)) or self._commit_sent.get(target, ORIGIN) < log.commit
+
+    def _commit_only(self, target: str) -> bool:
+        """The only news for *target* is a newer commit (no entries, no snapshot)."""
+        log = self.node_log.log
+        prev = self._next.get(target, log.commit)
+        return not self._needs_snapshot(target, prev) and not log.after(prev, 1)
+
+    async def _coalesce(self, target: str) -> None:
+        """Wait up to COMMIT_DELAY_S for a proposal, so the commit rides on its entry."""
+        fresh = self._fresh[target]
+        fresh.clear()
+        timer = asyncio.get_running_loop().call_later(COMMIT_DELAY_S, fresh.set)
+        try:
+            await fresh.wait()
+        finally:
+            timer.cancel()
+        self.commit_coalesced += 1
 
     async def _send_once(self, target: str) -> bool:
         """One AppendEntries to *target*; False after a failure (retry later)."""

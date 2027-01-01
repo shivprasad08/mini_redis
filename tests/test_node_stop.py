@@ -65,10 +65,13 @@ async def test_stop_during_in_flight_replication_leaves_nothing_alive(clusters) 
     assert elapsed < 5, f"stopping three nodes took {elapsed:.1f} s"
 
 
-async def test_stop_refuses_writes_queued_behind_an_uncommitted_one(clusters, caplog) -> None:
-    """Shutdown takes the write path away before it closes the replicator: writes queued on
-    the commit lock are answered "not primary" at once, nothing is appended after the
-    replicator closes, and no lease step-down follows."""
+async def test_stop_answers_writes_in_flight_behind_an_uncommitted_one(clusters, caplog) -> None:
+    """Shutdown takes the write path away before it closes the replicator: writes in
+    flight are answered at once, nothing is appended after the replicator closes, and no
+    lease step-down follows. Since P9 M2b the commit lock no longer covers the commit
+    wait, so writes behind an uncommitted one are appended too (not queued on the lock):
+    at the step-down their outcome is unknown, like the first one's (before M2b they
+    waited on the lock and were refused "shutting down")."""
     cluster: LocalCluster = clusters(write_mode="quorum", raft_timing=PRODUCTION_RAFT_TIMING)
     await _bootstrap(cluster)
     leader = cluster.nodes["node-a"]
@@ -90,7 +93,7 @@ async def test_stop_refuses_writes_queued_behind_an_uncommitted_one(clusters, ca
     for follower in ("node-b", "node-c"):
         cluster.faults.block("node-a", follower, {"AppendEntries"})
     first = asyncio.create_task(cluster.command("node-a", "SET", "first", "v"))
-    await asyncio.sleep(0.2)  # its entry cannot commit: it holds the commit lock
+    await asyncio.sleep(0.2)  # its entry cannot commit
     queued = [asyncio.create_task(cluster.command("node-a", "SET", f"q{i}", "v")) for i in range(3)]
     await asyncio.sleep(0.1)
     caplog.set_level(logging.WARNING)
@@ -102,12 +105,11 @@ async def test_stop_refuses_writes_queued_behind_an_uncommitted_one(clusters, ca
     answered = loop.time() - started
     await asyncio.sleep(1.5)  # past the 1 s lease: a stale lease check would log by now
 
-    assert replies[0] == b"-ERR write outcome unknown (the leader stepped down)"
-    assert replies[1:] == [b"-TRYAGAIN node is shutting down"] * 3  # P6 (was "not primary")
+    assert replies == [b"-ERR write outcome unknown (the leader stepped down)"] * 4
     assert answered < 1.0, f"the writes were answered {answered:.2f} s after stop() began"
     assert closed_at and node_log.last() == closed_at[0], "an entry was appended after aclose()"
-    # The write path was taken away before aclose(), as on a step-down: the queued writes
-    # were refused by the gate and never reached the replicator (its own refusal is a backstop).
+    # The write path was taken away before aclose(), as on a step-down: no write reached
+    # the replicator after it closed (its own refusal is a backstop).
     assert leader.dispatcher.replicator is None and not leader.dispatcher.writes_enabled
     assert proposed_after_close == []
     step_downs = [r.getMessage() for r in caplog.records if "node-a stepping down" in r.getMessage()]

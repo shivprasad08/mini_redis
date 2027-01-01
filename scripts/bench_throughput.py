@@ -399,7 +399,7 @@ async def ab(
                 result = await sweep(
                     cfg, timing, run_dir / f"{side}{i}r", start_rate, src=src, fixed_steps=steps
                 )
-            runs.append({"side": side, "round": i, "src": src, **_ceiling(result)})
+            runs.append({"side": side, "round": i, "src": src, **_ceiling(result), "steps": _steps(result)})
     summary = {}
     for side in sides:
         summary[side] = {
@@ -419,6 +419,26 @@ def _spread(values: list[float]) -> dict[str, Any]:
     median = values[len(values) // 2]
     spread = round(100.0 * (values[-1] - values[0]) / median, 1) if median else None
     return {"values": values, "median": median, "spread_percent": spread}
+
+
+def _steps(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every step of a sweep, in brief (the ceiling alone hides where and how it broke)."""
+    return [
+        {
+            "offered": s["offered_per_s"],
+            "achieved": s["achieved_per_s"],
+            "writes": s.get("achieved_writes_per_s"),
+            "error_rate": s.get("error_rate"),
+            "errors_by_reply": s.get("errors_by_reply"),
+            "p50_ms": s["latency_ms"].get("p50"),
+            "p99_ms": s["latency_ms"].get("p99"),
+            "leader_cpu_percent": (s["leader_stats"] or {}).get("cpu_percent"),
+            "entries_per_append_entries": (s["leader_stats"] or {}).get("entries_per_append_entries"),
+            "per_write": (s["leader_stats"] or {}).get("per_write"),
+            "background_cores": s["machine"]["background_cores"],
+        }
+        for s in result["steps"]
+    ]
 
 
 def _ceiling(result: dict[str, Any]) -> dict[str, Any]:

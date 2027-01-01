@@ -19,6 +19,14 @@ order (and records the sequence that was actually allocated), and lets a
 Chandy–Lamport recording take the same lock to observe a state that matches
 exactly what was sent. ``Dispatcher.commit_lock`` is this lock.
 
+Under Raft (P9 M2b) the lock covers only the plan and the append (``propose``):
+the wait for the commit, the reply and the durability wait run outside it, so
+many writes are in flight and share AppendEntries and fsyncs. Log order is
+append order; every outcome is decided at apply, in log order, on every node.
+A Chandy–Lamport recording still never splits a plan from its append, and an
+appended entry is applied on no node before the commit, which the FIFO links
+carry after the recording's markers.
+
 This class is where a consensus protocol plugs in: when replication moves to
 Raft, ``commit`` becomes the Raft proposal path (propose the intent, wait for
 it to be committed in the log, then apply), and the command handlers do not
@@ -59,6 +67,16 @@ class WriteIntent:
     ttl_seconds: int = 0
     expiry_deadline_ms: int = 0
     fencing_token: str = ""
+
+
+@dataclass(frozen=True)
+class Proposed:
+    """A Raft entry appended under the commit lock, waited for after it."""
+
+    log: LogReplicator
+    position: tuple[int, int]
+    future: asyncio.Future[Any]
+    record: LedgerRecord | None
 
 
 def quorum_not_reached() -> bytes:
@@ -202,11 +220,12 @@ class WritePath:
             if isinstance(planned, bytes):
                 return planned
             intent = planned
+            proposed: Proposed | None = None
             if isinstance(self._replicator, LogReplicator):
-                logged = await self._commit_logged(self._replicator, intent, quorum_failed, request)
-                if isinstance(logged, bytes):
-                    return logged
-                record, reply = logged  # async mode: appended and applied, not yet durable here
+                appended = self._propose_logged(self._replicator, intent, request)
+                if isinstance(appended, bytes):
+                    return appended
+                proposed = appended
             else:
                 if self._replicator is not None:
                     # Decided before the store changes, so a failed quorum leaves
@@ -231,7 +250,10 @@ class WritePath:
                 if applied.changed:
                     self.record_progress(record, intent)
                 reply = applied.reply
-        # Outside the lock: concurrent writes share the ledger's fsyncs (group commit).
+        # Outside the lock (P9 M2b: under Raft the wait for the commit too): writes overlap
+        # their quorum round trips, so they share AppendEntries and the ledger's fsyncs.
+        if proposed is not None:
+            return await self._finish_logged(proposed, quorum_failed)
         return await self.acknowledge(record, reply)
 
     async def commit_ordered(
@@ -253,6 +275,7 @@ class WritePath:
             refusal = self.refusal()
             if refusal is not None:
                 raise uncertain(refusal.decode(errors="replace").strip("-\r\n"))
+            future: asyncio.Future[Any] | None = None
             if isinstance(self._replicator, LogReplicator):
                 log = self._replicator
                 try:
@@ -261,10 +284,6 @@ class WritePath:
                     raise uncertain("ERR node is not primary") from None  # as refusal() above
                 except LedgerWriteError as exc:
                     raise uncertain(f"commit not persisted: {exc}") from None
-                try:
-                    result: T = await log.outcome(future, log.write_timeout_s)
-                except (OutcomeUnknown, Dropped) as exc:
-                    raise uncertain(f"commit outcome unknown: {exc}") from None
             else:
                 if self._replicator is not None:
                     await self._replicator.propagate(intent.op, intent.key, intent.value)
@@ -275,6 +294,11 @@ class WritePath:
                 result = apply()
                 self.record_progress(record, intent)
                 after_progress()
+        if future is not None:  # Raft: the commit wait is outside the lock (P9 M2b)
+            try:
+                result = await log.outcome(future, log.write_timeout_s)
+            except (OutcomeUnknown, Dropped) as exc:
+                raise uncertain(f"commit outcome unknown: {exc}") from None
         if record is not None and self._ledger is not None:
             try:
                 await self._ledger.wait_durable(record)
@@ -303,22 +327,13 @@ class WritePath:
             return self.not_primary()
         return self._replicator.node_log.store.sessions.check(request, self.now_ms())
 
-    async def _commit_logged(
-        self,
-        log: LogReplicator,
-        intent: WriteIntent,
-        quorum_failed: Callable[[], bytes],
-        request: sessions.Request | None = None,
-    ) -> bytes | tuple[LedgerRecord | None, bytes]:
-        """Raft (P5), under the commit lock: append, then reply once the entry is
-        committed and applied. A write that missed its deadline is "not applied"
-        only if it never left this node (it is dropped first); else its outcome
-        is unknown. Async mode applies at append and returns (record, reply): the
-        caller waits for this node's durable copy after releasing the lock, so the
-        lock orders appends (log order) without serializing fsyncs. A *request* (REQ)
-        is proposed as a REQ entry: the session table applies it at most once. The
-        reply is the entry's result on this node (``NodeLog``: the code every replica
-        runs), a refusal (WriteRejected) included."""
+    def _propose_logged(
+        self, log: LogReplicator, intent: WriteIntent, request: sessions.Request | None = None
+    ) -> bytes | Proposed:
+        """Raft, under the commit lock: append the entry (the lock orders appends: log
+        order). A *request* (REQ) is proposed as a REQ entry: the session table applies
+        it at most once. Returns the reply to send now, or what ``_finish_logged``
+        waits for outside the lock."""
         write = _as_write(intent)
         if request is not None:
             value = sessions.req_value(
@@ -337,19 +352,26 @@ class WritePath:
             return self.not_primary()
         except LedgerWriteError as exc:
             return encode_error(f"ERR write not persisted: {exc}")
-        try:  # async mode: already applied, replied to once durable here
-            reply: bytes = await log.outcome(future, log.write_timeout_s)
+        return Proposed(log, entry.position, future, record)
+
+    async def _finish_logged(self, proposed: Proposed, quorum_failed: Callable[[], bytes]) -> bytes:
+        """Raft, outside the commit lock (P9 M2b): reply once the entry is committed
+        and applied, with its result on this node (``NodeLog``: the code every replica
+        runs), a refusal (WriteRejected) included. A write that missed its deadline is
+        "not applied" only if it never left this node (it is dropped first, with every
+        later entry, none of which was sent either); else its outcome is unknown. Async
+        mode applied it at append: the reply waits for this node's durable copy."""
+        log = proposed.log
+        try:
+            reply: bytes = await log.outcome(proposed.future, log.write_timeout_s)
         except WriteRejected as exc:
             return exc.reply
         except (OutcomeUnknown, Dropped) as exc:
-            if isinstance(exc, Dropped) or log.drop_unsent(entry.position):
+            if isinstance(exc, Dropped) or log.drop_unsent(proposed.position):
                 return quorum_failed()
             return outcome_unknown(exc)
-        if log.speculative:
-            return record, reply
-        # Quorum: the commit already counted the leader's copy only once durable, so this
-        # does not wait; moving the commit wait itself out of the lock is P9 (item (f)).
-        return await self.acknowledge(record, reply)
+        # Quorum: the commit counted the leader's copy only once durable: no wait here.
+        return await self.acknowledge(proposed.record, reply)
 
     # ── steps ───────────────────────────────────────────────────────
 
