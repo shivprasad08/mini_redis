@@ -7,6 +7,8 @@ Environment:
 * ``MINIREDIS_BENCH_STATS``: a JSON-lines file; one record per second (required).
 * ``MINIREDIS_BENCH_INSTRUMENT=0``: no wrappers, no probes; the file then only gets
   the process id and CPU time (the overhead baseline).
+* ``MINIREDIS_BENCH_BATCH=<n>``: experiment only, entries per AppendEntries
+  (``log_replicator.BATCH``, 64 in the product).
 
 The wrappers are benchmark-only and change nothing in the product code: they are
 installed on the classes before the node is built (gRPC binds servicer methods when
@@ -336,6 +338,10 @@ def main() -> None:
     atexit.register(lambda: print("bench_node: interpreter exiting", file=sys.stderr, flush=True))
     if INSTRUMENT:
         _install()
+    if os.environ.get("MINIREDIS_BENCH_BATCH"):
+        from miniredis.replication import log_replicator
+
+        log_replicator.BATCH = int(os.environ["MINIREDIS_BENCH_BATCH"])  # read at each send
     threading.Thread(target=_dump_forever, name="bench-stats", daemon=True).start()
     import miniredis
     from miniredis.server import main as server_main

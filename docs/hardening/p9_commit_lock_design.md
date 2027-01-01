@@ -76,6 +76,20 @@ apply.
      every replica). That is a 2PC redesign on top of a single Raft group, out of
      scope for P9.
   So (b) is possible with 2PC locks kept as a leader admission check (1).
+
+  **Decided after M2b (approved): no pending-keys set.** The question was whether
+  PREPARE must refuse or wait while a key has a write admitted but not yet applied. It
+  need not. Log order is append order, and that write was appended before PREPARE, so it
+  is before the transaction's TXN entry in every replica's log and applies first
+  everywhere: the transaction is serialized after it. Nothing observes the key in
+  between: a write admitted after PREPARE, and a read of the key, are refused until the
+  decision. The one decision that reads values, the WATCH check, waits until every entry
+  appended before PREPARE has applied (the M2a barrier). A pending-keys set would make
+  PREPARE refuse or wait on exactly the writes the log already orders first. Evidence:
+  the `raft_txn_sim` simulator (no lost update on seeds 1-300; the no-barrier and
+  no-lock mutations caught on every seed of the scripted scenario) and
+  `tests/test_inflight_ordering.py`; details in
+  [p9_m2.md](p9_m2.md#ordering-with-many-writes-in-flight).
 - **WATCH (to verify in M2, likely pre-existing):** EXEC checks watched versions
   before PREPARE, outside the commit lock, and the TXN entry is appended later under
   the lock. A write already past its plan when EXEC checks (today at most the lock
