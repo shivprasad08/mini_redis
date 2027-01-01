@@ -821,6 +821,9 @@ def main() -> int:
         p.add_argument("--b-src", default=str(bc.ROOT / "src"), help="ab: side B's src/ (default: this tree)")
         p.add_argument("--repeats", type=int, default=3, help="ab: rounds of A then B")
         p.add_argument("--steps", type=int, default=5, help="ab: offered rates per run (no stop rule)")
+        p.add_argument(
+            "--fixed-steps", type=int, default=None, help="sweep: exactly this many rates (no stop rule)"
+        )
     rep = sub.add_parser("report")
     rep.add_argument("path", type=Path)
     args = parser.parse_args()
@@ -856,7 +859,9 @@ def main() -> int:
     if args.cmd == "sweep":
         doc: dict[str, Any] = {
             "environment": bc.environment(),
-            "sweeps": [asyncio.run(sweep(cfg, timing, run_dir, args.start_rate))],
+            "sweeps": [
+                asyncio.run(sweep(cfg, timing, run_dir, args.start_rate, fixed_steps=args.fixed_steps))
+            ],
         }
         path.with_suffix(".md").write_text(markdown(doc), encoding="utf-8")
     elif args.cmd == "closed":
