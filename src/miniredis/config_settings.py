@@ -275,6 +275,15 @@ SETTINGS: tuple[Setting, ...] = (
         "answered before the leader steps down (0: step down at once)",
     ),
     Setting(
+        "max_writes_in_flight",
+        "--max-writes-in-flight",
+        "int",
+        512,
+        "admission control (Raft): the leader refuses new writes with -TRYAGAIN server busy while this "
+        "many are appended and not yet answered (0: no bound); reads are not limited. Size it as the "
+        "write ceiling x the queueing delay to allow (README, Admission control)",
+    ),
+    Setting(
         "advertise_host",
         "--advertise-host",
         "str",

@@ -473,6 +473,26 @@ the leader refuses new writes (`-TRYAGAIN node is shutting down`) and gives the 
 to `--shutdown-drain-ms` (default 1500; 0 steps down at once) to commit and be answered before it
 steps down, so only those still in flight after that are outcome unknown.
 
+**Admission control (overload).** A Raft leader refuses a new write with `-TRYAGAIN server busy,
+too many writes in flight` (nothing appended) while `--max-writes-in-flight` writes (default 512;
+0 turns the bound off) are appended and not answered yet. Reads and 2PC decisions are never
+refused. The smart client and the HTTP gateway retry it at the same leader after an exponential
+backoff with jitter (a random 50-100% of `min(backoff * 2**(n-1), 2 s)`), never at once, so a
+flood of refusals does not turn into a retry storm. Without a bound, offered load past the write
+ceiling queues without limit: on the benchmark machine (P9) the leader's event loop fell so far
+behind that it lost leadership again and again, and almost no write was answered within 1 s.
+
+Sizing the bound (Little's law: writes in flight = throughput x time in flight): choose the
+queueing delay a write may add at the ceiling, and set the bound to **write ceiling x that
+delay**. On the P9 benchmark machine (about 2,900 writes/s) 512 is about 175 ms, which kept
+goodput within 1 s at 2,200-2,900 writes/s past the ceiling; 1,024 (about 350 ms) let latency
+and connection errors grow and answered fewer writes within 1 s. Measure the ceiling on your own
+machine (`scripts/bench_throughput.py sweep`) and scale the bound with it: a leader twice as
+fast can take twice the bound for the same delay. A bound below the writes normally in flight
+under peak load (about 30-80 here) refuses writes that would have been served; short stalls
+(a GC pause, a slow fsync) can still refuse a few writes just below the ceiling (0-2% at
+2,600 writes/s here).
+
 **Security note:** client ids are log positions, so they are guessable. Until sessions are
 bound to authenticated clients (P13), a client that guesses another's id and `seq` can read that
 request's cached reply or exhaust its session.

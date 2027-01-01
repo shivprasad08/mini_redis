@@ -47,6 +47,7 @@ follower_reads = true           # P6: false redirects a follower's GET/EXISTS to
 mutex_algo = "ricart-agrawala"  # "ricart-agrawala" or "centralized"                  (--mutex-algo)
 txn_timeout_ms = 2000           # 2PC: every participant must vote within this time   (--txn-timeout-ms)
 shutdown_drain_ms = 1500        # planned stop: writes in flight get this long to commit   (--shutdown-drain-ms)
+max_writes_in_flight = 512      # Raft leader: refuse writes (-TRYAGAIN server busy) past this many in flight, 0 = off   (--max-writes-in-flight)
 snapshot_timeout_ms = 5000      # Chandy-Lamport SNAPSHOT completion deadline         (--snapshot-timeout-ms)
 
 # ── persistence (write-ahead ledger) ──────────────────────────────────────────

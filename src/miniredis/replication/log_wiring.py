@@ -43,6 +43,7 @@ def attach_node_log(node: Any) -> None:
     election = node.election
     hint = LeaderHint(node.node_id, lambda: (election.current_primary_id, election.current_primary_address))
     node.dispatcher.write_path.leader_hint = hint  # P6: -LEADER / -TRYAGAIN instead of "not primary"
+    node.dispatcher.write_path.in_flight.limit = node._config.max_writes_in_flight  # P9 admission control
     reads = RaftReads(
         election,
         log,

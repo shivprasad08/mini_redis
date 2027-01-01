@@ -46,7 +46,7 @@ from miniredis.cluster import WriteAdmissionGate
 from miniredis.fail_stop import HALTED
 from miniredis.ledger import LedgerRecord, LedgerWriteError
 from miniredis.protocol import encode_error
-from miniredis.redirect import STOPPING
+from miniredis.redirect import BUSY, STOPPING
 from miniredis.replication.log_replicator import LogReplicator, NotLeading, OutcomeUnknown
 from miniredis.replication.node_log import Dropped, Write
 from miniredis.replication.state_machine import Applied, WriteRejected, apply_write
@@ -178,7 +178,7 @@ class WritePath:
 
     def refusal(self, decided: bool = False) -> bytes | None:
         """The error for a node that must not accept writes now, else None. A *decided*
-        write (a 2PC decision every participant agreed to) is still taken while draining."""
+        write (a 2PC decision every participant agreed to) is taken while draining or busy."""
         if self._ledger is not None and self._ledger.failed is not None:
             return encode_error(HALTED.format(reason=self._ledger.failed))  # before replicating
         gate = self._write_gate
@@ -191,8 +191,8 @@ class WritePath:
             return encode_error("ERR minority partition, refusing writes")  # Bully, Ring
         if not self._writes_enabled:
             return self.not_primary()
-        if self.draining and not decided:
-            return encode_error(STOPPING)
+        if not decided and (self.draining or self.in_flight.full()):  # a decided write always goes
+            return encode_error(STOPPING if self.draining else BUSY)  # busy: admission control
         return None
 
     async def drain(self, timeout_s: float) -> int:
