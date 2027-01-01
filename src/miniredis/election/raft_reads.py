@@ -35,9 +35,11 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+import grpc
+
 from miniredis.election.proto import election_pb2
 from miniredis.election.raft_core import LEADER
-from miniredis.election.raft_rpc import RPC_ERRORS, send_heartbeat
+from miniredis.election.raft_rpc import send_heartbeat
 from miniredis.redirect import NO_LEADER
 from miniredis.replication.raft_log import Position
 
@@ -56,6 +58,16 @@ class ReadRefused(Exception):
 
 def _not_confirmed(reason: str) -> ReadRefused:
     return ReadRefused(f"TRYAGAIN read not confirmed ({reason})")
+
+
+def _rpc_failure(leader: str, exc: grpc.aio.AioRpcError) -> str:
+    """Why a follower's ReadIndex RPC failed, in words that match the cause."""
+    code = exc.code()
+    if code == grpc.StatusCode.UNAVAILABLE:
+        return f"leader {leader} unreachable"
+    if code == grpc.StatusCode.DEADLINE_EXCEEDED:
+        return f"leader {leader} did not answer in time"
+    return f"ReadIndex to leader {leader} failed: {code.name}"
 
 
 class RaftReads:
@@ -279,7 +291,11 @@ class RaftReads:
         )
         try:
             reply = await asyncio.wait_for(stub.ReadIndex(request), max(0.0, deadline - self._now()))
-        except RPC_ERRORS:
+        except TimeoutError:  # a busy leader (or a queued request) is not an unreachable one
+            raise _not_confirmed(f"leader {leader} did not answer in time") from None
+        except grpc.aio.AioRpcError as exc:
+            raise _not_confirmed(_rpc_failure(leader, exc)) from None
+        except ConnectionError:
             raise _not_confirmed(f"leader {leader} unreachable") from None
         await clock.receive(reply.lamport_timestamp)
         if reply.term > election.core.term:

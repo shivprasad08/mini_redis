@@ -17,7 +17,7 @@ Last updated: 2026-12-31, on `feat/p7-snapshots` (from `main` at 32e28db).
 | P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | Done (PR #34, merged 2026-12-30) |
 | P7 | Raft snapshots and log compaction (§7): segmented ledger, snapshots of all replicated state written off the loop, log cut behind the previous snapshot, restart from snapshot + log, InstallSnapshot replacing SyncSnapshot / Merkle re-sync / checkpoints on Raft nodes. Item (k) markers stay open; (q) is a separate PR | In progress (`feat/p7-snapshots`): milestones 1 and 2 committed; M2 stress 90/90 linearizable, containers 3.11/3.12/3.13 pass |
 | P8 | Not defined yet | — |
-| P9 | Throughput: the commit lock held across the quorum round trip (f); GC pauses on the event loop (s) | Planned |
+| P9 | Throughput: the commit lock held across the quorum round trip (f); GC pauses on the event loop (s) | In progress (`feat/p9-throughput` from `main` at a7a5a66): milestone 1 done, report in [p9_baseline.md](p9_baseline.md); awaiting review before M2 |
 | P10 | Not defined yet | — |
 | P11 | Client request IDs with server-side deduplication (Raft §8): a write carries a client id and sequence number, the state machine answers a repeat with the first result, so a client can safely retry an outcome-unknown write (today it must not) | Merged into P6 (milestone C, approved 2026-12-30) |
 | P12 | Limits and hardening: parser limits (c, n, o), RA gather (g), FENCED_SET quorum reason (i), fsync off the event loop (k) | Planned |
@@ -618,6 +618,37 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
      the 20 writes: 2 on main and 2 on P7 in 10/10 runs each (also 10/10 under 6 CPU
      burners); about 0.13 s. The test now asserts the count only (at most half the writes;
      one each in a row would be 20); no wall-time check.
+
+## P9 throughput: decisions
+
+- Plan approved 2027-01-01. M1 measures only (`scripts/bench_throughput.py`, open loop,
+  benchmark-only counters in `scripts/bench_node.py`); targets are picked together after
+  the M1 report. Each later optimization is its own commit, measured before/after with
+  the same benchmark, and reverted if the gain is not real.
+- M2 commit-lock design: compare (a) the lock only for planning and append, with the
+  planning checks seeing pending writes (shadow state, rolled back on step-down), against
+  (b) the checks (2PC key locks, fencing watermark, session dedup) evaluated in
+  deterministic apply in log order, the reply coming from the apply result. Preferred:
+  (b) unless 2PC locks or fencing make it impossible. Brought with the M1 report, not coded.
+- Follower-side ReadIndex batching (M2 candidate), rule recorded 2027-01-01: a read may use
+  only the result of a ReadIndex request **sent after that read arrived**. Reads arriving
+  while a ReadIndex RPC is in flight wait for the next round and never join the in-flight
+  one (joining could miss a write that completed before the read arrived). The leader's
+  read-index rounds already follow this rule (`RaftCore.confirmed_since(since)`). The read
+  simulator gets a mutation for it: a follower that lets a new read join an in-flight
+  ReadIndex round must be caught by the linearizability check.
+- Fix with M1 (asked 2027-01-01): a follower read whose ReadIndex RPC times out or fails
+  says so instead of "leader ... unreachable"; "unreachable" stays for a leader the
+  follower cannot reach at all. Ask before changing any golden reply.
+- M1 done 2027-01-01: [p9_baseline.md](p9_baseline.md) (numbers, CPU per write, ranked
+  bottlenecks, M2 candidates) and [p9_commit_lock_design.md](p9_commit_lock_design.md)
+  (recommends (b)). The "unreachable" fix landed without a golden change (the golden case
+  is the fault-filter path). Measuring notes: this machine's SSD has slow-fsync phases
+  (2-5 ms instead of ~0.8 ms) that halve the write ceiling while the commit lock exists,
+  so compare before/after runs back to back and repeat them; profile with nonblocking
+  py-spy only (`--native` pauses the target: ~23 instead of ~210 writes/s).
+  `--fsync batch` still fsyncs before the ack (it only waits a 2 ms window); `interval`
+  is the policy that can lose acknowledged writes.
 
 ## Ledger fsync off the event loop: behaviour
 

@@ -261,6 +261,28 @@ def _served(cluster: LocalCluster, node_id: str) -> dict[str, int]:
     return dict(cluster.nodes[node_id].dispatcher.reads.served)
 
 
+async def test_a_follower_read_the_leader_answers_too_late_says_so(raft_cluster) -> None:  # noqa: F811
+    """A ReadIndex RPC that times out is a busy leader, not an unreachable one (P9: under
+    load every follower read timed out as "leader ... unreachable"). A leader the
+    follower cannot reach at all still reads "unreachable" (golden
+    raft_leader_unreachable_for_reads)."""
+    cluster = raft_cluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
+    await cluster.start(*NODE_IDS)
+    leader = await wait_for_leader(cluster)
+    follower = next(n for n in NODE_IDS if n != leader)
+    assert await setup_write(cluster, leader, "SET", "k", "v") == b"+OK"
+    never = asyncio.Event()
+
+    async def stalled(request: Any) -> Any:
+        await never.wait()
+
+    cluster.nodes[leader].dispatcher.reads.on_read_index = stalled
+    cluster.nodes[follower].dispatcher.reads.timeout_s = 0.3
+    reply = await cluster.command(follower, "GET", "k")
+    assert reply == f"-TRYAGAIN read not confirmed (leader {leader} did not answer in time)".encode()
+    never.set()
+
+
 @pytest.mark.parametrize("consistency", ["lease", "readindex"])
 async def test_reads_from_the_leader_and_a_follower_see_the_latest_write(raft_cluster, consistency) -> None:  # noqa: F811
     cluster = raft_cluster(
