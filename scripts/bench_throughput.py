@@ -36,6 +36,7 @@ import argparse
 import asyncio
 import json
 import math
+import os
 import subprocess
 import sys
 import time
@@ -149,6 +150,11 @@ async def run_load(
     work = cluster.run_dir / "load"
     work.mkdir(exist_ok=True)
     running = []
+    # MINIREDIS_BENCH_GEN_OUTSTANDING: the generator's outstanding requests in all (one per
+    # connection), default 512 per process; raise it so the generator, not the server, is
+    # never what bounds the backlog (admission-control runs).
+    total = int(os.environ.get("MINIREDIS_BENCH_GEN_OUTSTANDING", "0"))
+    gen_connections = math.ceil(total / procs) if total else 512
     for k in range(procs):
         spec = {
             "mode": "open" if rate else "closed",
@@ -164,8 +170,8 @@ async def run_load(
             "keyspace": KEYSPACE,
             "write_port": write_port,
             "read_ports": read_ports,
-            "max_connections": 512,
-            "max_inflight": 4000,
+            "max_connections": gen_connections,
+            "max_inflight": max(4000, 2 * gen_connections),
             "prefill_connections": max(8, min(128, int((rate / procs) * 0.05))) if rate else 0,
             "seed": zlib.crc32(f"{tag}-{k}-{rate}-{clients}".encode()),
         }
@@ -201,6 +207,7 @@ async def run_load(
     step = {
         "offered_per_s": rate or None,
         "clients": clients or None,
+        "window": [round(window_start, 3), round(window_end, 3)],  # wall clock, to match other logs
         **summary,
         "errors_by_reply": errors,
         "generator": {

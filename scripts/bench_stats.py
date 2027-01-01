@@ -72,10 +72,19 @@ def summarize_requests(
     reads = [r[2] for r in scheduled if not r[4]]
     offered_n = len(scheduled) + shed
     errors = sum(1 for r in scheduled if not r[5])
+
+    def goodput(deadline_s: float) -> float:
+        # Requests scheduled in the window answered with success within *deadline_s* of their
+        # scheduled time: a later success is a timeout (and a retry) for a real client.
+        within = sum(1 for r in scheduled if r[5] and r[2] <= deadline_s)
+        return round(within / seconds, 2) if seconds > 0 else 0.0
+
     return {
         "offered_in_window": offered_n,
         "achieved_per_s": round(completed_ok / seconds, 2) if seconds > 0 else 0.0,
         "achieved_writes_per_s": round(writes_ok / seconds, 2) if seconds > 0 else 0.0,
+        "goodput_1s_per_s": goodput(1.0),
+        "goodput_500ms_per_s": goodput(0.5),
         "latency_ms": distribution(latencies),
         "service_ms": distribution(service),
         "write_latency_ms": distribution(writes),
