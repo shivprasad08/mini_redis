@@ -267,6 +267,7 @@ def node_window(path: Path, start: float, end: float) -> dict[str, Any] | None:
             "quorum_wait_ms",
             "read_index_ms",
             "follower_read_index_ms",
+            "in_flight",
         )
     }
     for row in inside:

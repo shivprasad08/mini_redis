@@ -9,6 +9,8 @@ Environment:
   the process id and CPU time (the overhead baseline).
 * ``MINIREDIS_BENCH_BATCH=<n>``: experiment only, entries per AppendEntries
   (``log_replicator.BATCH``, 64 in the product).
+* ``MINIREDIS_BENCH_ARGS="--flag value ..."``: extra server flags for every node (A/B of
+  a setting, e.g. ``--max-writes-in-flight 0``).
 
 The wrappers are benchmark-only and change nothing in the product code: they are
 installed on the classes before the node is built (gRPC binds servicer methods when
@@ -28,13 +30,15 @@ takes the difference between two records:
 Per-second samples: event-loop lag (a thread posts a callback every 5 ms with
 ``call_soon_threadsafe`` and the loop records how long it took to run it, so the
 Windows 15.6 ms timer tick does not quantize it), GC pauses per generation
-(``gc.callbacks``), commit-lock waits and quorum waits.
+(``gc.callbacks``), commit-lock waits and quorum waits, and every 100 ms the writes in
+flight (``WritePath.in_flight``: appended, not answered yet).
 """
 
 from __future__ import annotations
 
 import asyncio
 import atexit
+import collections
 import faulthandler
 import gc
 import json
@@ -95,7 +99,25 @@ samples: dict[str, list[Any]] = {
     "quorum_wait_ms": [],
     "read_index_ms": [],  # the leader's handling of one ReadIndex RPC
     "follower_read_index_ms": [],  # a follower's ReadIndex round trip (send to reply or failure)
+    "in_flight": [],  # the write path's writes appended and not answered, every 100 ms
 }
+
+
+# GC pauses, (generation, seconds). The gc callback takes no lock: a collection can run on
+# any thread while it holds _guard (in add, sample or snapshot), and a callback waiting for
+# _guard there would deadlock the whole process (P9: it froze nodes mid-benchmark).
+# deque.append is atomic under the GIL; snapshot() drains the pauses into the counters.
+gc_pauses: collections.deque[tuple[int, float]] = collections.deque()
+_gc_started: dict[int, float] = {}
+
+
+def on_gc(phase: str, info: dict[str, Any]) -> None:
+    if phase == "start":
+        _gc_started[threading.get_ident()] = time.perf_counter()
+        return
+    began = _gc_started.pop(threading.get_ident(), None)
+    if began is not None:
+        gc_pauses.append((int(info.get("generation", 0)), time.perf_counter() - began))
 
 
 def add(key: str, amount: float = 1) -> None:
@@ -108,22 +130,32 @@ def sample(key: str, value: Any) -> None:
         samples[key].append(value)
 
 
+def snapshot() -> tuple[dict[str, float], dict[str, list[Any]]]:
+    """The counters and the samples since the last call (the GC pauses drained in first)."""
+    with _guard:
+        for _ in range(len(gc_pauses)):  # pauses of collections during this call: next time
+            generation, paused = gc_pauses.popleft()
+            counters[f"gc_{generation}"] += 1
+            counters["gc_s"] += paused
+            samples["gc_ms"].append([generation, round(paused * 1000, 3)])
+        taken = {k: v for k, v in samples.items()}
+        for k in samples:
+            samples[k] = []
+        return dict(counters), taken
+
+
 def _dump_forever() -> None:
     assert STATS_PATH is not None
     with open(STATS_PATH, "a", encoding="utf-8") as out:
         while True:
-            with _guard:
-                taken = {k: v for k, v in samples.items()}
-                for k in samples:
-                    samples[k] = []
-                snapshot = dict(counters)
+            totals, taken = snapshot()
             times = os.times()
             record = {
                 "t": time.time(),
                 "pid": os.getpid(),
                 "cpu_s": times.user + times.system,
                 "instrumented": INSTRUMENT,
-                "counters": snapshot,
+                "counters": totals,
                 **taken,
             }
             out.write(json.dumps(record, separators=(",", ":")) + "\n")
@@ -253,21 +285,6 @@ def _install() -> None:
 
     AppendEntriesService.AppendEntries = append_entries_counted
 
-    gc_started: dict[int, float] = {}
-
-    def on_gc(phase: str, info: dict[str, Any]) -> None:
-        if phase == "start":
-            gc_started[threading.get_ident()] = time.perf_counter()
-            return
-        began = gc_started.pop(threading.get_ident(), None)
-        if began is None:
-            return
-        paused = time.perf_counter() - began
-        generation = int(info.get("generation", 0))
-        add(f"gc_{generation}")
-        add("gc_s", paused)
-        sample("gc_ms", [generation, round(paused * 1000, 3)])
-
     gc.callbacks.append(on_gc)
 
     # ReadIndex (follower reads only): the leader's handling time, lease path or a
@@ -312,14 +329,19 @@ def _install() -> None:
     async def start_probed(self: Any) -> None:
         await node_start(self)
         loop = asyncio.get_running_loop()
+        in_flight = getattr(self.dispatcher.write_path, "in_flight", None)  # None on older trees
 
         def probe() -> None:
+            ticks = 0
             while True:
                 posted = time.perf_counter()
+                ticks += 1
                 try:
                     loop.call_soon_threadsafe(
                         lambda p=posted: sample("lag_ms", round((time.perf_counter() - p) * 1000, 3))
                     )
+                    if in_flight is not None and ticks % 20 == 0:
+                        loop.call_soon_threadsafe(lambda: sample("in_flight", in_flight.count))
                 except RuntimeError:  # the loop closed
                     return
                 time.sleep(LAG_PERIOD_S)
@@ -348,7 +370,7 @@ def main() -> None:
 
     print(f"bench_node: miniredis from {Path(miniredis.__file__).parent}", file=sys.stderr, flush=True)
 
-    sys.argv = ["miniredis-server", *sys.argv[1:]]
+    sys.argv = ["miniredis-server", *sys.argv[1:], *os.environ.get("MINIREDIS_BENCH_ARGS", "").split()]
     server_main()
 
 

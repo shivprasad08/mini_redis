@@ -266,6 +266,10 @@ def derive(window: dict[str, Any] | None) -> dict[str, Any] | None:
         "durable_wait_ms_mean": round(1000 * c["durable_wait_s"] / c["durable_waits"], 3) if c.get("durable_waits") else None,
         "loop_lag_ms": stats.distribution([x / 1000 for x in window["lag_ms"]]),
         "loop_lag_over_50ms": sum(1 for x in window["lag_ms"] if x > 50),
+        "writes_in_flight": {
+            "mean": round(sum(window["in_flight"]) / len(window["in_flight"]), 1) if window["in_flight"] else None,
+            "max": max(window["in_flight"], default=None),
+        },
         "gc_pauses_ms": {f"gen{g}": stats.distribution(v) for g, v in gc_by_gen.items()},
         "gc_ms_per_s": round(1000 * c.get("gc_s", 0) / window["seconds"], 3) if window["seconds"] else None,
         "read_index_served": c.get("read_index_served", 0),
