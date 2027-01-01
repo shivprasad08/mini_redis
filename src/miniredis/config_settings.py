@@ -267,6 +267,14 @@ SETTINGS: tuple[Setting, ...] = (
         "2PC: every participant must vote within this time, otherwise the transaction aborts",
     ),
     Setting(
+        "shutdown_drain_ms",
+        "--shutdown-drain-ms",
+        "int",
+        1500,
+        "planned stop: refuse new writes and give the writes in flight up to this long to commit and be "
+        "answered before the leader steps down (0: step down at once)",
+    ),
+    Setting(
         "advertise_host",
         "--advertise-host",
         "str",

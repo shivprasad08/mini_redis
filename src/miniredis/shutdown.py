@@ -1,6 +1,11 @@
 """Node shutdown, in the order that leaves nothing pending in gRPC (item (l)).
 
-1. The client TCP server stops listening: no new connections.
+1. The client TCP server stops listening: no new connections. Then a planned stop
+   drains (P9): new writes are refused (``-TRYAGAIN node is shutting down``) and the
+   writes in flight get at most ``shutdown_drain_ms`` to commit and be answered before
+   the step-down in step 3; those still in flight then are answered "outcome unknown".
+   A crash answers nothing: its clients' writes are outcome unknown (retry them in a
+   client session).
 2. Background tasks stop, together; each owner first cancels its in-flight
    peer calls and waits (at most 1 s) for gRPC to deliver the cancellations
    (peer_channel.cancel_in_flight).
@@ -22,6 +27,7 @@ the end. Steps are guarded so a node whose start() failed part-way stops too.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable
 from typing import TYPE_CHECKING
 
@@ -29,6 +35,8 @@ from miniredis.membership.gossip import cancel_and_wait
 
 if TYPE_CHECKING:
     from miniredis.node import MiniRedisNode
+
+logger = logging.getLogger(__name__)
 
 
 async def shutdown(node: MiniRedisNode) -> None:
@@ -44,6 +52,9 @@ async def shutdown(node: MiniRedisNode) -> None:
     node._clients.closing = True  # a connection accepted before close() is dropped
     if node._tcp_server is not None:
         node._tcp_server.close()
+    left = await node.dispatcher.write_path.drain(node._config.shutdown_drain_ms / 1000)
+    if left:
+        logger.warning("%s: %d write(s) still in flight after the drain", node._config.node_id, left)
     # 2. Background tasks and their peers' calls, together (each owner's
     #    in-flight cancellations are bounded at 1 s: peer_channel).
     election = node.election

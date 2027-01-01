@@ -13,6 +13,8 @@ committed transactions (EXEC) share::
       ├─ apply       store mutation
       └─ progress    replication-progress record
     acknowledge      outside the lock: wait for the ledger's durability rule
+    drain            a planned stop (``shutdown``) refuses new writes and waits, bounded,
+                     for the Raft writes in flight to be answered (``drain``)
 
 Holding ``commit_lock`` across these steps keeps local commits in sequence
 order (and records the sequence that was actually allocated), and lets a
@@ -27,10 +29,8 @@ A Chandy–Lamport recording still never splits a plan from its append, and an
 appended entry is applied on no node before the commit, which the FIFO links
 carry after the recording's markers.
 
-This class is where a consensus protocol plugs in: when replication moves to
-Raft, ``commit`` becomes the Raft proposal path (propose the intent, wait for
-it to be committed in the log, then apply), and the command handlers do not
-change.
+Under Raft ``commit`` is the proposal path (propose the intent, wait for its
+commit, reply with its result); the command handlers do not know the difference.
 """
 
 from __future__ import annotations
@@ -46,9 +46,11 @@ from miniredis.cluster import WriteAdmissionGate
 from miniredis.fail_stop import HALTED
 from miniredis.ledger import LedgerRecord, LedgerWriteError
 from miniredis.protocol import encode_error
+from miniredis.redirect import STOPPING
 from miniredis.replication.log_replicator import LogReplicator, NotLeading, OutcomeUnknown
 from miniredis.replication.node_log import Dropped, Write
 from miniredis.replication.state_machine import Applied, WriteRejected, apply_write
+from miniredis.write_drain import InFlight
 
 if TYPE_CHECKING:
     from miniredis.redirect import LeaderHint
@@ -118,6 +120,8 @@ class WritePath:
         self.store: Any = None  # the dispatcher's store: the non-Raft path applies to it
         self.leader_hint: LeaderHint | None = None  # Raft log nodes: redirect, not "not primary"
         self.wall_clock: Callable[[], float] = time.time  # session entries' at_ms (the dispatcher's clock)
+        self.draining = False  # a planned stop: new writes are refused, in-flight ones finish
+        self.in_flight = InFlight()
 
     # ── wiring ──────────────────────────────────────────────────────
 
@@ -172,8 +176,9 @@ class WritePath:
         node (``miniredis.redirect``), else *default*."""
         return encode_error(self.leader_hint.reply() if self.leader_hint is not None else default)
 
-    def refusal(self) -> bytes | None:
-        """The error for a node that must not accept writes now, else None."""
+    def refusal(self, decided: bool = False) -> bytes | None:
+        """The error for a node that must not accept writes now, else None. A *decided*
+        write (a 2PC decision every participant agreed to) is still taken while draining."""
         if self._ledger is not None and self._ledger.failed is not None:
             return encode_error(HALTED.format(reason=self._ledger.failed))  # before replicating
         gate = self._write_gate
@@ -186,7 +191,15 @@ class WritePath:
             return encode_error("ERR minority partition, refusing writes")  # Bully, Ring
         if not self._writes_enabled:
             return self.not_primary()
+        if self.draining and not decided:
+            return encode_error(STOPPING)
         return None
+
+    async def drain(self, timeout_s: float) -> int:
+        """A planned stop, before the step-down: refuse new writes, then wait at most
+        *timeout_s* for the writes in flight to be answered. Returns how many were not."""
+        self.draining = True
+        return await self.in_flight.wait(timeout_s)
 
     def decides_at_apply(self) -> bool:
         """Raft log: a write's outcome is decided when its entry applies, by the code
@@ -226,6 +239,7 @@ class WritePath:
                 if isinstance(appended, bytes):
                     return appended
                 proposed = appended
+                self.in_flight.add(1)
             else:
                 if self._replicator is not None:
                     # Decided before the store changes, so a failed quorum leaves
@@ -253,7 +267,10 @@ class WritePath:
         # Outside the lock (P9 M2b: under Raft the wait for the commit too): writes overlap
         # their quorum round trips, so they share AppendEntries and the ledger's fsyncs.
         if proposed is not None:
-            return await self._finish_logged(proposed, quorum_failed)
+            try:
+                return await self._finish_logged(proposed, quorum_failed)
+            finally:
+                self.in_flight.add(-1)
         return await self.acknowledge(record, reply)
 
     async def commit_ordered(
@@ -272,7 +289,7 @@ class WritePath:
         gives the result; *apply* and *after_progress* are the path without a log.
         """
         async with self._lock:
-            refusal = self.refusal()
+            refusal = self.refusal(decided=True)
             if refusal is not None:
                 raise uncertain(refusal.decode(errors="replace").strip("-\r\n"))
             future: asyncio.Future[Any] | None = None
@@ -284,6 +301,7 @@ class WritePath:
                     raise uncertain("ERR node is not primary") from None  # as refusal() above
                 except LedgerWriteError as exc:
                     raise uncertain(f"commit not persisted: {exc}") from None
+                self.in_flight.add(1)
             else:
                 if self._replicator is not None:
                     await self._replicator.propagate(intent.op, intent.key, intent.value)
@@ -299,6 +317,8 @@ class WritePath:
                 result = await log.outcome(future, log.write_timeout_s)
             except (OutcomeUnknown, Dropped) as exc:
                 raise uncertain(f"commit outcome unknown: {exc}") from None
+            finally:
+                self.in_flight.add(-1)
         if record is not None and self._ledger is not None:
             try:
                 await self._ledger.wait_durable(record)

@@ -71,10 +71,12 @@ async def test_stop_answers_writes_in_flight_behind_an_uncommitted_one(clusters,
     lease step-down follows. Since P9 M2b the commit lock no longer covers the commit
     wait, so writes behind an uncommitted one are appended too (not queued on the lock):
     at the step-down their outcome is unknown, like the first one's (before M2b they
-    waited on the lock and were refused "shutting down")."""
+    waited on the lock and were refused "shutting down"). No drain (shutdown_drain_ms
+    0): the step-down a crash leaves its clients with; ``test_planned_stop`` drains."""
     cluster: LocalCluster = clusters(write_mode="quorum", raft_timing=PRODUCTION_RAFT_TIMING)
     await _bootstrap(cluster)
     leader = cluster.nodes["node-a"]
+    leader._config.shutdown_drain_ms = 0
     replicator = leader.dispatcher.replicator
     node_log = replicator.node_log
     closed_at, proposed_after_close = [], []

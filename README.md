@@ -460,10 +460,18 @@ requests. The smart client and the HTTP gateway open a session first and retry a
 unknown-outcome `SET`/`DEL`/`EXPIRE` with its `seq`; `-ERR session expired` after an unknown
 outcome is raised as `UncertainWriteError` (the old session cannot tell whether the write was
 applied). They keep at most 64 `seq`s of a session outstanding (a newer write queues), so the
-server never evicts a reply they may still retry. A request answered without a log entry (`DEL`
-or `EXPIRE` of a missing key: `:0`) is not recorded: nothing was applied, and a retry may take
-effect at any point before the client's final reply, which is still linearizable. Out of scope for now: `MULTI`/`EXEC` (an unknown transaction outcome is still raised,
+server never evicts a reply they may still retry. Every `REQ` is a log entry, a `DEL` or `EXPIRE`
+of a missing key included (P9: its `:0` comes from the entry's apply, as on every node). Out of scope for now: `MULTI`/`EXEC` (an unknown transaction outcome is still raised,
 not retried) and `FENCED_SET` (a lab-mode lock write, retried by its lock holder with a new token).
+
+**Use sessions for safe retries.** Many writes are in flight on a leader at once (P9), and a
+step-down or a crash answers every one of them `-ERR write outcome unknown (...)` (or drops the
+connection): each may or may not have been committed. Only a client in a session can retry such a
+write without the risk of applying it twice; the smart client and the HTTP gateway do so
+automatically. A client without a session must not retry it blindly. A planned stop first drains:
+the leader refuses new writes (`-TRYAGAIN node is shutting down`) and gives the writes in flight up
+to `--shutdown-drain-ms` (default 1500; 0 steps down at once) to commit and be answered before it
+steps down, so only those still in flight after that are outcome unknown.
 
 **Security note:** client ids are log positions, so they are guessable. Until sessions are
 bound to authenticated clients (P13), a client that guesses another's id and `seq` can read that

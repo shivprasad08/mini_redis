@@ -95,6 +95,7 @@ class NodeConfig:
     suspicion_timeout_ms: int = 5000
     advertise_host: str | None = None  # address peers/clients use for this node
     txn_timeout_ms: int = 2000  # 2PC: votes must arrive within this time, else ABORT
+    shutdown_drain_ms: int = 1500  # planned stop: writes in flight get this long to commit (P9)
     merkle_repair: bool = True  # anti-entropy: diff Merkle trees before falling back to a full snapshot
     enable_debug_commands: bool = False  # demo only: DEBUG CORRUPT/DROP change the local store
     lab_mode: bool = True  # teaching mechanisms on; see miniredis.lab_mode
@@ -288,6 +289,7 @@ def node_config_from_settings(values: Mapping[str, Any]) -> NodeConfig:
         suspicion_timeout_ms=values["suspicion_timeout_ms"],
         advertise_host=values["advertise_host"],
         txn_timeout_ms=values["txn_timeout_ms"],
+        shutdown_drain_ms=values["shutdown_drain_ms"],
         enable_debug_commands=values["enable_debug_commands"],
         lab_mode=values["lab_mode"],
     )
