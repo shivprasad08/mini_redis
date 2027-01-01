@@ -54,6 +54,24 @@ From [docs/chaos/baseline_report.md](../chaos/baseline_report.md), section 3:
 
 Fixed: (l) post-session hang (PR #14, follow-ups in PR #21).
 
+Consistency guarantee under Raft (since item (t), P9), to go into the README when it gets
+a consistency section: every operation is linearizable with no clock assumption, except
+TTL expiry, which is linearizable up to the maximum clock offset between nodes. That bound
+includes a failover to a leader whose clock is behind: entry timestamps never go back, so
+such a leader's keys expire late by at most the offset, never early. The details are in
+[p9_m2.md](p9_m2.md#the-guarantee).
+
+Future improvements (optional, not scheduled):
+
+- A ReadIndex reply could carry the leader's read timestamp, so a follower evaluates
+  expiry at the leader's time rather than its own. Follower reads of expiring keys would
+  then not depend on the follower's clock offset.
+
+Behaviour change in the Bully/Ring lab modes (item (t), P9): reads no longer free expired
+keys (they read as absent but stay in memory until a write to the key or a Merkle
+repair). Those modes have no background expiry; under Raft the leader's conditional DEL
+entries free them.
+
 Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.md).
 
 ## P4 acceptance (from the brief)

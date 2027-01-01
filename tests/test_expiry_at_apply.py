@@ -10,12 +10,16 @@ formats (old entries without a timestamp stay readable), snapshots, and a real c
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from pathlib import Path
+from typing import Any
 
 from miniredis.ledger import WriteLedger
 from miniredis.ledger_log import TS_VERSION
 from miniredis.ledger_replay import replay_log
+from miniredis.replication import expiry
 from miniredis.replication.append_service import entry_from_proto, entry_to_proto
 from miniredis.replication.node_log import NodeLog, Write, entry_from_record
 from miniredis.replication.raft_log import Entry
@@ -201,3 +205,108 @@ async def test_only_the_leader_removes_an_expired_key_through_the_log(raft_clust
         expiry = [w for w in applied[n] if w.op == "DEL" and w.value == EXPIRED_ONLY]
         assert [w.key for w in expiry] == [b"t"], f"{n} removed it by the leader's entry"
         assert expiry[0].ts_ms >= stamped.ts_ms + 1000
+
+
+# ── background expiry: adaptive, never starving writes ───────────────────────
+
+
+class FakeReplicator:
+    """Applies a proposed entry at once (as a commit would); records when it came."""
+
+    ready, speculative = True, False
+
+    def __init__(self, store: Store) -> None:
+        self.node_log = NodeLog(store)
+        self.turns = 0  # bumped by another task: proposals at different values were interleaved
+        self.proposed: list[tuple[int, bytes]] = []
+
+    def propose(self, write: Write, speculative: bool = False) -> tuple[Any, asyncio.Future[Any], Any]:
+        self.proposed.append((self.turns, write.key))
+        store = self.node_log.store
+        apply_write(store, write.op, write.key, write.value, 0, 0, now=store.read_time())
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        future.set_result(b":1\r\n")
+        return None, future, None
+
+
+async def test_background_expiry_keeps_going_while_batches_are_full_and_yields_between_them() -> None:
+    store = Store(clock=Clock(1_000.0))
+    for i in range(1_000):
+        store.set(b"k%d" % i, b"v", expires_at=10.0)
+    store.set(b"live", b"v", expires_at=5_000.0)
+    fake = FakeReplicator(store)
+    task = asyncio.create_task(expiry.run(fake, interval_s=0.01, batch=64, budget_s=1.0))
+
+    async def other_work() -> None:
+        while True:
+            fake.turns += 1
+            await asyncio.sleep(0)
+
+    other = asyncio.create_task(other_work())
+    try:
+        start = time.monotonic()
+        while store.merkle_key_count() > 1 and time.monotonic() - start < 5:
+            await asyncio.sleep(0.005)
+    finally:
+        task.cancel()
+        other.cancel()
+    assert store.snapshot_items(include_expired=True) == [(b"live", b"v", 5_000.0)]
+    assert len(fake.proposed) == 1_000, "each expired key proposed once"
+    turns = {t for t, _ in fake.proposed}
+    assert len(turns) >= 1_000 // 64, "batch by batch, other tasks ran between batches"
+
+
+class Uncommitted(FakeReplicator):
+    """Its entries are never applied: they stay pending."""
+
+    def propose(self, write: Write, speculative: bool = False) -> tuple[Any, asyncio.Future[Any], Any]:
+        self.proposed.append((self.turns, write.key))
+        return None, asyncio.get_running_loop().create_future(), None
+
+
+async def test_background_expiry_stops_at_the_pending_cap_and_the_budget() -> None:
+    store = Store(clock=Clock(1_000.0))
+    for i in range(500):
+        store.set(b"k%d" % i, b"v", expires_at=10.0)
+    fake = Uncommitted(store)
+    task = asyncio.create_task(expiry.run(fake, interval_s=0.01, batch=64, budget_s=1.0, max_pending=200))
+    await asyncio.sleep(0.2)
+    task.cancel()
+    assert len(fake.proposed) == 200, "no more than max_pending entries are pending"
+    assert len({k for _, k in fake.proposed}) == 200
+
+    fake2 = FakeReplicator(store)
+    task = asyncio.create_task(expiry.run(fake2, interval_s=0.05, batch=10, budget_s=0.0))
+    await asyncio.sleep(0.08)
+    task.cancel()
+    assert len(fake2.proposed) == 10, "a spent budget ends the tick after one batch"
+
+
+async def test_a_burst_of_expirations_is_cleared_without_starving_writes(raft_cluster) -> None:  # noqa: F811
+    cluster = raft_cluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
+    await cluster.start(*NODE_IDS)
+    leader = await wait_for_leader(cluster)
+    burst = 5_000
+    for n in NODE_IDS:  # the same replicated state on every node, as if each key was SET EX
+        store = cluster.nodes[n].store
+        for i in range(burst):
+            store.set(b"b%d" % i, b"v", expires_at=1.0)
+    latencies = []
+    started = time.monotonic()
+    for i in range(40):
+        sent = time.monotonic()
+        assert await cluster.command(leader, "SET", f"w{i}", "x") == b"+OK"
+        latencies.append(time.monotonic() - sent)
+    writes_s = time.monotonic() - started
+    during = cluster.nodes[leader].store.merkle_key_count() - 40
+    assert during > 0, "the writes ran while the burst was being cleared (raise the burst if not)"
+
+    def cleared() -> bool:
+        return all(cluster.nodes[n].store.merkle_key_count() == 40 for n in NODE_IDS)
+
+    await _wait_until(cleared, 30, "the burst removed on every node")
+    cleared_s = time.monotonic() - started
+    print(
+        f"burst {burst}: cleared in {cleared_s:.1f} s; 40 writes in {writes_s:.2f} s (max {max(latencies):.3f} s)"
+    )
+    assert max(latencies) < 1.0, f"a write waited {max(latencies):.2f} s behind the expiry entries"

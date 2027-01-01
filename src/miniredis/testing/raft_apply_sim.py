@@ -35,7 +35,9 @@ Mutations (each must be caught):
 * ``local_clock`` (with ``expiry``): every node applies entries at its own clock, not
   the entry's timestamp (expiry before P9);
 * ``no_floor`` (with ``expiry``): the leader stamps entries with its clock alone, so a
-  new leader with a slower clock goes back.
+  new leader with a slower clock goes back. Random runs catch it only on seeds where a
+  later leader's clock is behind; the scripted ``run_slower_leader`` (n1, 60 s behind
+  n0, is elected after n0's writes) catches it on every seed.
 
 ``python -m miniredis.testing.raft_apply_sim --runs 200`` runs the seeds 1..runs.
 """
@@ -43,8 +45,10 @@ Mutations (each must be caught):
 from __future__ import annotations
 
 import argparse
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import Any
 
 from miniredis.election.raft_core import LEADER
 from miniredis.mutex.protocol import FencingToken
@@ -216,6 +220,49 @@ class ApplySimulation(LogSimulation):
         if len({repr(s) for s in states.values()}) > 1:
             raise Violation(f"the stores differ after the logs converged: {states}")
         return leader
+
+
+def run_slower_leader(seed: int, **config: Any) -> dict[str, int]:
+    """Scripted (random faults line it up only sometimes): n0 leads with a clock 60 s ahead
+    of n1's and its writes reach n1; n0 is cut off and n1, the slowest clock, is elected
+    and writes. Every timestamp n1 stamps must be at or above n0's (the floor), or n1
+    applying its own entry goes back (``no_floor`` is caught here on every seed)."""
+    sim = ApplySimulation(seed, ApplySimConfig(nodes=3, faults=False, loss=0.0, expiry=True, **config))
+    for node_id, offset in (("n0", 60.0), ("n1", 0.0), ("n2", 30.0)):
+        node = sim.apply_node(node_id)
+        node.offset, node.rate = offset, 1.0
+        node.boot(0.0)  # its timers on the new clock (nothing to lose at t=0)
+    sim.quiet_until = math.inf  # no client writes but the scenario's
+    for node_id in sim.ids:
+        sim.at(sim.rng.uniform(0, sim.config.tick_s), "tick", node_id)
+    sim.campaigners = {"n0"}
+    sim.await_leader(0.0)
+    n0, n1 = sim.apply_node("n0"), sim.apply_node("n1")
+    if not sim.run_until(sim.t + 3, lambda: n0.ready):
+        raise Violation("n0 did not become ready")
+    for _ in range(3):
+        sim.client_write(n0)
+    last = n0.log.last()
+    if not sim.run_until(sim.t + 2, lambda: n1.log.applied >= last):
+        raise Violation("n0's writes did not reach n1")
+    floor = n1.store.log_clock_ms
+    sim.cut.update({frozenset({"n0", "n1"}), frozenset({"n0", "n2"})})
+    if not sim.run_until(sim.t + 3, lambda: n0.leading == 0):
+        raise Violation("n0 did not step down")
+    sim.campaigners = {"n1"}
+    if not sim.run_until(sim.t + 8, lambda: n1.leading != 0 and n1.ready):
+        raise Violation("n1 was not elected")
+    for _ in range(3):
+        sim.client_write(n1)
+    last = n1.log.last()
+    sim.run_until(sim.t + 2, lambda: n1.log.applied >= last)
+    stamped = [e.data.ts_ms for e in n1.log.entries if isinstance(e.data, Write) and e.term == last[0]]
+    return {
+        **sim.stats,
+        "floor_ms": floor,
+        "lowest_new_ms": min(stamped),
+        "behind_ms": floor - int(n1.now(sim.t) * 1000),
+    }
 
 
 def run_seeds(seeds: range | list[int], config: ApplySimConfig | None = None) -> dict[str, int]:

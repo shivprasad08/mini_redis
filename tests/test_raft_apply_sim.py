@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from miniredis.testing.raft_apply_sim import ApplySimConfig, run_seeds
+from miniredis.testing.raft_apply_sim import ApplySimConfig, run_seeds, run_slower_leader
 from miniredis.testing.raft_sim import Violation
 from tests.sim_seeds import batch_seeds
 
@@ -67,3 +67,14 @@ def test_a_timestamp_below_the_previous_one_is_caught() -> None:
             assert "timestamps never go back" in str(exc)
             caught += 1
     assert caught >= 5, f"caught on {caught} of 40 seeds"
+
+
+@pytest.mark.parametrize("seed", range(1, 21))
+def test_a_slower_clock_leader_never_stamps_below_the_previous_leader(seed: int) -> None:
+    """Scripted: n1, 60 s behind n0, is elected after n0's writes reached it. Its entries
+    are stamped at or above n0's (the floor), and without the floor the check catches it."""
+    stats = run_slower_leader(seed)
+    assert stats["behind_ms"] > 50_000, "the new leader's clock really was behind"
+    assert stats["lowest_new_ms"] >= stats["floor_ms"]
+    with pytest.raises(Violation, match="timestamps never go back"):
+        run_slower_leader(seed, no_floor=True)
