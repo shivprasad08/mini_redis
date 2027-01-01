@@ -2,7 +2,12 @@
 
 1. txid = ``<election epoch>-<per-epoch counter>``; WATCHed keys are checked
    against the versions recorded at WATCH time (optimistic concurrency).
-2. PREPARE on itself, then on every other participant (``TxnService.Prepare``).
+2. PREPARE on itself (its keys are locked from then on: no later write to them passes
+   its checks). Under Raft the WATCH check is then repeated once every entry appended
+   before that moment has applied: a write that passed its checks earlier but was still
+   in flight comes before the TXN entry in the log, so the transaction must see it
+   (P9 M2a; with a log barrier, ``set_log_barrier``). Then PREPARE on every other
+   participant (``TxnService.Prepare``).
 3. COMMIT only if every participant voted YES within ``--txn-timeout-ms``, the
    node is still the primary of that epoch and no newer primary has asked about
    the transaction; otherwise ABORT. The decision is appended to the ledger
@@ -55,6 +60,10 @@ class Coordinator:
         self._seq = 0
         self.active: set[str] = set()  # txids this coordinator is still deciding
         self.apply_commit: Callable[[Txn], Awaitable[list[int]]] | None = None
+        # Raft (the WATCH barrier): the last entry if this node has not applied it yet, else
+        # None; and a wait until a position is applied
+        self.log_last: Callable[[], Any] | None = None
+        self.wait_applied: Callable[[Any, float], Awaitable[bool]] | None = None
         self.halted = False
         self.metrics: dict[str, Any] = {"commits": 0, "aborts": Counter()}
         # Tests: awaited at "local_prepared", "votes_collected", "decided".
@@ -86,6 +95,23 @@ class Coordinator:
         finally:
             self.active.discard(txid)
 
+    def _watch_changed(self, watch: dict[bytes, Any]) -> str | None:
+        changed = [k for k, version in watch.items() if self._store.version(k) != version]
+        return f"watched key '{changed[0].decode(errors='replace')}' changed" if changed else None
+
+    async def _abort_local(self, txn: Txn, reason: str, category: str) -> dict[str, Any]:
+        """Abort a transaction only this node prepared (no other participant was asked):
+        the ABORT record, then its keys are released."""
+        participant = self._participant
+        try:
+            record = participant.log("ABORT", txn, reason)
+        except LedgerWriteError as exc:
+            record, reason = None, f"{reason}; decision not persisted: {exc}"
+        participant.finish(txn, ABORTED, reason)
+        await participant.durable(record)
+        self.abort_count(category)
+        return {"txid": txn.txid, "decision": "ABORT", "reason": txn.reason, "results": None}
+
     async def _execute(self, txn: Txn, watch: dict[bytes, Any]) -> dict[str, Any]:
         participant = self._participant
 
@@ -97,14 +123,17 @@ class Coordinator:
                 "results": results,
             }
 
-        changed = [k for k, version in watch.items() if self._store.version(k) != version]
-        if changed:
-            txn.state, txn.reason = ABORTED, f"watched key '{changed[0].decode(errors='replace')}' changed"
+        changed = self._watch_changed(watch)
+        if changed is not None:
+            txn.state, txn.reason = ABORTED, changed
             txn.decided_ms = int(time.time() * 1000)
             participant.remember(txn)
             self.abort_count("watch")
             return outcome()
 
+        # The log's unapplied end when PREPARE locks the keys (no await between this and the
+        # lock); None in async mode, where the leader applies its writes at append.
+        appended = self.log_last() if watch and self.log_last is not None else None
         yes, reason = await participant.handle_prepare(
             txn.txid, self.node_id, txn.epoch, txn.ops, txn.participants
         )
@@ -122,6 +151,13 @@ class Coordinator:
         txn = participant.txns[txn.txid]
         txn.votes[self.node_id] = "YES"
         await self._hook("local_prepared", txn)
+        if appended is not None:
+            assert self.wait_applied is not None
+            if not await self.wait_applied(appended, self._peers.timeout_ms / 1000.0):
+                return await self._abort_local(txn, "earlier writes not applied in time", "watch")
+            changed = self._watch_changed(watch)
+            if changed is not None:
+                return await self._abort_local(txn, changed, "watch")
 
         deadline = time.monotonic() + self._peers.timeout_ms / 1000.0
         others = [p for p in txn.participants if p != self.node_id]

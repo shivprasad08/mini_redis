@@ -4,8 +4,9 @@
 committed transactions (EXEC) share::
 
     commit_lock
-      ├─ plan        command-specific checks: authorization, 2PC key locks,
-      │              fencing watermark, expiry deadline  → a WriteIntent
+      ├─ plan        leader-side checks: leadership / write gate, 2PC key locks,
+      │              expiry deadline  → a WriteIntent (under Raft the checks on
+      │              replicated state run at apply: replication/state_machine.py)
       ├─ replicate   Replicator.propagate_write (async or quorum), or the
       │              ordered Replicator.propagate for a committed transaction
       ├─ log         write-ahead ledger append (M20)
@@ -30,7 +31,7 @@ import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from miniredis import sessions
 from miniredis.cluster import WriteAdmissionGate
@@ -39,6 +40,7 @@ from miniredis.ledger import LedgerRecord, LedgerWriteError
 from miniredis.protocol import encode_error
 from miniredis.replication.log_replicator import LogReplicator, NotLeading, OutcomeUnknown
 from miniredis.replication.node_log import Dropped, Write
+from miniredis.replication.state_machine import Applied, WriteRejected, apply_write
 
 if TYPE_CHECKING:
     from miniredis.redirect import LeaderHint
@@ -57,25 +59,6 @@ class WriteIntent:
     ttl_seconds: int = 0
     expiry_deadline_ms: int = 0
     fencing_token: str = ""
-
-
-@dataclass(frozen=True)
-class Applied:
-    """What the store did: the client reply, and whether anything changed
-    (only a change is recorded as replication progress)."""
-
-    reply: bytes
-    changed: bool = True
-
-
-class WriteRejected(Exception):
-    """Raised by an ``apply`` step that refuses the write after it was logged
-    and replicated (replay and replicas reach the same refusal). The reply is
-    returned as is: no progress record and no durability wait."""
-
-    def __init__(self, reply: bytes) -> None:
-        super().__init__(reply)
-        self.reply = reply
 
 
 def quorum_not_reached() -> bytes:
@@ -114,6 +97,7 @@ class WritePath:
         self._progress = progress
         self._ledger = None  # WriteLedger | None (M20)
         self._lock = asyncio.Lock()
+        self.store: Any = None  # the dispatcher's store: the non-Raft path applies to it
         self.leader_hint: LeaderHint | None = None  # Raft log nodes: redirect, not "not primary"
         self.wall_clock: Callable[[], float] = time.time  # session entries' at_ms (the dispatcher's clock)
 
@@ -186,20 +170,27 @@ class WritePath:
             return self.not_primary()
         return None
 
+    def decides_at_apply(self) -> bool:
+        """Raft log: a write's outcome is decided when its entry applies, by the code
+        every replica runs (``state_machine``), so a plan does no checks on replicated
+        state. The lab modes (no log) keep their plan-time checks."""
+        return isinstance(self._replicator, LogReplicator)
+
     async def commit(
         self,
         plan: Callable[[], bytes | WriteIntent],
-        apply: Callable[[WriteIntent], Applied],
+        apply: Callable[[WriteIntent], Applied] | None = None,
         quorum_failed: Callable[[], bytes] = quorum_not_reached,
     ) -> bytes:
         """Run one client write and return its reply.
 
-        *plan* runs under the commit lock, so its checks see the state the
-        write will be applied to; it returns either the reply to send now
+        *plan* runs under the commit lock; it returns either the reply to send now
         (a refusal, or the answer when there is nothing to write) or the
-        :class:`WriteIntent`. *apply* mutates the store and may raise
-        :class:`WriteRejected`. *quorum_failed* builds the reply when the
-        replicator does not confirm the write; it runs after the attempt.
+        :class:`WriteIntent`. Under Raft the entry's result on this node is the reply:
+        the same code every replica applies (*apply* is not used). Without the log,
+        *apply* (default: ``state_machine.apply_write`` on :attr:`store`) mutates the
+        store and may raise :class:`WriteRejected`. *quorum_failed* builds the reply
+        when the replicator does not confirm the write; it runs after the attempt.
         """
         async with self._lock:
             request = sessions.CURRENT.get()  # a write wrapped in REQ (client sessions, P6)
@@ -212,7 +203,7 @@ class WritePath:
                 return planned
             intent = planned
             if isinstance(self._replicator, LogReplicator):
-                logged = await self._commit_logged(self._replicator, intent, apply, quorum_failed, request)
+                logged = await self._commit_logged(self._replicator, intent, quorum_failed, request)
                 if isinstance(logged, bytes):
                     return logged
                 record, reply = logged  # async mode: appended and applied, not yet durable here
@@ -234,7 +225,7 @@ class WritePath:
                 except LedgerWriteError as exc:
                     return encode_error(f"ERR write not persisted: {exc}")
                 try:
-                    applied = apply(intent)
+                    applied = apply(intent) if apply is not None else self._apply_to_store(intent)
                 except WriteRejected as exc:
                     return exc.reply
                 if applied.changed:
@@ -254,7 +245,9 @@ class WritePath:
 
         It is sent with the ordered ``Replicator.propagate`` (no quorum wait)
         and is ONE entry of the replication sequence. Failures raise
-        ``uncertain(reason)`` instead of returning a reply.
+        ``uncertain(reason)`` instead of returning a reply. Under Raft the TXN
+        entry's apply (the same on every node: the ops, then the transaction table)
+        gives the result; *apply* and *after_progress* are the path without a log.
         """
         async with self._lock:
             refusal = self.refusal()
@@ -262,14 +255,8 @@ class WritePath:
                 raise uncertain(refusal.decode(errors="replace").strip("-\r\n"))
             if isinstance(self._replicator, LogReplicator):
                 log = self._replicator
-
-                def apply_logged(_entry: object) -> T:
-                    result = apply()
-                    after_progress()
-                    return result
-
                 try:
-                    _, future, record = log.propose(_as_write(intent), apply_logged, log.speculative)
+                    _, future, record = log.propose(_as_write(intent), None, log.speculative)
                 except NotLeading:
                     raise uncertain("ERR node is not primary") from None  # as refusal() above
                 except LedgerWriteError as exc:
@@ -295,19 +282,20 @@ class WritePath:
                 raise uncertain(f"commit applied but not durable: {exc}") from None
         return result
 
+    def _apply_to_store(self, intent: WriteIntent) -> Applied:
+        i = intent
+        return apply_write(
+            self.store, i.op, i.key, i.value, i.ttl_seconds, i.expiry_deadline_ms, i.fencing_token
+        )
+
     def now_ms(self) -> int:
         return int(self.wall_clock() * 1000)
 
     def _session_check(self, request: sessions.Request) -> bytes | None:
-        """Before the command's own checks (a retried DEL must get its cached reply, not
-        ":0" because its first copy deleted the key): the reply that needs no new entry.
-
-        A request the command answers without a log entry (DEL or EXPIRE of a missing
-        key: ":0") is not recorded in the session table, and that is correct: nothing was
-        applied by that attempt, and if the client retries it, the client never received
-        that reply, so the request is still pending and a retry may take effect at any
-        point before its final reply (still linearizable). Only an entry that may be
-        applied needs the table to keep it from being applied twice."""
+        """Before the command's own checks: the reply that needs no new entry (a reply
+        already in the replicated session table is final, so answering it here is the
+        same as answering it at apply). Every other request becomes a REQ entry, a DEL
+        or EXPIRE of a missing key included (P9 M2a: its ":0" comes from apply)."""
         refusal = self.refusal()
         if refusal is not None:
             return refusal
@@ -319,7 +307,6 @@ class WritePath:
         self,
         log: LogReplicator,
         intent: WriteIntent,
-        apply: Callable[[WriteIntent], Applied],
         quorum_failed: Callable[[], bytes],
         request: sessions.Request | None = None,
     ) -> bytes | tuple[LedgerRecord | None, bytes]:
@@ -329,11 +316,9 @@ class WritePath:
         is unknown. Async mode applies at append and returns (record, reply): the
         caller waits for this node's durable copy after releasing the lock, so the
         lock orders appends (log order) without serializing fsyncs. A *request* (REQ)
-        is proposed as a REQ entry: the session table applies it at most once."""
-
-        def run(_entry: object) -> Applied | bytes:  # REQ: only a new request; its reply is cached
-            return apply(intent).reply if request is not None else apply(intent)
-
+        is proposed as a REQ entry: the session table applies it at most once. The
+        reply is the entry's result on this node (``NodeLog``: the code every replica
+        runs), a refusal (WriteRejected) included."""
         write = _as_write(intent)
         if request is not None:
             value = sessions.req_value(
@@ -347,26 +332,24 @@ class WritePath:
             )
             write = Write(sessions.REQ_OP, request.client_id.encode(), value)
         try:
-            entry, future, record = log.propose(write, run, log.speculative)
+            entry, future, record = log.propose(write, None, log.speculative)
         except NotLeading:
             return self.not_primary()
         except LedgerWriteError as exc:
             return encode_error(f"ERR write not persisted: {exc}")
         try:  # async mode: already applied, replied to once durable here
-            applied: Applied | bytes = await log.outcome(future, log.write_timeout_s)
+            reply: bytes = await log.outcome(future, log.write_timeout_s)
         except WriteRejected as exc:
             return exc.reply
         except (OutcomeUnknown, Dropped) as exc:
             if isinstance(exc, Dropped) or log.drop_unsent(entry.position):
                 return quorum_failed()
             return outcome_unknown(exc)
-        if isinstance(applied, bytes):  # a session entry: the session table's reply
-            applied = Applied(applied)
         if log.speculative:
-            return record, applied.reply
+            return record, reply
         # Quorum: the commit already counted the leader's copy only once durable, so this
         # does not wait; moving the commit wait itself out of the lock is P9 (item (f)).
-        return await self.acknowledge(record, applied.reply)
+        return await self.acknowledge(record, reply)
 
     # ── steps ───────────────────────────────────────────────────────
 

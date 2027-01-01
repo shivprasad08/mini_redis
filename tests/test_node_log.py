@@ -41,7 +41,7 @@ async def test_an_async_leader_applies_at_append_and_skips_the_entry_at_commit()
     leader = Leader()
     leader.start_term(1)
     entry, _, future = leader.log.append(1, Write("SET", b"k", b"v"), leader.setter(b"k", b"v"), True)
-    assert future.done() and future.result() == b"+OK", "applied (and answered) at append"
+    assert future.done() and future.result() == b"+OK\r\n", "applied (and answered) at append"
     assert leader.store.get(b"k") == b"v" and leader.log.commit == (1, 1) and leader.log.ahead == (1, 2)
     leader.log.advance_commit(entry.position)
     assert leader.calls == [(1, 2)], "not applied a second time when it commits"
@@ -54,7 +54,7 @@ async def test_apply_at_append_waits_while_an_earlier_entry_is_unapplied() -> No
     entry, _, future = leader.log.append(1, Write("SET", b"k", b"v"), leader.setter(b"k", b"v"), True)
     assert not future.done() and leader.store.get(b"k") is None and leader.log.ahead == ORIGIN
     leader.log.advance_commit(entry.position)
-    assert future.result() == b"+OK" and leader.calls == [(1, 2)]
+    assert future.result() == b"+OK\r\n" and leader.calls == [(1, 2)]
 
 
 async def test_a_deposed_async_leader_needs_a_snapshot_when_its_applied_entries_are_truncated() -> None:

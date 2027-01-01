@@ -293,6 +293,57 @@ async def test_watch_conflict_aborts(tcluster) -> None:
         assert await s.transaction([("SET", "balance", "30")], watch=("balance",)) == ["OK"]
 
 
+async def test_watch_sees_a_write_appended_before_exec_but_applied_after_its_check(tcluster) -> None:
+    """P9 M2a: a write to a watched key that passed its checks (and was appended) before
+    EXEC, but applies only after EXEC's WATCH check, comes before the transaction in the
+    log: the transaction must abort. Before the fix the check read the store while that
+    write was still in flight, so the EXEC committed and overwrote it (lost update)."""
+    cluster = await tcluster(write_mode="quorum")  # async applies at append: no window
+    leader_log = cluster.nodes["node-a"].election.node_log
+    async with cluster.session("node-a") as s:
+        assert await s.cmd("SET", "balance", "10") == "OK"
+        assert await s.cmd("WATCH", "balance") == "OK"
+        assert await s.cmd("MULTI") == "OK"
+        assert await s.cmd("SET", "balance", "30") == "QUEUED"
+        for follower in ("node-b", "node-c"):  # the other client's write waits for its quorum
+            cluster.faults.block("node-a", follower, {"AppendEntries"})
+        before = leader_log.last()
+        other = asyncio.create_task(cluster.command("node-a", "SET", "balance", "20"))
+        await wait_for_or_dump(
+            cluster, _until(lambda: leader_log.last() > before), 5, "the other write is appended"
+        )
+        assert cluster.nodes["node-a"].store.get(b"balance") == b"10", "appended, not applied"
+        exec_reply = asyncio.create_task(s.cmd("EXEC"))
+        await asyncio.sleep(0.3)  # EXEC's WATCH check runs while the other write is in flight
+        for follower in ("node-b", "node-c"):
+            cluster.faults.unblock("node-a", follower, {"AppendEntries"})
+        assert await asyncio.wait_for(other, 10) == b"+OK"
+        reply = await asyncio.wait_for(exec_reply, 10)
+    assert isinstance(reply, RespError) and "watched key 'balance' changed" in reply, reply
+    assert await cluster.get("node-a", "balance") == b"20"
+
+
+async def test_watch_in_async_mode_needs_no_quorum(tcluster) -> None:
+    """Async mode applies the leader's writes at append, so there is no in-flight write
+    for EXEC's WATCH barrier to wait for: a WATCH transaction still commits while the
+    followers receive nothing (as before P9 M2a)."""
+    cluster = await tcluster()  # async
+    async with cluster.session("node-a") as s:
+        assert await s.cmd("SET", "balance", "10") == "OK"
+        for follower in ("node-b", "node-c"):
+            cluster.faults.block("node-a", follower, {"AppendEntries"})
+        assert await s.cmd("SET", "balance", "20") == "OK"
+        reply = await s.transaction([("SET", "balance", "30")], watch=("balance",))
+        for follower in ("node-b", "node-c"):
+            cluster.faults.unblock("node-a", follower, {"AppendEntries"})
+    assert reply == ["OK"], reply
+
+
+async def _until(predicate) -> None:
+    while not predicate():
+        await asyncio.sleep(0.01)
+
+
 async def test_concurrent_conflicting_transactions_exactly_one_commits(tcluster) -> None:
     cluster = await tcluster()
     reached, resume = await _pause_at(cluster, "node-a", "local_prepared")

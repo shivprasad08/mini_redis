@@ -23,6 +23,26 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE_SCRIPT = ROOT / "scripts" / "bench_node.py"
+EXIT_LINE = "bench_node: interpreter exiting"  # logged by bench_node from atexit
+LOADED_LINE = "bench_node: miniredis from"  # logged by bench_node at startup
+
+# Windows NTSTATUS exit codes a crashed Python process can end with.
+_NTSTATUS = {
+    0xC0000005: "access violation",
+    0xC00000FD: "stack overflow",
+    0xC0000409: "fail-fast / abort (STATUS_STACK_BUFFER_OVERRUN)",
+    0xC0000374: "heap corruption",
+    0xC000013A: "Ctrl-C / console closed",
+    0xC0000017: "out of memory",
+}
+
+
+def describe_exit(code: int) -> str:
+    unsigned = code & 0xFFFFFFFF
+    name = _NTSTATUS.get(unsigned)
+    return f"exit code {code}" + (f" (0x{unsigned:08X}: {name})" if name else "")
+
+
 NAMES = ("node-a", "node-b", "node-c", "node-d", "node-e")
 
 
@@ -65,6 +85,7 @@ class Cluster:
     write_mode: str = "quorum"
     fsync: str = "always"
     instrument: bool = True
+    src: str | None = None  # another tree's src/ to run (A/B runs), else the installed package
     procs: dict[str, subprocess.Popen[bytes]] = field(default_factory=dict)
     exits: dict[str, Any] = field(default_factory=dict)  # how each node ended (set by stop)
     tcp: dict[str, int] = field(default_factory=dict)
@@ -108,6 +129,8 @@ class Cluster:
         env = dict(os.environ)
         env["MINIREDIS_BENCH_INSTRUMENT"] = "1" if self.instrument else "0"
         env["PYTHONUNBUFFERED"] = "1"
+        if self.src is not None:
+            env["MINIREDIS_BENCH_SRC"] = self.src  # bench_node puts it first on sys.path
         for name in self.names:
             env["MINIREDIS_BENCH_STATS"] = str(self.stats_path(name))
             with open(self.run_dir / f"{name}.log", "wb") as log:  # the child keeps its own handle
@@ -148,6 +171,18 @@ class Cluster:
         roles = {name: await self.role(name) for name in self.names}
         raise TimeoutError(f"no leader followed by every node; ROLE: {roles}; ended: {self.dead()}")
 
+    def loaded_from(self) -> dict[str, str]:
+        """Where each node imported miniredis from (bench_node logs it at startup)."""
+        out = {}
+        for name in self.names:
+            for line in (
+                (self.run_dir / f"{name}.log").read_text(encoding="utf-8", errors="replace").splitlines()
+            ):
+                if line.startswith(LOADED_LINE):
+                    out[name] = line[len(LOADED_LINE) :].strip()
+                    break
+        return out
+
     def pids(self) -> dict[str, int]:
         """The interpreter pid each node wrote (the venv launcher on Windows has its own)."""
         out = {}
@@ -157,15 +192,33 @@ class Cluster:
                 out[name] = int(last[0]["pid"])
         return out
 
-    def dead(self) -> dict[str, int]:
-        """Nodes whose process ended on its own (exit codes)."""
-        return {name: code for name, proc in self.procs.items() if (code := proc.poll()) is not None}
+    def dead(self) -> dict[str, str]:
+        """Nodes whose process ended on its own: exit code, and whether the interpreter
+        got to its normal exit (bench_node logs a last line from ``atexit``)."""
+        return {
+            name: f"{describe_exit(code)}; {self._ending(name)}"
+            for name, proc in self.procs.items()
+            if (code := proc.poll()) is not None
+        }
+
+    def _ending(self, name: str) -> str:
+        try:
+            tail = (self.run_dir / f"{name}.log").read_bytes()[-4096:]
+        except OSError:
+            return "no log"
+        if EXIT_LINE.encode() in tail:
+            return "the interpreter exited normally"
+        if b"Fatal Python error" in tail or b"Windows fatal exception" in tail:
+            return "native crash: faulthandler traceback in the log"
+        return "no exit line: killed from outside or died without running atexit"
 
     async def stop(self) -> None:
         inner = self.pids()
         for name, proc in self.procs.items():
             code = proc.poll()
             self.exits[name] = {"died_on_its_own": code is not None, "exit_code": code}
+            if code is not None:
+                self.exits[name]["how"] = f"{describe_exit(code)}; {self._ending(name)}"
             if code is None:
                 proc.terminate()
             pid = inner.get(name)

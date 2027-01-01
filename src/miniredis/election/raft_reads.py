@@ -304,6 +304,15 @@ class RaftReads:
             raise _not_confirmed(f"{leader}: {reply.error}")
         return (int(reply.commit_term), int(reply.commit_seq))
 
+    async def wait_applied(self, index: Position, timeout_s: float) -> bool:
+        """Whether this node applied up to *index* within *timeout_s* (EXEC's WATCH
+        barrier, P9 M2a)."""
+        log, deadline = self._log, self._now() + timeout_s
+        while max(log.applied, log.ahead) < index:
+            if not await self._wait(self._applied, deadline):
+                return max(log.applied, log.ahead) >= index
+        return True
+
     async def _applied_up_to(self, index: Position, deadline: float) -> None:
         while self._log.applied < index:
             event = self._applied

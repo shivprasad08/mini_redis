@@ -32,6 +32,7 @@ Windows 15.6 ms timer tick does not quantize it), GC pauses per generation
 from __future__ import annotations
 
 import asyncio
+import atexit
 import faulthandler
 import gc
 import json
@@ -43,7 +44,8 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+# MINIREDIS_BENCH_SRC: another tree's src/ (the A side of an A/B run), else this tree's.
+sys.path.insert(0, os.environ.get("MINIREDIS_BENCH_SRC") or str(ROOT / "src"))
 
 STATS_PATH = os.environ.get("MINIREDIS_BENCH_STATS")
 INSTRUMENT = os.environ.get("MINIREDIS_BENCH_INSTRUMENT", "1") != "0"
@@ -329,10 +331,16 @@ def main() -> None:
     if STATS_PATH is None:
         raise SystemExit("MINIREDIS_BENCH_STATS is required")
     faulthandler.enable()  # a native crash prints its traceback into the node's log
+    # The last line of a normal exit: a log that ends without it means the process was
+    # killed from outside or died natively (bench_cluster reads it).
+    atexit.register(lambda: print("bench_node: interpreter exiting", file=sys.stderr, flush=True))
     if INSTRUMENT:
         _install()
     threading.Thread(target=_dump_forever, name="bench-stats", daemon=True).start()
+    import miniredis
     from miniredis.server import main as server_main
+
+    print(f"bench_node: miniredis from {Path(miniredis.__file__).parent}", file=sys.stderr, flush=True)
 
     sys.argv = ["miniredis-server", *sys.argv[1:]]
     server_main()

@@ -49,7 +49,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
-from miniredis.protocol import encode_bulk_string, encode_error, encode_integer, encode_simple_string
+from miniredis.protocol import encode_bulk_string, encode_error
 
 SESSION_OP = "SESSION"
 REQ_OP = "REQ"
@@ -110,40 +110,23 @@ def decode(value: bytes) -> dict[str, Any]:
     return fields
 
 
-def apply_write(store: Any, op: str, key: bytes, value: bytes, ttl: int, deadline_ms: int) -> bytes:
-    """Apply a wrapped write to *store* and return the reply its command gives."""
-    expires_at = deadline_ms / 1000.0 if deadline_ms > 0 else None
-    if op == "SET":
-        store.set(key, value, ttl_seconds=None if expires_at else (ttl or None), expires_at=expires_at)
-        return encode_simple_string("OK")
-    if op == "DEL":
-        return encode_integer(store.delete(key))
-    if op == "EXPIRE":
-        return encode_integer(store.expire_at(key, expires_at) if expires_at else store.expire(key, ttl))
-    raise ValueError(f"REQ entry wraps an unsupported operation {op!r}")
-
-
-def apply_entry(
-    store: Any,
-    position: tuple[int, int],
-    op: str,
-    key: bytes,
-    value: bytes,
-    run: Callable[[], bytes] | None = None,
-) -> bytes:
+def apply_entry(store: Any, position: tuple[int, int], op: str, key: bytes, value: bytes) -> bytes:
     """Apply a SESSION or REQ entry at *position* to ``store.sessions`` (and a new
-    request's write to *store*); returns the client's reply. *run* replaces the
-    generic write (the leader applies its own client's write with its command)."""
+    request's write to *store*, with the write apply every node runs); returns the
+    client's reply, the same on every node."""
+    from miniredis.replication.state_machine import apply_write
+
     fields = decode(value)
     if op == SESSION_OP:
         return store.sessions.open(client_id(position), fields["at_ms"])
+    if fields["op"] not in WRAPPABLE:
+        raise ValueError(f"REQ entry wraps an unsupported operation {fields['op']!r}")
 
-    def generic() -> bytes:
-        return apply_write(
-            store, fields["op"], fields["key"], fields["value"], fields["ttl"], fields["deadline_ms"]
-        )
+    def write() -> bytes:
+        f = fields
+        return apply_write(store, f["op"], f["key"], f["value"], f["ttl"], f["deadline_ms"]).reply
 
-    return store.sessions.apply(key.decode(), fields, run or generic)
+    return store.sessions.apply(key.decode(), fields, write)
 
 
 @dataclass

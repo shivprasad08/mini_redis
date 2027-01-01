@@ -15,9 +15,9 @@ from miniredis.protocol import (
     encode_bulk_string,
     encode_error,
     encode_integer,
-    encode_simple_string,
 )
-from miniredis.write_path import Applied, WriteIntent, WriteRejected
+from miniredis.replication.state_machine import stale_token
+from miniredis.write_path import WriteIntent
 
 if TYPE_CHECKING:
     from miniredis.dispatcher import Dispatcher
@@ -67,16 +67,7 @@ async def set_(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) ->
         )
         return WriteIntent("SET", key, value, ttl or 0, expiry_deadline_ms)
 
-    def apply(intent: WriteIntent) -> Applied:
-        d.store.set(
-            key,
-            value,
-            ttl_seconds=ttl,
-            expires_at=(intent.expiry_deadline_ms / 1000.0 if intent.expiry_deadline_ms else None),
-        )
-        return Applied(encode_simple_string("OK"))
-
-    return await d.write_path.commit(plan, apply)
+    return await d.write_path.commit(plan)  # applied by replication/state_machine.py
 
 
 @command("DEL", arity=2, flags={"write"})
@@ -90,15 +81,11 @@ async def del_(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) ->
         refusal = d.write_path.refusal() or d.locked(key)
         if refusal is not None:
             return refusal
-        if not d.store.exists(key):
-            return encode_integer(0)  # nothing to replicate, log or record
-        return WriteIntent("DEL", key)
+        if not d.write_path.decides_at_apply() and not d.store.exists(key):
+            return encode_integer(0)  # lab modes: nothing to replicate, log or record
+        return WriteIntent("DEL", key)  # Raft: apply answers, ":0" for a missing key
 
-    def apply(intent: WriteIntent) -> Applied:
-        count = d.store.delete(key)
-        return Applied(encode_integer(count), changed=bool(count))
-
-    return await d.write_path.commit(plan, apply)
+    return await d.write_path.commit(plan)
 
 
 @command("EXPIRE", arity=3, flags={"write"})
@@ -119,17 +106,12 @@ async def expire(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) 
         refusal = d.write_path.refusal() or d.locked(key)
         if refusal is not None:
             return refusal
-        if not d.store.exists(key):
-            return encode_integer(0)  # nothing to replicate, log or record
+        if not d.write_path.decides_at_apply() and not d.store.exists(key):
+            return encode_integer(0)  # lab modes: nothing to replicate, log or record
         expiry_deadline_ms = int(d.clock() * 1000) + (seconds * 1000) if d.clock is not None else 0
         return WriteIntent("EXPIRE", key, b"", seconds, expiry_deadline_ms)
 
-    def apply(intent: WriteIntent) -> Applied:
-        deadline_ms = intent.expiry_deadline_ms
-        result = d.store.expire_at(key, deadline_ms / 1000.0) if deadline_ms else d.store.expire(key, seconds)
-        return Applied(encode_integer(result), changed=bool(result))
-
-    return await d.write_path.commit(plan, apply)
+    return await d.write_path.commit(plan)
 
 
 @command("EXISTS", arity=2, flags={"readonly"})
@@ -168,7 +150,7 @@ async def fenced_set(d: Dispatcher, command: Command, writer: asyncio.StreamWrit
         except ValueError:
             return encode_error("ERR value is not an integer or out of range")
 
-    from miniredis.mutex.protocol import FencingToken, FencingWatermarkError
+    from miniredis.mutex.protocol import FencingToken
 
     try:
         token = FencingToken.from_str(token_str)
@@ -186,15 +168,15 @@ async def fenced_set(d: Dispatcher, command: Command, writer: asyncio.StreamWrit
         if locked is not None:
             return locked
 
-        # Validate against existing watermark before applying mutation
-        current_wm = d.store.get_watermark(key)
+        # Lab modes refuse a stale token here; under Raft the watermark is checked when the
+        # entry applies, in log order on every replica (replication/state_machine.py), and
+        # the refusal (same text) is the entry's result.
+        current_wm = None if d.write_path.decides_at_apply() else d.store.get_watermark(key)
         if current_wm is not None:
             try:
                 current_parsed = FencingToken.from_str(current_wm)
                 if token <= current_parsed:
-                    return encode_error(
-                        f"ERR stale fencing token {token} (current high-water mark is {current_parsed})"
-                    )
+                    return stale_token(token, current_parsed)
             except ValueError:  # stored watermarks are FencingTokens; from_str(text) fails only in int()
                 pass
 
@@ -203,22 +185,7 @@ async def fenced_set(d: Dispatcher, command: Command, writer: asyncio.StreamWrit
             expiry_deadline_ms = int((d.clock() + ttl) * 1000)
         return WriteIntent("SET", key, value, ttl or 0, expiry_deadline_ms, str(token))
 
-    def apply(intent: WriteIntent) -> Applied:
-        try:
-            d.store.fenced_set(
-                key,
-                value,
-                token,
-                ttl_seconds=ttl,
-                expires_at=(intent.expiry_deadline_ms / 1000.0 if intent.expiry_deadline_ms else None),
-            )
-        except FencingWatermarkError as exc:
-            # Logged and replicated: replay and replicas reach the same refusal.
-            raise WriteRejected(encode_error(f"ERR {exc}")) from None
-        return Applied(encode_simple_string("OK"))
-
     return await d.write_path.commit(
         plan,
-        apply,
         quorum_failed=lambda: encode_error(f"READONLY quorum write failed: {d.write_gate.reason}"),
     )

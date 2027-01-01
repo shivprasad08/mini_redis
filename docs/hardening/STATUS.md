@@ -17,7 +17,7 @@ Last updated: 2026-12-31, on `feat/p7-snapshots` (from `main` at 32e28db).
 | P6 | Linearizable reads (leader lease, ReadIndex, follower reads, opt-in stale reads), leader redirects and the README startup commands (d), client sessions with exactly-once writes (absorbs P11) | Done (PR #34, merged 2026-12-30) |
 | P7 | Raft snapshots and log compaction (§7): segmented ledger, snapshots of all replicated state written off the loop, log cut behind the previous snapshot, restart from snapshot + log, InstallSnapshot replacing SyncSnapshot / Merkle re-sync / checkpoints on Raft nodes. Item (k) markers stay open; (q) is a separate PR | In progress (`feat/p7-snapshots`): milestones 1 and 2 committed; M2 stress 90/90 linearizable, containers 3.11/3.12/3.13 pass |
 | P8 | Not defined yet | — |
-| P9 | Throughput: the commit lock held across the quorum round trip (f); GC pauses on the event loop (s) | In progress (`feat/p9-throughput` from `main` at a7a5a66): milestone 1 done, report in [p9_baseline.md](p9_baseline.md); awaiting review before M2 |
+| P9 | Throughput: the commit lock held across the quorum round trip (f); GC pauses on the event loop (s) | In progress (`feat/p9-throughput` from `main` at a7a5a66): M1 done ([p9_baseline.md](p9_baseline.md)); M2 staged a-f ([p9_m2.md](p9_m2.md)): M2a (checks at apply) done, awaiting review before M2b |
 | P10 | Not defined yet | — |
 | P11 | Client request IDs with server-side deduplication (Raft §8): a write carries a client id and sequence number, the state machine answers a repeat with the first result, so a client can safely retry an outcome-unknown write (today it must not) | Merged into P6 (milestone C, approved 2026-12-30) |
 | P12 | Limits and hardening: parser limits (c, n, o), RA gather (g), FENCED_SET quorum reason (i), fsync off the event loop (k) | Planned |
@@ -50,6 +50,7 @@ From [docs/chaos/baseline_report.md](../chaos/baseline_report.md), section 3:
 | (q) | Snapshot marker from a member that joined during the snapshot | P7 |
 | (r) | Ring rejoin race: a restarted old primary ends one epoch above the failover epoch (lab-only, low) | Not planned unless Ring leaves lab mode |
 | (s) | Full (gen-2) GC pauses of 70–590 ms measured on the event loop with 1M keys (P7 pause benchmark), about half the production lease at worst. Candidate remedies: `gc.freeze()` after startup, tuned GC thresholds | P9 (recorded 2026-12-30) |
+| (t) | Expiry is decided by each node's own clock when it applies an entry (`Store._is_expired`), so a DEL or EXPIRE of a key at the moment it expires can answer differently on different replicas, and an EXPIRE can leave the key alive on one replica and gone on another. Found by the P9 apply simulator (`raft_apply_sim`, `expiry=True`; strict xfail in `tests/test_raft_apply_sim.py`). Remedy: entries carry the leader's time and apply evaluates expiry against it, or only the leader expires keys (replicated DEL entries) | Not scheduled (recorded 2027-01-01) |
 
 Fixed: (l) post-session hang (PR #14, follow-ups in PR #21).
 
@@ -649,6 +650,23 @@ Flaky tests and their status: [docs/chaos/flaky_tests.md](../chaos/flaky_tests.m
   py-spy only (`--native` pauses the target: ~23 instead of ~210 writes/s).
   `--fsync batch` still fsyncs before the ack (it only waits a 2 ms window); `interval`
   is the policy that can lose acknowledged writes.
+- M2 plan (approved 2027-01-01), one commit per stage, each measured: M2a checks into
+  deterministic apply (commit lock kept); M2b narrow the commit lock + leader batching +
+  commit index on the next message (coalescing delay of a few ms when the leader goes
+  idle, never waiting for the heartbeat); M2c commit records ride along with the next
+  fsync (four safety checks + simulator mutation); M2d AppendEntries pipelining; M2e
+  follower-side ReadIndex batching (the in-flight rule above, with its mutation); M2f
+  `gc.freeze()` after startup and snapshot load, measured with 1M keys.
+- M2 measuring rule: compare by **ceiling**, 3 repeats, interleaved A/B/A/B runs (so slow
+  SSD phases hit both sides), report the spread (`bench_throughput.py ab`).
+- 2PC key locks (decided 2027-01-01): they stay a leader admission check at plan time
+  (today's semantics). They cannot be a deterministic apply check: PREPARE locks keys when
+  its RPC reaches each node, not at a log position. Fencing, DEL/EXPIRE of a missing key
+  and the session table are decided at apply; WATCH is re-checked after a log barrier.
+- Before M2 (asked 2027-01-01): faulthandler in the server entry point too; a benchmark
+  node's log ends with an exit line on a normal interpreter exit, and the harness reports
+  a dead node's decoded exit code and whether its log shows a native crash or no exit line
+  (killed from outside). Fail-stop logs at error level and halts without exiting.
 
 ## Ledger fsync off the event loop: behaviour
 

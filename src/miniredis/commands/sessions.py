@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from miniredis import sessions
 from miniredis.commands.registry import command, lookup
 from miniredis.protocol import Command, encode_error
-from miniredis.write_path import Applied, WriteIntent
+from miniredis.write_path import WriteIntent
 
 if TYPE_CHECKING:
     from miniredis.dispatcher import Dispatcher
@@ -35,10 +35,7 @@ async def session(d: Dispatcher, command: Command, writer: asyncio.StreamWriter)
             return refusal
         return WriteIntent(sessions.SESSION_OP, b"", sessions.session_value(d.write_path.now_ms()))
 
-    def apply(intent: WriteIntent) -> Applied:  # never called: the session table replies
-        raise AssertionError("a SESSION entry is applied by the session table")
-
-    return await d.write_path.commit(plan, apply)
+    return await d.write_path.commit(plan)  # the session table's reply, at apply
 
 
 @command("REQ", arity=-5, flags={"write"})

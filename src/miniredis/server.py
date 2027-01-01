@@ -30,6 +30,7 @@ Connection lifecycle
 from __future__ import annotations
 
 import asyncio
+import faulthandler
 import logging
 import sys
 from collections.abc import Awaitable, Callable
@@ -231,6 +232,9 @@ async def run_server(
 
 def main() -> None:
     """Start the mini-redis server and block until Ctrl+C."""
+    # A native crash (gRPC's C core, a segfault, a Windows access violation) prints every
+    # thread's Python traceback to stderr instead of ending the process silently.
+    faulthandler.enable()
     # CLI flag > MINIREDIS_<FIELD> environment variable > --config TOML > default.
     try:
         config = load_config()

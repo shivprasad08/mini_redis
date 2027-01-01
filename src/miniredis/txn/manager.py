@@ -106,6 +106,13 @@ class TxnManager:
         """Dispatcher hook that applies a COMMIT as one TXN replication entry."""
         self._coordinator.apply_commit = apply_commit
 
+    def set_log_barrier(
+        self, unapplied_end: Callable[[], Any], wait_applied: Callable[[Any, float], Awaitable[bool]]
+    ) -> None:
+        """Raft: EXEC re-checks WATCH once the log's entries up to PREPARE are applied."""
+        self._coordinator.log_last = unapplied_end
+        self._coordinator.wait_applied = wait_applied
+
     # ── settings and test access ─────────────────────────────────────
 
     @property

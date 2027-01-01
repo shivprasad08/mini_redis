@@ -212,7 +212,8 @@ class Store:
             current_parsed = FencingToken.from_str(current)
             if parsed_token <= current_parsed:
                 raise FencingWatermarkError(
-                    f"stale fencing token {parsed_token}: current high-water mark is {current_parsed}"
+                    # The reply's wording (P9: the refusal now comes from apply, not the plan).
+                    f"stale fencing token {parsed_token} (current high-water mark is {current_parsed})"
                 )
         self._fencing_watermarks[key] = parsed_token
         return parsed_token

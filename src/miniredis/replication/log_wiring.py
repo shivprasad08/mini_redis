@@ -51,6 +51,7 @@ def attach_node_log(node: Any) -> None:
     )
     election.reads = reads
     node.dispatcher.set_reads(reads)  # P6: linearizable GET and EXISTS
+    node.txn.set_log_barrier(log.unapplied_end, reads.wait_applied)  # P9 M2a: EXEC's WATCH barrier
     node.compactor = election.compactor = _compactor(node, log)
     node.replica_servicer.attach_installer(
         Installer(

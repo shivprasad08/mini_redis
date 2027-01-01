@@ -118,11 +118,11 @@ class LogReplicator(SnapshotSender, Replicator):
             self._on_ready()
 
     def propose(
-        self, write: Write, apply: Callable[[Entry], Any], speculative: bool = False
+        self, write: Write, apply: Callable[[Entry], Any] | None = None, speculative: bool = False
     ) -> tuple[Entry, asyncio.Future[Any], Any]:
         """Append the leader's next entry (raises LedgerWriteError) and send it; the
-        future gets *apply*'s result once the entry is committed and applied (with
-        *speculative*, at once). Also returns the entry's ledger record (None without
+        future gets the entry's result once it is committed and applied (with
+        *speculative*, at once), after *apply* (a hook) ran. Also returns the entry's ledger record (None without
         a ledger). Raises NotLeading, appending nothing, once the replicator is closed:
         the check and the append are one synchronous step."""
         if self._closed:

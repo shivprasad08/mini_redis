@@ -107,6 +107,7 @@ class Dispatcher:
         self._store = store
         self._pubsub = pubsub
         self._write_path = WritePath(replicator, writes_enabled, write_gate, progress)
+        self._write_path.store = store
         if clock is not None:
             self._write_path.wall_clock = clock  # client session entries' at_ms (P6)
         self._clock = clock

@@ -7,10 +7,12 @@
   ``truncate`` record; applying writes a ``commit`` record;
 * the state machine: committed entries are applied in order to the store, the
   progress tracker (its position is the last applied entry, whatever the current
-  term) and the transaction table. A leader applies its own client writes with the
-  command's ``apply`` (its reply is the client's), every other entry generically, as
-  replay does. A TXN entry is applied once per transaction: a re-proposed one (2PC
-  recovery after an unknown outcome) is skipped;
+  term) and the transaction table. Every entry is applied by the same code on every
+  node (``_apply``, with ``state_machine.apply_write`` for single-key writes): the
+  leader's client gets the result its own copy produced, which is the result every
+  replica and a replay produce (P9 M2a; ``on_result`` observes them). A TXN entry is
+  applied once per transaction: a re-proposed one (2PC recovery after an unknown
+  outcome) is skipped;
 * async mode (option A): the leader applies its own writes when it appends them
   (``speculative``), ahead of the commit; they are skipped when they commit. If such
   an entry is later truncated (the leader was deposed), the store holds a write the
@@ -44,8 +46,8 @@ from typing import Any
 from miniredis import sessions
 from miniredis.ledger import LedgerRecord, unb64
 from miniredis.ledger_log import NOOP
-from miniredis.mutex.protocol import FencingWatermarkError
 from miniredis.replication.raft_log import ORIGIN, Accepted, Entry, LogSafetyError, Position, RaftLog
+from miniredis.replication.state_machine import WriteRejected, apply_write
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +90,10 @@ class NodeLog:
         self.node_id = node_id
         self.txn_manager: Any = None
         self.on_applied: Callable[[Entry], None] | None = None  # e.g. snapshot channel recording
-        self._own: dict[Position, tuple[ApplyFn, asyncio.Future[Any]]] = {}  # leader: client writes
+        # The leader's own entries: an optional hook run after the entry applied, and the
+        # future that gets the entry's result (the client's reply).
+        self._own: dict[Position, tuple[ApplyFn | None, asyncio.Future[Any]]] = {}
+        self.on_result: Callable[[Entry, Any], None] | None = None  # every entry's result (tests)
         self.ahead: Position = ORIGIN  # async leader: applied at append up to here, maybe uncommitted
         # P7: while set, an async leader applies new writes at commit, so its applied state
         # catches up with the commit and a snapshot can capture committed state only
@@ -122,6 +127,12 @@ class NodeLog:
     def applied(self) -> Position:
         return self.log.applied
 
+    def unapplied_end(self) -> Position | None:
+        """The last entry if this node has not applied it yet (an async leader's entries
+        applied at append count as applied), else None."""
+        last = self.log.last()
+        return last if last > max(self.applied, self.ahead) else None
+
     def load(self, position: Position, uncommitted: Iterable[LedgerRecord]) -> None:
         """After replay: entries up to *position* are applied; the rest wait for a leader."""
         self.log = RaftLog(base=position, entries=[entry_from_record(r.payload) for r in uncommitted])
@@ -132,20 +143,21 @@ class NodeLog:
         self, term: int, write: Write, apply: ApplyFn | None = None, speculative: bool = False
     ) -> tuple[Entry, LedgerRecord | None, asyncio.Future[Any]]:
         """Append the leader's next entry (raises LedgerWriteError, leaving the log as it
-        was). The future gets *apply*'s result once the entry is committed and applied;
-        *speculative* (async mode) applies it now if every earlier entry is applied."""
+        was). The future gets the entry's result (or its exception, e.g. WriteRejected)
+        once the entry is committed and applied; *apply*, if given, runs after that with
+        the entry. *speculative* (async mode) applies it now if every earlier entry is
+        applied."""
         entry = Entry(*self.log.next_position(term), write)
         record = self._persist(entry)
         self.log.append(entry)
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-        if apply is not None:
-            self._own[entry.position] = (apply, future)
-            early = speculative and not self.hold_speculative
-            if early and self.log.before(entry.position) <= max(self.applied, self.ahead):
-                self.ahead = entry.position
-                self._apply_own(entry)
-                if self.on_applied_entries is not None:
-                    self.on_applied_entries(1)
+        self._own[entry.position] = (apply, future)
+        early = speculative and not self.hold_speculative
+        if early and self.log.before(entry.position) <= max(self.applied, self.ahead):
+            self.ahead = entry.position
+            self._apply_own(entry)
+            if self.on_applied_entries is not None:
+                self.on_applied_entries(1)
         return entry, record, future
 
     def release_hold(self) -> int:
@@ -258,7 +270,12 @@ class NodeLog:
             if entry.position in self._own:
                 self._apply_own(entry)
             else:
-                self._apply(entry)
+                try:
+                    self._apply(entry)
+                except WriteRejected as exc:  # the leader's client got this same refusal
+                    logger.info(
+                        "Entry %s refused: %s", entry.position, exc.reply.decode(errors="replace").strip()
+                    )
         if applied:
             if self.ledger is not None and self.ledger.failed is None:
                 self.ledger.append_commit(self.log.commit)
@@ -281,25 +298,17 @@ class NodeLog:
             self._heard = None
 
     def _apply_own(self, entry: Entry) -> None:
-        """Apply the leader's own write with its command's apply; the result (or the
-        exception, e.g. WriteRejected: the client's reply) goes to its future."""
+        """Apply the leader's own entry like any other; its result (or exception, e.g.
+        WriteRejected: the client's reply) goes to its future, after the entry's hook."""
         fn, future = self._own.pop(entry.position)
         outcome: Any = None
         error: Exception | None = None
-        if self._txn_applied(entry):
-            self._record(entry)  # a re-proposed transaction: applied once already
-        else:
-            try:
-                if entry.data.op in SESSION_OPS:  # the table decides; fn applies a new request
-                    write: Write = entry.data
-                    outcome = sessions.apply_entry(
-                        self.store, entry.position, write.op, write.key, write.value, lambda: fn(entry)
-                    )
-                else:
-                    outcome = fn(entry)
-            except Exception as exc:
-                error = exc
-            self._record(entry)
+        try:
+            outcome = self._apply(entry)
+            if fn is not None:
+                fn(entry)
+        except Exception as exc:
+            error = exc
         if not future.done():
             if error is not None:
                 future.set_exception(error)
@@ -313,41 +322,45 @@ class NodeLog:
         txn = self.txn_manager.get(write.key.decode())
         return txn is not None and txn.applied
 
-    def _apply(self, entry: Entry) -> None:
-        """Apply an entry generically (a follower, replay, a previous leader's entry)."""
+    def _apply(self, entry: Entry) -> Any:
+        """Apply *entry* (every node, every entry: the leader's own, a follower's, a
+        previous leader's) and return its result: the reply for a single-key write or a
+        session entry, the per-op results of a TXN, None for a NOOP. A refused write
+        raises WriteRejected, after the entry is recorded as applied."""
+        try:
+            result = self._result(entry)
+        except WriteRejected as exc:
+            self._record(entry)
+            if self.on_result is not None:
+                self.on_result(entry, exc.reply)
+            raise
+        self._record(entry)
+        if self.on_result is not None:
+            self.on_result(entry, result)
+        return result
+
+    def _result(self, entry: Entry) -> Any:
         write: Write = entry.data
-        store = self.store
-        expires_at = write.expiry_deadline_ms / 1000.0 if write.expiry_deadline_ms > 0 else None
-        if write.op == "SET":
-            ttl = write.ttl_seconds if write.ttl_seconds > 0 else None
-            if write.fencing_token:
-                try:
-                    store.fenced_set(
-                        write.key, write.value, write.fencing_token, ttl_seconds=ttl, expires_at=expires_at
-                    )
-                except (FencingWatermarkError, ValueError) as exc:
-                    logger.warning("Entry %s refused by the fencing watermark: %s", entry.position, exc)
-            else:
-                store.set(write.key, write.value, ttl_seconds=ttl, expires_at=expires_at)
-        elif write.op == "DEL":
-            store.delete(write.key)
-        elif write.op == "EXPIRE":
-            if expires_at is not None:
-                store.expire_at(write.key, expires_at)
-            else:
-                store.expire(write.key, write.ttl_seconds)
-        elif write.op == "TXN" and not self._txn_applied(entry):
+        if write.op in ("SET", "DEL", "EXPIRE"):
+            w = write
+            return apply_write(
+                self.store, w.op, w.key, w.value, w.ttl_seconds, w.expiry_deadline_ms, w.fencing_token
+            ).reply
+        if write.op == "TXN":
+            if self._txn_applied(entry):
+                return None  # a re-proposed transaction: applied once already
             from miniredis.txn.ops import decode_ops
 
             ops = decode_ops(write.value)
-            store.apply_ops(ops)
+            results = self.store.apply_ops(ops)
             if self.txn_manager is not None:
                 self.txn_manager.on_applied(write.key.decode(), ops)
-        elif write.op in SESSION_OPS:
-            sessions.apply_entry(store, entry.position, write.op, write.key, write.value)
-        elif write.op not in (NOOP, "TXN"):
+            return results
+        if write.op in SESSION_OPS:
+            return sessions.apply_entry(self.store, entry.position, write.op, write.key, write.value)
+        if write.op != NOOP:
             logger.error("Entry %s has an unknown operation %r; skipped", entry.position, write.op)
-        self._record(entry)
+        return None
 
     def _record(self, entry: Entry) -> None:
         write: Write = entry.data

@@ -305,10 +305,18 @@ async def measured_step(
     return step
 
 
-async def with_cluster(cfg: Config, run_dir: Path, instrument: bool = True) -> tuple[bc.Cluster, str]:
-    cluster = bc.Cluster(cfg.nodes, run_dir, write_mode=cfg.mode, fsync=cfg.fsync, instrument=instrument)
+async def with_cluster(
+    cfg: Config, run_dir: Path, instrument: bool = True, src: str | None = None
+) -> tuple[bc.Cluster, str]:
+    cluster = bc.Cluster(
+        cfg.nodes, run_dir, write_mode=cfg.mode, fsync=cfg.fsync, instrument=instrument, src=src
+    )
     try:
         leader = await cluster.start()
+        if src is not None:
+            wrong = {n: p for n, p in cluster.loaded_from().items() if not Path(p).is_relative_to(Path(src))}
+            if wrong:
+                raise RuntimeError(f"nodes did not load miniredis from {src}: {wrong}")
         await preload(cluster, leader, cfg.value_size)
     except BaseException:
         await cluster.stop()
@@ -317,16 +325,23 @@ async def with_cluster(cfg: Config, run_dir: Path, instrument: bool = True) -> t
 
 
 async def sweep(
-    cfg: Config, timing: Timing, run_dir: Path, start_rate: float | None = None
+    cfg: Config,
+    timing: Timing,
+    run_dir: Path,
+    start_rate: float | None = None,
+    src: str | None = None,
+    fixed_steps: int | None = None,
 ) -> dict[str, Any]:
-    print(f"sweep: {cfg.label()}", flush=True)
+    """Raise the offered rate until the stop rule (or exactly *fixed_steps* steps: A/B runs,
+    so both sides see the same rates)."""
+    print(f"sweep: {cfg.label()}" + (f" (src {src})" if src else ""), flush=True)
     background = await wait_quiet(timing)
-    cluster, leader = await with_cluster(cfg, run_dir)
+    cluster, leader = await with_cluster(cfg, run_dir, src=src)
     steps: list[dict[str, Any]] = []
     started = time.time()
     try:
         rate = start_rate or cfg.start_rate()
-        while len(steps) < timing.max_steps:
+        while len(steps) < (fixed_steps or timing.max_steps):
             step = await measured_step(cluster, cfg, timing, rate, f"r{rate:.0f}", background)
             steps.append(step)
             ls = step["leader_stats"] or {}
@@ -336,7 +351,7 @@ async def sweep(
                 f"  leader cpu {ls.get('cpu_percent')}%  bg {step['machine']['background_cores']}",
                 flush=True,
             )
-            if stats.should_stop([as_step(s) for s in steps]):
+            if fixed_steps is None and stats.should_stop([as_step(s) for s in steps]):
                 break
             rate = round(rate * timing.factor, 1)
     except (TimeoutError, RuntimeError) as exc:
@@ -356,6 +371,94 @@ async def sweep(
         "steps": steps,
         "saturation": stats.saturation_point([as_step(s) for s in steps]),
     }
+
+
+async def ab(
+    cfg: Config,
+    timing: Timing,
+    run_dir: Path,
+    sides: dict[str, str],
+    repeats: int,
+    start_rate: float | None,
+    steps: int = 5,
+) -> dict[str, Any]:
+    """The M2 measuring rule: the same sweep on two source trees, interleaved A, B, A, B...
+    (fresh clusters), compared by ceiling (the highest achieved rate), with the spread.
+    Every run offers the same *steps* rates (no stop rule: where a sweep stops would
+    decide its ceiling). A run whose cluster fails to start is retried once."""
+    runs: list[dict[str, Any]] = []
+    for i in range(repeats):
+        for side, src in sides.items():
+            print(f"ab {i + 1}/{repeats}: side {side}", flush=True)
+            try:
+                result = await sweep(
+                    cfg, timing, run_dir / f"{side}{i}", start_rate, src=src, fixed_steps=steps
+                )
+            except (TimeoutError, RuntimeError) as exc:
+                print(f"  failed ({exc}); retrying once", flush=True)
+                result = await sweep(
+                    cfg, timing, run_dir / f"{side}{i}r", start_rate, src=src, fixed_steps=steps
+                )
+            runs.append({"side": side, "round": i, "src": src, **_ceiling(result)})
+    summary = {}
+    for side in sides:
+        summary[side] = {
+            key: _spread(sorted(r[key] for r in runs if r["side"] == side))
+            for key in ("ceiling", "write_ceiling")
+        }
+    return {
+        "config": asdict(cfg),
+        "label": cfg.label() + " A/B",
+        "sides": sides,
+        "runs": runs,
+        "summary": summary,
+    }
+
+
+def _spread(values: list[float]) -> dict[str, Any]:
+    median = values[len(values) // 2]
+    spread = round(100.0 * (values[-1] - values[0]) / median, 1) if median else None
+    return {"values": values, "median": median, "spread_percent": spread}
+
+
+def _ceiling(result: dict[str, Any]) -> dict[str, Any]:
+    """A sweep's ceiling (and its write ceiling) and what the step that reached it cost."""
+    top = max(result["steps"], key=lambda s: s["achieved_per_s"])
+    ls = top["leader_stats"] or {}
+    return {
+        "ceiling": top["achieved_per_s"],
+        "write_ceiling": max(s.get("achieved_writes_per_s", 0.0) for s in result["steps"]),
+        "at_offered": top["offered_per_s"],
+        "p99_ms": top["latency_ms"]["p99"],
+        "leader_cpu_percent": ls.get("cpu_percent"),
+        "per_write": ls.get("per_write"),
+        "entries_per_append_entries": ls.get("entries_per_append_entries"),
+        "background_cores": top["machine"]["background_cores"],
+        "node_exits": result["node_exits"],
+    }
+
+
+def ab_markdown(doc: dict[str, Any]) -> str:
+    lines = [f"# {doc['label']}", ""]
+    lines += ["| Side | Source | Measure | Values (/s) | Median | Spread |", "|---|---|---|---|---|---|"]
+    for side, s in doc["summary"].items():
+        for key in ("ceiling", "write_ceiling"):
+            v = s[key]
+            values = ", ".join(f"{c:g}" for c in v["values"])
+            lines.append(
+                f"| {side} | `{doc['sides'][side]}` | {key} | {values} | {v['median']:g} | {v['spread_percent']}% |"
+            )
+    lines += [
+        "",
+        "| Run | Side | Ceiling | Write ceiling | p99 ms | Leader CPU % | Entries/AE | Background cores |",
+    ]
+    lines += ["|---|---|---|---|---|---|---|---|"]
+    for i, r in enumerate(doc["runs"]):
+        lines.append(
+            f"| {i + 1} | {r['side']} | {r['ceiling']:g} | {r['write_ceiling']:g} | {r['p99_ms']} | "
+            f"{r['leader_cpu_percent']} | {r['entries_per_append_entries']} | {r['background_cores']} |"
+        )
+    return "\n".join(lines) + "\n"
 
 
 async def closed(cfg: Config, timing: Timing, run_dir: Path, clients: list[int]) -> dict[str, Any]:
@@ -662,7 +765,7 @@ def _config(args: argparse.Namespace) -> Config:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("sweep", "closed", "overhead", "profile", "matrix"):
+    for name in ("sweep", "closed", "overhead", "profile", "matrix", "ab"):
         p = sub.add_parser(name)
         p.add_argument("--workload", choices=("writes", "mixed"), default="writes")
         p.add_argument("--sessions", action="store_true")
@@ -683,6 +786,10 @@ def main() -> int:
         p.add_argument("--name", default=None)
         p.add_argument("--native", action="store_true", help="py-spy --native (blocking: slows the target)")
         p.add_argument("--no-wrapper-rounds", action="store_true", help="overhead: py-spy on/off only")
+        p.add_argument("--a-src", help="ab: side A's src/ directory (e.g. a git worktree of the base)")
+        p.add_argument("--b-src", default=str(bc.ROOT / "src"), help="ab: side B's src/ (default: this tree)")
+        p.add_argument("--repeats", type=int, default=3, help="ab: rounds of A then B")
+        p.add_argument("--steps", type=int, default=5, help="ab: offered rates per run (no stop rule)")
     rep = sub.add_parser("report")
     rep.add_argument("path", type=Path)
     args = parser.parse_args()
@@ -701,6 +808,19 @@ def main() -> int:
     run_dir = OUT_DIR / name
     if args.cmd == "matrix":
         asyncio.run(matrix(timing, path))
+        return 0
+    if args.cmd == "ab":
+        if not args.a_src:
+            parser.error("ab needs --a-src")
+        sides = {"A": str(Path(args.a_src).resolve()), "B": str(Path(args.b_src).resolve())}
+        doc = {
+            "environment": bc.environment(),
+            **asyncio.run(ab(cfg, timing, run_dir, sides, args.repeats, args.start_rate, args.steps)),
+        }
+        path.with_suffix(".md").write_text(ab_markdown(doc), encoding="utf-8")
+        path.write_text(json.dumps(doc, indent=1), encoding="utf-8")
+        print(ab_markdown(doc))
+        print(f"saved {path}")
         return 0
     if args.cmd == "sweep":
         doc: dict[str, Any] = {

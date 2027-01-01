@@ -65,6 +65,7 @@ def summarize_requests(
     seconds = end - start
     scheduled = [r for r in records if start <= r[0] < end]
     completed_ok = sum(1 for r in records if r[5] and start <= r[1] < end)
+    writes_ok = sum(1 for r in records if r[5] and r[4] and start <= r[1] < end)
     latencies = [r[2] for r in scheduled]
     service = [r[3] for r in scheduled]
     writes = [r[2] for r in scheduled if r[4]]
@@ -74,6 +75,7 @@ def summarize_requests(
     return {
         "offered_in_window": offered_n,
         "achieved_per_s": round(completed_ok / seconds, 2) if seconds > 0 else 0.0,
+        "achieved_writes_per_s": round(writes_ok / seconds, 2) if seconds > 0 else 0.0,
         "latency_ms": distribution(latencies),
         "service_ms": distribution(service),
         "write_latency_ms": distribution(writes),

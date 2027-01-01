@@ -15,7 +15,7 @@ from typing import Any
 
 from miniredis.ledger import LedgerRecord, unb64
 from miniredis.ledger_log import LOG_VERSION, NOOP
-from miniredis.mutex.protocol import FencingWatermarkError
+from miniredis.replication.state_machine import WriteRejected, apply_write
 from miniredis.sessions import REQ_OP, SESSION_OP
 from miniredis.sessions import apply_entry as apply_session_entry
 
@@ -135,26 +135,15 @@ def apply_entry(p: dict[str, Any], store: Any, progress: Any = None) -> None:
 
     key, value = unb64(p["key"]), unb64(p["value"])
     deadline_ms, ttl = int(p["deadline_ms"]), int(p["ttl"])
-    expires_at = deadline_ms / 1000.0 if deadline_ms > 0 else None
-    if p["op"] == "SET":
-        if p["token"]:
-            try:
-                store.fenced_set(key, value, p["token"], expires_at=expires_at)
-            except (FencingWatermarkError, ValueError):
-                pass  # the original write was refused the same way
-        else:
-            store.set(key, value, ttl_seconds=None if expires_at else (ttl or None), expires_at=expires_at)
-    elif p["op"] == "DEL":
-        store.delete(key)
+    if p["op"] in ("SET", "DEL", "EXPIRE"):  # the apply every node runs (P9 M2a)
+        try:
+            apply_write(store, p["op"], key, value, ttl, deadline_ms, p["token"])
+        except WriteRejected:
+            pass  # the original write was refused the same way
     elif p["op"] == "TXN":
         from miniredis.txn.ops import decode_ops
 
         store.apply_ops(decode_ops(value))
-    elif p["op"] == "EXPIRE":
-        if expires_at is not None:
-            store.expire_at(key, expires_at)
-        else:
-            store.expire(key, ttl)
     elif p["op"] in (SESSION_OP, REQ_OP):
         apply_session_entry(store, (epoch, seq), p["op"], key, value)
     elif p["op"] != NOOP:
