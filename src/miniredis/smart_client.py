@@ -6,7 +6,10 @@ election epoch, known primary, replication progress) and routes to the node
 that reports ``role=primary`` and ``accepts_writes`` with the highest epoch.
 The result is cached until a request fails, then rediscovered.
 
-Retry rules (``max_attempts`` total tries, exponential backoff):
+Retry rules (``max_attempts`` total tries; before the n-th retry the client waits a
+random 50-100% of ``min(backoff * 2**(n-1), 2 s)``: exponential, bounded, with jitter so
+clients refused together do not retry together; only a ``-LEADER`` redirect is
+followed at once):
 
 * **Reads** (GET/EXISTS) are idempotent: any connection failure or
   not-primary reply triggers rediscovery and a retry.
@@ -33,6 +36,8 @@ Retry rules (``max_attempts`` total tries, exponential backoff):
   uses for that node id if it knows one (ROLE ``node_id``; the redirect carries the
   cluster-internal address), else at the one given. ``-TRYAGAIN ...`` (no leader yet,
   leader not ready, read not confirmed: nothing applied or read) retries after the backoff.
+  ``-TRYAGAIN server busy, too many writes in flight`` (admission control, P9: nothing
+  applied) retries the same leader after the backoff, without rediscovery.
   A transaction answered ``-LEADER`` (EXEC refused before any 2PC round) is replayed
   whole on the leader, WATCH included: the pipelined block re-takes its WATCH there, so
   it is the same as sending the block to the leader first.
@@ -49,11 +54,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 from collections.abc import Sequence
 from typing import Any
 
 from miniredis.protocol import CommandParser, ErrorReply, encode_array, encode_bulk_string
-from miniredis.redirect import parse_leader
+from miniredis.redirect import BUSY, parse_leader
 from miniredis.sessions import WRAPPABLE
 from miniredis.smart_client_sessions import (  # noqa: F401  (re-exported)
     ClusterUnavailableError,
@@ -68,6 +74,15 @@ logger = logging.getLogger(__name__)
 
 # Server errors meaning "this node did not apply the write; another may".
 _RETRYABLE_ERRORS = ("node is not primary", "minority partition", "READONLY", "write not applied", "TRYAGAIN")
+MAX_BACKOFF_S = 2.0
+
+
+def retry_delay(backoff: float, attempt: int) -> float:
+    """The wait before retry *attempt* (1, 2, ...): exponential, at most MAX_BACKOFF_S,
+    a random 50-100% of it (jitter)."""
+    return min(backoff * 2 ** (attempt - 1), MAX_BACKOFF_S) * random.uniform(0.5, 1.0)
+
+
 # Server errors meaning "the write may still be applied": surfaced, never re-sent (P5).
 _OUTCOME_UNKNOWN = "outcome unknown"
 
@@ -90,6 +105,7 @@ class SmartClient(SessionWrites):
         self.backoff = backoff
         self.primary: str | None = None
         self.rediscoveries = 0
+        self.busy_refusals = 0  # -TRYAGAIN server busy replies (retried at the same leader)
         self.redirects = 0  # -LEADER replies followed
         self.addresses: dict[str, str] = {}  # node id -> the address this client reaches it at
         self._init_sessions(sessions)
@@ -243,6 +259,14 @@ class SmartClient(SessionWrites):
         self.redirects += 1
         return True
 
+    def _forget_primary_unless_busy(self, message: str) -> None:
+        """After a retryable refusal: rediscover, unless the leader is only busy."""
+        if BUSY in message:
+            self.busy_refusals += 1
+        else:
+            self.primary = None
+            self.rediscoveries += 1
+
     # ── routed execution ─────────────────────────────────────────────
 
     async def execute(self, *args: str | bytes, write: bool) -> Any:
@@ -256,7 +280,7 @@ class SmartClient(SessionWrites):
         redirected = False
         for attempt in range(self.max_attempts):
             if attempt and not redirected:
-                await asyncio.sleep(min(self.backoff * 2 ** (attempt - 1), 2.0))
+                await asyncio.sleep(retry_delay(self.backoff, attempt))
             redirected = False
             try:
                 address = self.primary or await self.discover()
@@ -286,8 +310,8 @@ class SmartClient(SessionWrites):
                     last, redirected = CommandError(reply.message), True
                     continue
                 if any(marker in reply.message for marker in _RETRYABLE_ERRORS):
-                    last, self.primary = CommandError(reply.message), None
-                    self.rediscoveries += 1
+                    last = CommandError(reply.message)
+                    self._forget_primary_unless_busy(reply.message)
                     continue
                 raise CommandError(reply.message)
             return reply
@@ -317,7 +341,7 @@ class SmartClient(SessionWrites):
         redirected = False
         for attempt in range(self.max_attempts):
             if attempt and not redirected:
-                await asyncio.sleep(min(self.backoff * 2 ** (attempt - 1), 2.0))
+                await asyncio.sleep(retry_delay(self.backoff, attempt))
             redirected = False
             try:
                 address = self.primary or await self.discover()
@@ -355,8 +379,8 @@ class SmartClient(SessionWrites):
                     last, redirected = CommandError(message), True
                     continue
                 if not watch and any(marker in message for marker in _RETRYABLE_ERRORS):
-                    last, self.primary = CommandError(message), None
-                    self.rediscoveries += 1
+                    last = CommandError(message)
+                    self._forget_primary_unless_busy(message)
                     continue
                 raise CommandError(message)
             return {"committed": True, "results": result}

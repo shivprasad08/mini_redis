@@ -10,6 +10,9 @@ are off).
   entry (the NOOP) is not applied yet; nothing was applied, retry shortly.
 * ``-TRYAGAIN node is shutting down``: this node leads but is stopping (its write path
   is already gone); nothing was applied, a new leader follows.
+* ``-TRYAGAIN server busy, too many writes in flight``: this node leads but already has
+  ``max_writes_in_flight`` writes appended and not answered (admission control, P9);
+  nothing was applied, retry after a backoff. Reads are still served.
 
 Not ``MOVED``, which in Redis Cluster means a slot redirect. Installed only on nodes
 that replicate through the Raft log (``replication.log_wiring``); Bully and Ring nodes
@@ -24,6 +27,7 @@ from dataclasses import dataclass
 NO_LEADER = "TRYAGAIN no leader elected yet"
 NOT_READY = "TRYAGAIN leader not ready yet"
 STOPPING = "TRYAGAIN node is shutting down"
+BUSY = "TRYAGAIN server busy, too many writes in flight"
 LEADER = "LEADER"
 
 
