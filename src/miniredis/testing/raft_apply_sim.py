@@ -174,15 +174,28 @@ class ApplySimulation(LogSimulation):
         if newer:
             raise Violation(f"{node.id} (term {core.term}) accepted a write after term {min(newer)} elected")
         write = self._random_write(now)
+        if self.refuses(node, write):
+            self.stats["refused_writes"] += 1
+            return
+        self.propose(node, write)
+
+    def refuses(self, node: ApplyNode, write: Write) -> bool:
+        """A leader-side refusal before the append (``raft_txn_sim``: a 2PC key lock)."""
+        return False
+
+    def propose(self, node: ApplyNode, write: Write) -> Position:
+        """The leader appends *write* (``WritePath`` under the commit lock) and its client
+        waits for it (outside the lock, P9 M2b)."""
         # The leader's timestamp, as NodeLog.append stamps it.
         previous = [e.data.ts_ms for e in node.log.entries[-1:] if isinstance(e.data, Write)]
         floor = 0 if self.ac.no_floor else max([*previous, node.store.log_clock_ms])
-        write = replace(write, ts_ms=max(int(now * 1000), floor))
-        entry = Entry(*node.log.next_position(core.term), data=write)
+        write = replace(write, ts_ms=max(int(node.now(self.t) * 1000), floor))
+        entry = Entry(*node.log.next_position(node.core.term), data=write)
         self.append(node, entry)
         node.pending[entry.position] = self.t + WRITE_TIMEOUT_S
         self.stats["writes"] += 1
         self.advance(node)
+        return entry.position
 
     def _random_write(self, now: float) -> Write:
         rng, key = self.rng, self.rng.choice(KEYS)
