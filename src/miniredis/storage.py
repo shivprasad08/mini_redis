@@ -14,15 +14,27 @@ All public methods are synchronous and execute atomically from the
 event loop's perspective (no ``await`` points), so no locking is
 required.  Do **not** call ``Store`` methods from multiple OS threads.
 
-Expiry strategy — lazy eviction
-───────────────────────────────
+Expiry (P9: the same on every replica)
+──────────────────────────────────────
 Keys with a TTL are tracked in a parallel ``_expiries`` dict that maps
-each key to its absolute expiry time (``time.monotonic()``-based).
-Expired keys are **not** swept in the background; instead, every
-read-path operation (``get``, ``exists``) calls ``_evict_if_expired``
-so that stale keys are removed on access.  This keeps the
-implementation simple and avoids background tasks, at the cost of
-stale keys occupying memory until they are next touched.
+each key to its absolute deadline (seconds, the clock of the node's
+dispatcher). A key whose deadline has passed is *logically expired*.
+
+* Writes take the time they apply at, ``now``. Under Raft it is the log
+  entry's timestamp (``replication.state_machine``), the same on every
+  node; a write removes a key that is expired at ``now`` as part of its
+  own effect, and resolves a relative TTL against ``now``. Without ``now``
+  (Bully/Ring lab modes, tests) the node's own clock is used, as before.
+* Reads (``get``, ``exists``, ``version``, ``snapshot_items``) never
+  change anything: a logically expired key reads as absent, at
+  :meth:`read_time`.
+* Expired keys are removed from memory by a write to the key, or under
+  Raft by the leader's conditional deletes (``replication.expiry``), which
+  are log entries like any write. A replica never deletes on its own clock.
+
+The log clock (``log_clock_ms``, the largest entry timestamp applied) is
+kept in the session table's ``clock_ms`` (P6), which snapshots, ledger
+checkpoints and repairs already carry.
 """
 
 from __future__ import annotations
@@ -66,6 +78,7 @@ class Store:
         from miniredis.merkle import MerkleTree
 
         self._merkle = MerkleTree(self._merkle_lookup)
+        self._read_floor = 0.0  # reads never go back in time on this node
 
     @property
     def merkle(self):
@@ -83,11 +96,55 @@ class Store:
         return self._data[key], expiry_ms(self._expiries.get(key))
 
     def purge_expired(self) -> int:
-        """Evict every expired key now (repair compares live keys only)."""
+        """Evict every key expired by this node's clock (Merkle repair compares live
+        keys only). Bully/Ring lab modes only: a Raft node refuses repair."""
         before = len(self._data)
         for key in list(self._data):
-            self._evict_if_expired(key)
+            self._evict_if_expired(key, None)
         return before - len(self._data)
+
+    # ── time ─────────────────────────────────────────────────────────
+
+    def clock_ms(self) -> int:
+        """This node's clock in milliseconds (a Raft leader's entry timestamps)."""
+        return int(self._clock() * 1000)
+
+    @property
+    def log_clock_ms(self) -> int:
+        """The largest log entry timestamp applied (0: none yet)."""
+        return self.sessions.clock_ms
+
+    def advance_log_clock(self, ts_ms: int) -> float | None:
+        """An entry with timestamp *ts_ms* (0: none) applies: returns the time it applies
+        at, in seconds: the log clock after it (timestamps never go back). None while the
+        log clock is 0: no timestamped entry has applied (a log written before P9), and
+        such an entry applies at this node's clock, as it did then."""
+        self.sessions.clock_ms = max(self.sessions.clock_ms, int(ts_ms))
+        return self.sessions.clock_ms / 1000.0 if self.sessions.clock_ms else None
+
+    def read_time(self) -> float:
+        """The time a read evaluates expiry at: this node's clock, never before the log
+        clock (a key an applied entry found expired stays absent) and never before an
+        earlier read on this node (a key never reappears)."""
+        self._read_floor = max(self._clock(), self.sessions.clock_ms / 1000.0, self._read_floor)
+        return self._read_floor
+
+    def expired_keys(self, now: float, limit: int) -> list[bytes]:
+        """Up to *limit* keys whose deadline is at or before *now*."""
+        found = []
+        for key, deadline in self._expiries.items():
+            if deadline <= now:
+                found.append(key)
+                if len(found) >= limit:
+                    break
+        return found
+
+    def delete_expired(self, key: bytes, now: float | None = None) -> int:
+        """Remove *key* only if it is expired at *now* (a newer write keeps it)."""
+        if key in self._data and self._is_expired(key, self._now(now)):
+            self._evict_if_expired(key, now)
+            return 1
+        return 0
 
     def replace_watermarks(self, fencing_watermarks: dict[bytes, str]) -> None:
 
@@ -112,9 +169,9 @@ class Store:
         self.mutation_count += 1
         self._merkle.touch(key)
 
-    def apply_ops(self, ops: list[tuple[str, bytes, bytes]]) -> list[int]:
+    def apply_ops(self, ops: list[tuple[str, bytes, bytes]], now: float | None = None) -> list[int]:
         """Apply a transaction's SET/DEL operations in one synchronous step
-        (no await, so no reader can observe a partial transaction).
+        (no await, so no reader can observe a partial transaction), at *now*.
         Returns per-operation results: 1 for SET, the deleted count for DEL."""
         results = []
         for op, key, value in ops:
@@ -122,7 +179,7 @@ class Store:
                 self.set(key, value)
                 results.append(1)
             elif op == "DEL":
-                results.append(self.delete(key))
+                results.append(self.delete(key, now))
             else:
                 raise ValueError(f"unsupported transaction operation {op!r}")
         return results
@@ -131,7 +188,8 @@ class Store:
 
     def get(self, key: bytes) -> bytes | None:
         """Return the value for *key*, or ``None`` if missing/expired."""
-        self._evict_if_expired(key)
+        if self._is_expired(key, self.read_time()):
+            return None
         return self._data.get(key)
 
     def set(
@@ -140,8 +198,9 @@ class Store:
         value: bytes,
         ttl_seconds: int | None = None,
         expires_at: float | None = None,
+        now: float | None = None,
     ) -> None:
-        """Set *key* to *value*, optionally with a TTL in seconds.
+        """Set *key* to *value*, optionally with a TTL in seconds (from *now*).
 
         If *ttl_seconds* is ``None`` any existing TTL on the key is
         removed (the key becomes persistent).
@@ -151,14 +210,14 @@ class Store:
         if expires_at is not None:
             self._expiries[key] = expires_at
         elif ttl_seconds is not None:
-            self._expiries[key] = self._clock() + ttl_seconds
+            self._expiries[key] = self._now(now) + ttl_seconds
         else:
             # Overwriting a key clears its old TTL.
             self._expiries.pop(key, None)
 
-    def delete(self, key: bytes) -> int:
-        """Delete *key*.  Returns 1 if the key existed, 0 otherwise."""
-        self._evict_if_expired(key)
+    def delete(self, key: bytes, now: float | None = None) -> int:
+        """Delete *key*.  Returns 1 if the key existed (unexpired at *now*), 0 otherwise."""
+        self._evict_if_expired(key, now)
         if key in self._data:
             del self._data[key]
             self._expiries.pop(key, None)
@@ -166,22 +225,22 @@ class Store:
             return 1
         return 0
 
-    def expire(self, key: bytes, ttl_seconds: int) -> int:
-        """Set a TTL on an existing *key*.
+    def expire(self, key: bytes, ttl_seconds: int, now: float | None = None) -> int:
+        """Set a TTL on an existing *key*, from *now*.
 
         Returns 1 if the key exists and the timeout was set,
         0 if the key does not exist.
         """
-        self._evict_if_expired(key)
+        self._evict_if_expired(key, now)
         if key not in self._data:
             return 0
-        self._expiries[key] = self._clock() + ttl_seconds
+        self._expiries[key] = self._now(now) + ttl_seconds
         self._bump(key)
         return 1
 
-    def expire_at(self, key: bytes, expires_at: float) -> int:
+    def expire_at(self, key: bytes, expires_at: float, now: float | None = None) -> int:
         """Set an absolute expiry deadline using the store's clock domain."""
-        self._evict_if_expired(key)
+        self._evict_if_expired(key, now)
         if key not in self._data:
             return 0
         self._expiries[key] = expires_at
@@ -190,8 +249,7 @@ class Store:
 
     def exists(self, key: bytes) -> bool:
         """Return ``True`` if *key* exists and has not expired."""
-        self._evict_if_expired(key)
-        return key in self._data
+        return key in self._data and not self._is_expired(key, self.read_time())
 
     # ── fencing watermark methods (M16) ─────────────────────────────
 
@@ -225,6 +283,7 @@ class Store:
         token: Any,
         ttl_seconds: int | None = None,
         expires_at: float | None = None,
+        now: float | None = None,
     ) -> Any:
         """Perform a protected write validated against the fencing-token watermark.
 
@@ -232,16 +291,18 @@ class Store:
         no mutation occurs.
         """
         parsed_token = self.check_and_update_watermark(key, token)
-        self.set(key, value, ttl_seconds=ttl_seconds, expires_at=expires_at)
+        self.set(key, value, ttl_seconds=ttl_seconds, expires_at=expires_at, now=now)
         return parsed_token
 
     # ── snapshot support (replica rejoin) ───────────────────────────
 
-    def snapshot_items(self) -> list[tuple[bytes, bytes, float | None]]:
-        """Return ``(key, value, expires_at)`` for every live key."""
+    def snapshot_items(self, include_expired: bool = False) -> list[tuple[bytes, bytes, float | None]]:
+        """Return ``(key, value, expires_at)`` for every live key (with
+        *include_expired*: every stored key, as the replicated state holds it)."""
         items = []
+        now = self.read_time()
         for key in list(self._data):
-            if self._is_expired(key):
+            if not include_expired and self._is_expired(key, now):
                 continue
             items.append((key, self._data[key], self._expiries.get(key)))
         return items
@@ -270,16 +331,19 @@ class Store:
 
     # ── internal helpers ────────────────────────────────────────────
 
-    def _is_expired(self, key: bytes) -> bool:
-        """Check whether *key* has a TTL that has elapsed."""
+    def _now(self, now: float | None) -> float:
+        return self._clock() if now is None else now
+
+    def _is_expired(self, key: bytes, now: float) -> bool:
+        """Check whether *key* has a TTL that has elapsed at *now*."""
         expiry = self._expiries.get(key)
         if expiry is None:
             return False
-        return self._clock() >= expiry
+        return now >= expiry
 
-    def _evict_if_expired(self, key: bytes) -> None:
-        """Remove *key* from both data and expiry dicts if it has expired."""
-        if self._is_expired(key):
+    def _evict_if_expired(self, key: bytes, now: float | None) -> None:
+        """A write at *now* (None: this node's clock) removes *key* if it has expired."""
+        if self._is_expired(key, self._now(now)):
             self._data.pop(key, None)
             self._expiries.pop(key, None)
             self._bump(key)

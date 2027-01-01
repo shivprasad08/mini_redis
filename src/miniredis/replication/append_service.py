@@ -52,6 +52,7 @@ def entry_to_proto(entry: Entry) -> replication_pb2.LogEntry:
         ttl_seconds=write.ttl_seconds,
         expiry_deadline_ms=write.expiry_deadline_ms,
         fencing_token=write.fencing_token,
+        ts_ms=write.ts_ms,
     )
 
 
@@ -63,6 +64,7 @@ def entry_from_proto(message: replication_pb2.LogEntry) -> Entry:
         message.ttl_seconds,
         message.expiry_deadline_ms,
         message.fencing_token,
+        message.ts_ms,
     )
     return Entry(message.term, message.seq, write)
 

@@ -88,6 +88,7 @@ NODE_LOCAL: dict[str, dict[str, str]] = {
         "_generation": "WATCH: bumped by every restore",
         "mutation_count": "counts local changes (repair detects concurrent writes)",
         "_merkle": "derived from the keys; rebuilt by a restore",
+        "_read_floor": "the latest read time on this node (reads never go back)",
     },
     "SessionTable": {
         "ttl_ms": "configuration",

@@ -1,6 +1,8 @@
 """P9 M2a: every node computes the same result for every log entry, in seeded simulations
 (``miniredis.testing.raft_apply_sim``: the real ``state_machine.apply_write`` on a real
-``Store`` per node), with the leader-closure mutation caught."""
+``Store`` per node), with the leader-closure mutation caught; and (item (t)) the same
+with expiry, each entry applied at the leader's timestamp, with the local-clock and
+timestamp-floor mutations caught."""
 
 from __future__ import annotations
 
@@ -33,12 +35,35 @@ def test_a_leader_only_apply_that_differs_is_caught() -> None:
     assert caught >= 18, f"caught on {caught} of 20 seeds"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=Violation,
-    reason="open (P9): expiry is decided by each node's clock when it applies, so DEL and "
-    "EXPIRE of a key at the moment it expires answer differently on different replicas "
-    "(state_machine.py, Store._is_expired); an entry would need the leader's time",
-)
-def test_expiry_at_apply_is_the_same_on_every_node() -> None:
-    run_seeds(range(1, 11), ApplySimConfig(expiry=True))
+@pytest.mark.parametrize("batch", [0, 1])
+def test_expiry_at_apply_is_the_same_on_every_node(batch: int) -> None:
+    """Item (t), fixed in P9: deadlines pass during the run, each node on its own drifting
+    clock; every entry applies at the leader's timestamp, so DEL, EXPIRE and background
+    expiry of a key at the moment it expires give the same result on every node."""
+    totals = run_seeds(batch_seeds(batch, 2, 20), ApplySimConfig(expiry=True))
+    assert totals["compared"] > 3_000
+    assert totals["expired"] > 30, "background expiry removed keys that had expired"
+
+
+def test_applying_at_the_local_clock_is_caught() -> None:
+    """The mutation applies every entry at the node's own clock (expiry before P9)."""
+    caught = 0
+    for seed in range(1, 21):
+        try:
+            run_seeds([seed], ApplySimConfig(expiry=True, local_clock=True))
+        except Violation:
+            caught += 1
+    assert caught >= 18, f"caught on {caught} of 20 seeds"
+
+
+def test_a_timestamp_below_the_previous_one_is_caught() -> None:
+    """The mutation stamps entries with the leader's clock alone: a new leader whose clock
+    is behind the previous leader's goes back (caught only on seeds with such a leader)."""
+    caught = 0
+    for seed in range(1, 41):
+        try:
+            run_seeds([seed], ApplySimConfig(expiry=True, no_floor=True))
+        except Violation as exc:
+            assert "timestamps never go back" in str(exc)
+            caught += 1
+    assert caught >= 5, f"caught on {caught} of 40 seeds"

@@ -46,7 +46,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from miniredis.ledger import LedgerCorruptionError, LedgerRecord
-from miniredis.ledger_log import LOG_VERSION
+from miniredis.ledger_log import ENTRY_VERSIONS
 from miniredis.ledger_segments import remove_superseded
 from miniredis.state_snapshot import SnapshotState, StateMachine
 from miniredis.state_snapshot_codec import SnapshotFormatError, decode, read_meta
@@ -400,7 +400,7 @@ def pending_tail(records: list[LedgerRecord], position: Position) -> list[Ledger
     pending: list[LedgerRecord] = []
     for record in records:
         p = record.payload
-        if p["kind"] == "op" and p["v"] == LOG_VERSION and (int(p["epoch"]), int(p["seq"])) > position:
+        if p["kind"] == "op" and p["v"] in ENTRY_VERSIONS and (int(p["epoch"]), int(p["seq"])) > position:
             pending.append(record)
         elif p["kind"] == "truncate":
             target = (int(p["epoch"]), int(p["seq"]))

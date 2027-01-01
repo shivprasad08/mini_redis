@@ -42,6 +42,7 @@ from typing import Any
 from miniredis.ledger import LedgerWriteError
 from miniredis.ledger_log import NOOP
 from miniredis.links import NotSent
+from miniredis.replication import expiry
 from miniredis.replication.append_service import entry_to_proto
 from miniredis.replication.node_log import NodeLog, OutcomeUnknown, Write
 from miniredis.replication.proto import replication_pb2
@@ -103,11 +104,12 @@ class LogReplicator(SnapshotSender, Replicator):
         return self._write_mode == "async"
 
     def start(self) -> None:
-        """Begin the term: append its NOOP and start the senders."""
+        """Begin the term: append its NOOP, start the senders and background expiry."""
         self.node_log.leader_term = self._epoch
         for target in self._targets:
             self._start_sender(target)
         self.propose(Write(NOOP), self._noop_applied)
+        self._spawn(expiry.run(self))  # P9: only the leader removes expired keys, by log entries
 
     def _noop_applied(self, entry: Entry) -> None:
         self._ready = True

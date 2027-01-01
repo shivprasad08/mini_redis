@@ -40,7 +40,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from miniredis import sessions
@@ -64,6 +64,7 @@ class Write:
     ttl_seconds: int = 0
     expiry_deadline_ms: int = 0
     fencing_token: str = ""
+    ts_ms: int = 0  # P9: the leader's timestamp, the time every node applies it at (0: none)
 
 
 def entry_from_record(payload: dict[str, Any]) -> Entry:
@@ -74,6 +75,7 @@ def entry_from_record(payload: dict[str, Any]) -> Entry:
         int(payload["ttl"]),
         int(payload["deadline_ms"]),
         payload["token"],
+        int(payload.get("ts_ms", 0)),  # a version 2 record has none
     )
     return Entry(int(payload["epoch"]), int(payload["seq"]), write)
 
@@ -146,8 +148,11 @@ class NodeLog:
         was). The future gets the entry's result (or its exception, e.g. WriteRejected)
         once the entry is committed and applied; *apply*, if given, runs after that with
         the entry. *speculative* (async mode) applies it now if every earlier entry is
-        applied."""
-        entry = Entry(*self.log.next_position(term), write)
+        applied. The entry's timestamp is this node's clock, never below the previous
+        entry's or the log clock (P9: a leader with a slower clock never goes back)."""
+        previous = self.log.entries[-1].data.ts_ms if self.log.entries else 0
+        ts_ms = max(self.store.clock_ms(), previous, self.store.log_clock_ms)
+        entry = Entry(*self.log.next_position(term), replace(write, ts_ms=ts_ms))
         record = self._persist(entry)
         self.log.append(entry)
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
@@ -341,10 +346,11 @@ class NodeLog:
 
     def _result(self, entry: Entry) -> Any:
         write: Write = entry.data
+        now = self.store.advance_log_clock(write.ts_ms)  # the entry's time (P9), on every node
         if write.op in ("SET", "DEL", "EXPIRE"):
             w = write
             return apply_write(
-                self.store, w.op, w.key, w.value, w.ttl_seconds, w.expiry_deadline_ms, w.fencing_token
+                self.store, w.op, w.key, w.value, w.ttl_seconds, w.expiry_deadline_ms, w.fencing_token, now
             ).reply
         if write.op == "TXN":
             if self._txn_applied(entry):
@@ -352,12 +358,12 @@ class NodeLog:
             from miniredis.txn.ops import decode_ops
 
             ops = decode_ops(write.value)
-            results = self.store.apply_ops(ops)
+            results = self.store.apply_ops(ops, now)
             if self.txn_manager is not None:
                 self.txn_manager.on_applied(write.key.decode(), ops)
             return results
         if write.op in SESSION_OPS:
-            return sessions.apply_entry(self.store, entry.position, write.op, write.key, write.value)
+            return sessions.apply_entry(self.store, entry.position, write.op, write.key, write.value, now)
         if write.op != NOOP:
             logger.error("Entry %s has an unknown operation %r; skipped", entry.position, write.op)
         return None
@@ -391,6 +397,7 @@ class NodeLog:
             deadline_ms=write.expiry_deadline_ms,
             token=write.fencing_token,
             entry=True,
+            ts_ms=write.ts_ms,
         )
 
 

@@ -62,12 +62,17 @@ async def set_(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) ->
         refusal = d.write_path.refusal() or d.locked(key)
         if refusal is not None:
             return refusal
-        expiry_deadline_ms = (
-            int(d.clock() * 1000) + (ttl * 1000) if ttl is not None and d.clock is not None else 0
-        )
-        return WriteIntent("SET", key, value, ttl or 0, expiry_deadline_ms)
+        return WriteIntent("SET", key, value, ttl or 0, _deadline_ms(d, ttl))
 
     return await d.write_path.commit(plan)  # applied by replication/state_machine.py
+
+
+def _deadline_ms(d: Dispatcher, ttl: int | None) -> int:
+    """A TTL's absolute deadline for the entry. Under Raft none: the TTL runs from the
+    entry's timestamp, on every node (P9, replication/state_machine.py)."""
+    if ttl is None or d.clock is None or d.write_path.decides_at_apply():
+        return 0
+    return int(d.clock() * 1000) + ttl * 1000
 
 
 @command("DEL", arity=2, flags={"write"})
@@ -108,8 +113,7 @@ async def expire(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) 
             return refusal
         if not d.write_path.decides_at_apply() and not d.store.exists(key):
             return encode_integer(0)  # lab modes: nothing to replicate, log or record
-        expiry_deadline_ms = int(d.clock() * 1000) + (seconds * 1000) if d.clock is not None else 0
-        return WriteIntent("EXPIRE", key, b"", seconds, expiry_deadline_ms)
+        return WriteIntent("EXPIRE", key, b"", seconds, _deadline_ms(d, seconds))
 
     return await d.write_path.commit(plan)
 
@@ -180,10 +184,7 @@ async def fenced_set(d: Dispatcher, command: Command, writer: asyncio.StreamWrit
             except ValueError:  # stored watermarks are FencingTokens; from_str(text) fails only in int()
                 pass
 
-        expiry_deadline_ms = 0
-        if ttl is not None and d.clock is not None:
-            expiry_deadline_ms = int((d.clock() + ttl) * 1000)
-        return WriteIntent("SET", key, value, ttl or 0, expiry_deadline_ms, str(token))
+        return WriteIntent("SET", key, value, ttl or 0, _deadline_ms(d, ttl), str(token))
 
     return await d.write_path.commit(
         plan,

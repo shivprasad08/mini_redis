@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from miniredis.ledger import LedgerRecord, unb64
-from miniredis.ledger_log import LOG_VERSION, NOOP
+from miniredis.ledger_log import ENTRY_VERSIONS, NOOP
 from miniredis.replication.state_machine import WriteRejected, apply_write
 from miniredis.sessions import REQ_OP, SESSION_OP
 from miniredis.sessions import apply_entry as apply_session_entry
@@ -66,6 +66,7 @@ def replay_log(
                 if entry.payload["op"] == "TXN":
                     txid = unb64(entry.payload["key"]).decode()
                     if txid in applied_txns:
+                        store.advance_log_clock(int(entry.payload.get("ts_ms", 0)))
                         _skip(entry.payload, progress)
                         result.committed.append(entry)
                         result.position = _position(entry)
@@ -78,7 +79,7 @@ def replay_log(
             target = (int(p["epoch"]), int(p["seq"]))
             while pending and _position(pending[-1]) != target:
                 pending.pop()
-        elif kind == "op" and p["v"] == LOG_VERSION:
+        elif kind == "op" and p["v"] in ENTRY_VERSIONS:
             pending.append(record)
         else:  # a version 1 op, checkpoint or repair: applied as written
             if kind == "op" and p["op"] == "TXN":
@@ -135,17 +136,19 @@ def apply_entry(p: dict[str, Any], store: Any, progress: Any = None) -> None:
 
     key, value = unb64(p["key"]), unb64(p["value"])
     deadline_ms, ttl = int(p["deadline_ms"]), int(p["ttl"])
+    # A log entry applies at its timestamp (P9); a version 1 op, on the node's clock as before.
+    now = store.advance_log_clock(int(p.get("ts_ms", 0))) if p["v"] in ENTRY_VERSIONS else None
     if p["op"] in ("SET", "DEL", "EXPIRE"):  # the apply every node runs (P9 M2a)
         try:
-            apply_write(store, p["op"], key, value, ttl, deadline_ms, p["token"])
+            apply_write(store, p["op"], key, value, ttl, deadline_ms, p["token"], now)
         except WriteRejected:
             pass  # the original write was refused the same way
     elif p["op"] == "TXN":
         from miniredis.txn.ops import decode_ops
 
-        store.apply_ops(decode_ops(value))
+        store.apply_ops(decode_ops(value), now)
     elif p["op"] in (SESSION_OP, REQ_OP):
-        apply_session_entry(store, (epoch, seq), p["op"], key, value)
+        apply_session_entry(store, (epoch, seq), p["op"], key, value, now)
     elif p["op"] != NOOP:
         raise ValueError(f"unknown operation {p['op']!r}")
     if progress is not None:

@@ -232,9 +232,7 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
     payload = {k: v for k, v in obj.items() if k != "hash"}
     kind: Any = payload.get("kind")
     version = payload.get("v")
-    if version not in (FORMAT_VERSION, ledger_log.LOG_VERSION) or (
-        version == ledger_log.LOG_VERSION and kind not in ("op", "commit", "truncate")
-    ):
+    if version != FORMAT_VERSION and not ledger_log.known(version, kind):
         raise LedgerCorruptionError(line_no, f"unsupported format version {version!r} for {kind!r}")
     if kind == "txn":
         return _check_txn_record(state, line_no, payload, claimed)
@@ -245,7 +243,9 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
     expected_fields = {"op": _OP_FIELDS, "checkpoint": _CHECKPOINT_FIELDS, "repair": _REPAIR_FIELDS}.get(kind)
     if expected_fields is None:
         raise LedgerCorruptionError(line_no, f"unknown record kind {kind!r}")
-    if set(payload) - ({"sessions"} if kind != "op" else set()) != expected_fields:
+    if set(payload) - ({"sessions"} if kind != "op" else set()) != ledger_log.op_fields(
+        expected_fields, version
+    ) or ledger_log.bad_timestamp(payload):
         raise LedgerCorruptionError(line_no, f"fields {sorted(payload)} do not match a {kind} record")
     if record_hash(payload) != claimed:
         raise LedgerCorruptionError(line_no, "hash does not match record content (modified record)")
@@ -259,7 +259,7 @@ def check_record(state: ChainState, line_no: int, obj: Any) -> LedgerRecord:
 
     if kind == "op":
         if payload["op"] not in OPS and not (
-            version == ledger_log.LOG_VERSION and payload["op"] in ledger_log.LOG_OPS
+            version in ledger_log.ENTRY_VERSIONS and payload["op"] in ledger_log.LOG_OPS
         ):
             raise LedgerCorruptionError(line_no, f"unknown operation {payload['op']!r}")
         if state.records and epoch < state.epoch:
@@ -570,9 +570,10 @@ class WriteLedger:
         deadline_ms: int = 0,
         token: str = "",
         entry: bool = False,
+        ts_ms: int = 0,
     ) -> LedgerRecord:
         """A version 1 op (applied as written), or with *entry* a Raft log entry
-        (version 2, applied once a commit record covers it)."""
+        (version 2, applied once a commit record covers it; 3 with a timestamp)."""
         payload = {
             "v": ledger_log.LOG_VERSION if entry else FORMAT_VERSION,
             "kind": "op",
@@ -586,6 +587,7 @@ class WriteLedger:
             "token": token or "",
             "prev": self._state.head,
         }
+        ledger_log.stamp(payload, ts_ms if entry else 0)
         return self._append(payload)
 
     def append_commit(self, position: tuple[int, int]) -> LedgerRecord | None:

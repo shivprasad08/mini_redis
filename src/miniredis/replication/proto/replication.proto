@@ -53,6 +53,7 @@ message LogEntry {
   int64 ttl_seconds = 6;
   int64 expiry_deadline_ms = 7;
   string fencing_token = 8;
+  int64 ts_ms = 9;               // P9: the leader's timestamp (ms); 0 in an entry from before P9
 }
 
 message AppendEntriesRequest {

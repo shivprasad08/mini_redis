@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from miniredis.ledger_log import NOOP
+from miniredis.ledger_log import NOOP, TS_VERSION
 from miniredis.replication.append_service import entry_to_proto
 from miniredis.replication.log_replicator import LogReplicator
 from miniredis.replication.node_log import Write
@@ -32,7 +32,8 @@ from tests.test_raft import raft_cluster, wait_for_leader  # noqa: F401, F811
 
 def _v2_ops(path: Path) -> list[tuple[int, int, str]]:
     lines = [json.loads(line) for line in (path / "ledger.jsonl").read_bytes().split(b"\n")[:-1]]
-    return [(r["epoch"], r["seq"], r["op"]) for r in lines if r.get("v") == 2 and r["kind"] == "op"]
+    # P9: a live node writes every entry with its timestamp (version 3)
+    return [(r["epoch"], r["seq"], r["op"]) for r in lines if r.get("v") == TS_VERSION and r["kind"] == "op"]
 
 
 async def test_writes_are_replicated_through_the_log(raft_cluster, tmp_path: Path) -> None:  # noqa: F811

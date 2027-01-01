@@ -23,6 +23,14 @@ conflicts with the leader's, or a leader dropping an entry it never sent)::
 
     {"v":2,"kind":"truncate","epoch":T,"seq":S,"adopt":<hex>,"prev":<hex>,"hash":<hex>}
 
+``op`` (``"v":3``, P9) — a log entry that carries the leader's timestamp, ``"ts_ms"``
+(milliseconds, the clock expiry deadlines use): every node applies the entry at that
+time (``replication.state_machine``). Otherwise the same as a version 2 ``op``, which
+stays readable: it applies at the log clock, the largest timestamp applied before it
+(before any, at the node's clock, as before P9)::
+
+    {"v":3,"kind":"op","epoch":T,"seq":S,"op":...,...,"ts_ms":<int>,"prev":<hex>,"hash":<hex>}
+
 Positions: an entry is identified by (term, sequence in that term), the epoch/seq of
 version 1. (T, S) of a ``commit`` or ``truncate`` must be the last committed position or
 an uncommitted entry after it: nothing committed is ever truncated.
@@ -41,12 +49,37 @@ from __future__ import annotations
 from typing import Any
 
 LOG_VERSION = 2
+TS_VERSION = 3  # P9: a log entry with the leader's timestamp
+ENTRY_VERSIONS = (LOG_VERSION, TS_VERSION)  # the versions of a log entry (an "op" record)
 NOOP = "NOOP"
 LOG_OPS = (NOOP, "SESSION", "REQ")  # entry-only operations (NOOP: P5; client sessions: P6)
 _COMMIT_FIELDS = {"v", "kind", "epoch", "seq", "prev"}
 _TRUNCATE_FIELDS = {"v", "kind", "epoch", "seq", "adopt", "prev"}
 
 Position = tuple[int, int]
+
+
+def known(version: Any, kind: Any) -> bool:
+    """A log record version (not 1) and kind that exist."""
+    return (version == LOG_VERSION and kind in ("op", "commit", "truncate")) or (
+        version == TS_VERSION and kind == "op"
+    )
+
+
+def stamp(payload: dict[str, Any], ts_ms: int) -> None:
+    """An entry payload with a timestamp becomes version 3 (before its ``prev``)."""
+    if ts_ms:
+        prev = payload.pop("prev")
+        payload.update(v=TS_VERSION, ts_ms=int(ts_ms), prev=prev)
+
+
+def op_fields(fields: set[str], version: Any) -> set[str]:
+    return fields | {"ts_ms"} if version == TS_VERSION else fields
+
+
+def bad_timestamp(payload: dict[str, Any]) -> bool:
+    ts = payload.get("ts_ms", 0)
+    return not isinstance(ts, int) or ts < 0
 
 
 def head_at(state: Any, position: Position) -> str | None:
@@ -101,7 +134,7 @@ def advance(state: Any, kind: str, payload: dict[str, Any], claimed: str) -> Non
         state.head = payload["adopt"]
         state.epoch, state.seq = position
         return
-    if kind == "op" and payload["v"] == LOG_VERSION:
+    if kind == "op" and payload["v"] in ENTRY_VERSIONS:
         state.tail.append(((payload["epoch"], payload["seq"]), claimed))
         state.tail_records.append(state.records)  # its record number (counted before advance)
         return

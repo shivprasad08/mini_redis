@@ -28,8 +28,8 @@ was received) drops the cached replies up to it. A request answered without an e
 (sent only because no reply arrived) may take effect at any point before its final
 reply, which is still linearizable (``WritePath._session_check``).
 
-Time: expiry uses the log's own clock, the largest ``at_ms`` applied so far, never a
-node's local clock, so every node expires the same sessions at the same entry. A
+Time: expiry uses the log's own clock, the largest ``at_ms`` (or, since P9, entry
+timestamp: ``Store.advance_log_clock``) applied so far, never a node's local clock, so every node expires the same sessions at the same entry. A
 leader whose clock runs ahead can expire sessions early; that refuses later requests
 ("session expired": the client learns its outcome is unknown) and never applies a
 request twice. A session also leaves the table when 10,000 are open and a newer one
@@ -110,10 +110,12 @@ def decode(value: bytes) -> dict[str, Any]:
     return fields
 
 
-def apply_entry(store: Any, position: tuple[int, int], op: str, key: bytes, value: bytes) -> bytes:
+def apply_entry(
+    store: Any, position: tuple[int, int], op: str, key: bytes, value: bytes, now: float | None = None
+) -> bytes:
     """Apply a SESSION or REQ entry at *position* to ``store.sessions`` (and a new
-    request's write to *store*, with the write apply every node runs); returns the
-    client's reply, the same on every node."""
+    request's write to *store* at *now*, the entry's time, with the write apply every
+    node runs); returns the client's reply, the same on every node."""
     from miniredis.replication.state_machine import apply_write
 
     fields = decode(value)
@@ -124,7 +126,7 @@ def apply_entry(store: Any, position: tuple[int, int], op: str, key: bytes, valu
 
     def write() -> bytes:
         f = fields
-        return apply_write(store, f["op"], f["key"], f["value"], f["ttl"], f["deadline_ms"]).reply
+        return apply_write(store, f["op"], f["key"], f["value"], f["ttl"], f["deadline_ms"], now=now).reply
 
     return store.sessions.apply(key.decode(), fields, write)
 
