@@ -86,7 +86,8 @@ class TxnSimulation(ApplySimulation):
 
     def holder(self, node: ApplyNode, key: bytes) -> Txn | None:
         txn = self.locks[node.id].get(key)
-        if txn is not None and (txn.done or node.leading != txn.term or txn.entry in self.refused):
+        dropped = txn is not None and any(p == txn.entry for p, _ in self.refused)
+        if txn is not None and (txn.done or node.leading != txn.term or dropped):
             self.locks[node.id].pop(key)  # decided, its leader's term is over, or TXN dropped
             return None
         return txn

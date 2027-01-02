@@ -160,6 +160,15 @@ def test_a_write_whose_requests_are_all_queued_is_withdrawn_and_its_batch_resent
 
 
 @pytest.mark.parametrize("seed", range(1, 21))
+def test_a_write_that_reuses_a_dropped_position_is_not_taken_for_the_dropped_one(seed: int) -> None:
+    """X was dropped ("not applied") before it left n0, so the next write Z takes X's
+    position. Applying Z is correct: the check must not confuse it with X (it keyed
+    refused writes by position alone; read simulator seed 107 hit it, P9 M2e)."""
+    stats = run_withdrawn_batch(seed, then_write=True)
+    assert stats["x_not_applied"] == 1 and stats["z_at_x"] == 1 and stats["z_applied"] == 1
+
+
+@pytest.mark.parametrize("seed", range(1, 21))
 def test_a_started_request_is_never_withdrawn(seed: int) -> None:
     """n0's link to n1 starts a request carrying X: X stays counted as sent (unknown)."""
     stats = run_withdrawn_batch(seed, fast=frozenset({"n1"}))

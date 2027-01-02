@@ -161,7 +161,7 @@ class SnapSimulation(LogSimulation):
     def adopt(self, node: SnapNode, snap: Snap) -> None:
         """*node*'s state becomes *snap*'s; its history must be every node's."""
         for k, position in enumerate(snap.applied):
-            if position in self.refused:
+            if any(p == position for p, _ in self.refused):  # positions only: no data here
                 raise Violation(
                     f"{node.id}'s snapshot {snap.position} holds {position}, answered 'not applied'"
                 )

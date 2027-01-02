@@ -207,13 +207,16 @@ def run_resent_before_fsync(
     return {**sim.stats, "x_committed": int(committed), "resent": resent, "n3_elected": int(n3.leading != 0)}
 
 
-def run_withdrawn_batch(seed: int, fast: frozenset[str] = frozenset(), **config: Any) -> dict[str, int]:
+def run_withdrawn_batch(
+    seed: int, fast: frozenset[str] = frozenset(), then_write: bool = False, **config: Any
+) -> dict[str, int]:
     """n0 sends Y to every follower and their replies are lost; 1 s later n0 appends X
     while its links are slow (except to the *fast* followers), so every request carrying
     X also carries Y and waits in a link. At Y's deadline Y is answered unknown (it was
     sent); at X's, X is withdrawn and dropped ("not applied") unless a fast link started
-    a request carrying it. The replies then flow again and Y must be committed. Ends
-    with a Violation only if a rule is broken."""
+    a request carrying it. The replies then flow again and Y must be committed. With
+    *then_write*, a next write Z takes X's position (X never left n0) and is committed.
+    Ends with a Violation only if a rule is broken."""
     sim = _scenario(seed, **config)
     n0 = sim.node("n0")
     send = sim.send
@@ -240,4 +243,12 @@ def run_withdrawn_batch(seed: int, fast: frozenset[str] = frozenset(), **config:
     sim.send = send  # type: ignore[method-assign]
     sim.links.slow = {}
     sim.run_until(sim.t + 3, lambda: all(sim.node(n).log.applied >= y for n in sim.ids))
-    return {**sim.stats, **stats, "y_applied": int(all(sim.node(n).log.applied >= y for n in sim.ids))}
+    stats["y_applied"] = int(all(sim.node(n).log.applied >= y for n in sim.ids))
+    if then_write:
+        sim.client_write(n0)
+        z = n0.log.last()
+        stats["z_at_x"] = int(z == x)
+        stats["z_applied"] = int(
+            sim.run_until(sim.t + 3, lambda: all(sim.node(n).log.applied >= z for n in sim.ids))
+        )
+    return {**sim.stats, **stats}

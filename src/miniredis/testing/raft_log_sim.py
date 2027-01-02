@@ -118,7 +118,7 @@ class LogSimulation(Simulation):
         self.applied_order: list[Position] = []  # the k-th entry every state machine applies
         self.prev_of: dict[Position, Position] = {}  # entry -> the entry before it, in any log
         self.committed_in: dict[int, Position] = {}  # term -> the highest position its leader committed
-        self.refused: set[Position] = set()  # writes answered "not applied"
+        self.refused: set[tuple[Position, str]] = set()  # "not applied": (position, repr(data))
         self.clients = 0
         self.campaigners: set[str] | None = None  # scenarios: only these nodes' vote requests travel
         self.disk_fails: set[str] = set()  # scenarios: these nodes' next log write fails
@@ -199,7 +199,7 @@ class LogSimulation(Simulation):
         for entry in node.log.truncate_after(node.log.before(drop_from)):
             if any(p >= entry.position for p in node.handed.values()):
                 raise Violation(f"{node.id} drops {entry.position}, which was sent")
-            self.refused.add(entry.position)
+            self.refused.add((entry.position, repr(entry.data)))  # the position can be reused
             node.pending.pop(entry.position, None)
             self.stats["not_applied"] += 1
         node.persist()
@@ -222,7 +222,7 @@ class LogSimulation(Simulation):
     def apply(self, node: LogNode) -> None:
         for entry in node.log.take_committed():
             position = entry.position
-            if position in self.refused:
+            if (position, repr(entry.data)) in self.refused:
                 raise Violation(f"{node.id} applied {position}, a write answered 'not applied'")
             node.applied.append(position)
             k = len(node.applied)
