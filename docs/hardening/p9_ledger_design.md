@@ -1,6 +1,33 @@
 # P9: ledger writes, design for review
 
-Status: proposal (2027-01-02). No code changes until approved.
+## Decisions (approved 2027-01-02)
+
+1. **a2: yes, with sampling.** The full per-record check also runs inline on 1 of every
+   64 own records, on the encoded line re-parsed as replay reads it, so a systematic
+   encoding bug surfaces within seconds. Fast path only for records this node builds from
+   its own state (op, commit, truncate, txn). Checkpoints and repairs keep the full check.
+   `MINIREDIS_LEDGER_SELF_CHECK=1` checks every record: on in one local gate part and on
+   CI's py3.13 jobs.
+2. **a3 skipped.** (b) drains the whole queue per iteration into one write call and one
+   flush (group commit).
+3. **One thread per ledger for write and fsync.** In interval mode, writes wait behind a
+   slow fsync. Acknowledgements there wait only for the write, so they wait for the fsync
+   too while one is running.
+
+Added to (b):
+
+- Readers (InstallSnapshot streaming, VERIFY, compaction) read only up to the published
+  written offset.
+- Rotation (thread) is coordinated with segment deletion (loop), so a segment is never
+  deleted mid-write or right after rotation. Pinned snapshot files are still respected.
+  Test: compaction while the writer is busy.
+- Report the maximum writer-queue depth under the stall tests. All record kinds go
+  through the queue.
+- Fail-stop reaches the loop via `call_soon_threadsafe`, and the node halts promptly.
+  Tested.
+- a4: replies are byte-identical to today's (goldens unchanged).
+
+Status: approved 2027-01-02 with the decisions below; built in the order a1 + a2, a4, (b).
 
 The leader profile at ~2,900 writes/s ([p9_m2.md](p9_m2.md#leader-profile-at-2900-writess-and-the-batch-cap))
 puts the ledger at ~27% of the leader's event loop, about 60 us per write, the largest

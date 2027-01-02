@@ -686,27 +686,28 @@ class WriteLedger:
         return self._append(payload)
 
     def _append(self, payload: dict[str, Any]) -> LedgerRecord:
-        """Validate, write and flush one record; its fsync follows on the ledger's thread.
-        Synchronous on purpose: callers append and apply with no await in between."""
+        """Check, write and flush one record (``ledger_append``: own records encoded once and
+        checked cheaply); its fsync follows on the ledger's thread. Synchronous on purpose:
+        callers append and apply with no await in between."""
         if self._commit.failure is not None:
             raise LedgerWriteError(f"ledger unavailable after earlier failure: {self._commit.failure}")
         if self._file is None:
             raise LedgerWriteError("ledger is not open")
-        digest = record_hash(payload)
-        trial = self._state.copy()
         try:
-            check_record(trial, self._state.records + 1, {**payload, "hash": digest})
+            digest, line, trial = _own.prepare(self._state, payload)
         except LedgerCorruptionError as exc:
             # Refuse to persist a record the verifier would reject (e.g. a sequence gap).
             raise LedgerWriteError(f"refusing to append invalid record: {exc.reason}") from None
-        line = canonical_json({**payload, "hash": digest}) + b"\n"
         try:
             self._file.write(line)
             self._file.flush()
         except OSError as exc:
             self._commit.fail(f"write failed: {type(exc).__name__}: {exc}")
             raise LedgerWriteError(self._commit.failure) from exc
-        self._state = trial
+        if trial is None:
+            _own.advance_own(self._state, payload, digest)
+        else:
+            self._state = trial
         end = self._commit.written + len(line)
         self._commit.wrote(end)
         self.segments[-1].size += len(line)
@@ -727,4 +728,5 @@ class WriteLedger:
         return _segs.verify_directory(self.directory, self._state, self.path, self.anchor)
 
 
+from miniredis import ledger_append as _own  # noqa: E402  # own-record fast path (P9)
 from miniredis import ledger_segments as _segs  # noqa: E402  # segments build on this module

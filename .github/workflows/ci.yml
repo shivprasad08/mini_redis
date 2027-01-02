@@ -78,6 +78,9 @@ jobs:
           # (tests/sim_seeds.py). Scripted scenarios and mutation tests always run in full.
           MINIREDIS_SIM_SEEDS: "200"
           MINIREDIS_SIM_SEED_OFFSET: ${{ github.run_number }}
+          # P9: the ledger checks 1 in 64 of its own records in full; on py3.13 every one
+          # (miniredis.ledger_append), so a fast-path bug fails the suite.
+          MINIREDIS_LEDGER_SELF_CHECK: ${{ matrix.python == '3.13' && '1' || '0' }}
         run: >-
           pytest --cov=miniredis --cov-report=xml --durations=25
           --junitxml="$RUNNER_TEMP/junit.xml"
