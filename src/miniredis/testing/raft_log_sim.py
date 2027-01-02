@@ -35,14 +35,12 @@ election simulator's checks:
   truncates it;
 * a follower's repair hint (its commit position) is in the leader's log.
 
-A follower whose disk write fails halts, its log unchanged, as if crashed until restarted (scenarios only).
+A follower whose disk write fails halts, its log unchanged, as if crashed until restarted
+(scenarios only). Scripted scenarios: ``raft_log_scenarios``. Writes that become durable
+later, in order (the ledger's writer thread, P9 b): ``raft_log_disk``.
 
 Liveness, at the end of every run (after the election simulator's check): with no new
 writes, every node applies the stable leader's whole log within ``CONVERGE_S``.
-
-Scripted scenarios (``raft_log_scenarios``) build the windows that random faults almost
-never open: Figure 8, the stale voter, a step-down with a request in flight, a disk
-failure, and a withdrawn batch.
 
 ``python -m miniredis.testing.raft_log_sim --runs 1000`` runs the seeds 1..runs.
 """
@@ -246,9 +244,8 @@ class LogSimulation(Simulation):
     def advance(self, node: LogNode) -> None:
         """The leader's commit after a change to its log or its followers' matches."""
         core = node.core
-        position = raft_log.commit_position(
-            node.log, core.term, node.log.last(), node.match, core.voters, node.id
-        )
+        own = getattr(node, "durable_last", node.log.last)()  # raft_log_disk: once durable
+        position = raft_log.commit_position(node.log, core.term, own, node.match, core.voters, node.id)
         if node.log.advance_commit(position):
             self.committed_in[core.term] = max(self.committed_in.get(core.term, ORIGIN), position)
             self.apply(node)

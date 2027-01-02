@@ -30,9 +30,15 @@ from typing import Any
 from miniredis.testing.raft_log_sim import BATCH, LogSimConfig, LogSimulation, Violation
 
 
-def _scenario(seed: int, batch: int = BATCH, **config: Any) -> LogSimulation:
+def _scenario(
+    seed: int,
+    batch: int = BATCH,
+    sim_class: type[LogSimulation] = LogSimulation,
+    config_class: type[LogSimConfig] = LogSimConfig,
+    **config: Any,
+) -> LogSimulation:
     """5 nodes, no random faults, no loss, no client writes but the scenario's; n0 leads."""
-    sim = LogSimulation(seed, LogSimConfig(nodes=5, faults=False, loss=0.0, batch=batch, **config))
+    sim = sim_class(seed, config_class(nodes=5, faults=False, loss=0.0, batch=batch, **config))
     sim.quiet_until = math.inf
     for node_id in sim.ids:
         sim.at(sim.rng.uniform(0, sim.config.tick_s), "tick", node_id)

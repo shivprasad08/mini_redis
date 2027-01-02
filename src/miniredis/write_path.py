@@ -387,8 +387,8 @@ class WritePath:
         except WriteRejected as exc:
             return exc.reply
         except (OutcomeUnknown, Dropped) as exc:
-            if isinstance(exc, Dropped) or log.drop_unsent(proposed.position):
-                return quorum_failed()
+            if isinstance(exc, Dropped) or log.drop_unsent(proposed.position):  # once it is durable:
+                return quorum_failed() if await log.node_log.dropped_durable() else outcome_unknown(exc)
             return outcome_unknown(exc)
         # Quorum: the commit counted the leader's copy only once durable: no wait here.
         return await self.acknowledge(proposed.record, reply)

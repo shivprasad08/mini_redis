@@ -44,7 +44,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from miniredis import sessions
-from miniredis.ledger import LedgerRecord, unb64
+from miniredis.ledger import LedgerRecord, LedgerWriteError, unb64
 from miniredis.ledger_log import NOOP
 from miniredis.replication.raft_log import ORIGIN, Accepted, Entry, LogSafetyError, Position, RaftLog
 from miniredis.replication.state_machine import WriteRejected, apply_write
@@ -192,6 +192,19 @@ class NodeLog:
         for entry in dropped:
             self._fail(entry.position, Dropped(entry.position))
         return dropped
+
+    async def dropped_durable(self) -> bool:
+        """Once the truncate record of ``drop_unsent`` is durable: True, and its entries
+        are "not applied"; False if the ledger failed (their outcome is unknown). A crash
+        before it is durable brings them back, and a leader elected with them commits them
+        (P9 b: the record is written by the writer thread, not by ``drop_unsent``)."""
+        if self.ledger is None:
+            return True
+        try:
+            await self.ledger.wait_log_durable()
+        except LedgerWriteError:
+            return False
+        return True
 
     def _safety_violation(self, reason: str) -> None:
         logger.error("Node %s: log safety invariant broken: %s", self.node_id, reason)

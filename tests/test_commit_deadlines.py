@@ -18,7 +18,11 @@ from typing import Any
 
 import pytest
 
+from miniredis.cluster import WriteAdmissionGate
+from miniredis.dispatcher import Dispatcher, pubsub_message_framer
 from miniredis.ledger import WriteLedger
+from miniredis.protocol import Command
+from miniredis.pubsub import PubSub
 from miniredis.replication.deadlines import Deadlines
 from miniredis.replication.log_replicator import LogReplicator
 from miniredis.replication.node_log import NodeLog, OutcomeUnknown, Write
@@ -72,7 +76,7 @@ async def test_a_wait_resolved_in_time_returns_its_result_and_its_deadline_passe
 
 
 async def _leader(
-    tmp_path: Path, peers: list[str], policy: str = "always"
+    tmp_path: Path, peers: list[str], policy: str = "always", timeout_s: float = 5
 ) -> tuple[LogReplicator, GatedFsync]:
     ledger = WriteLedger(tmp_path, policy, None if policy == "always" else 5)
     ledger.open()
@@ -88,7 +92,7 @@ async def _leader(
         peers,
         total_cluster_size=len(peers) + 1,
         write_mode="quorum",
-        write_timeout_seconds=5,
+        write_timeout_seconds=timeout_s,
         epoch=1,
         node_id="n1",
         rpc_filter=lambda rpc, target: False,  # peers: every send refused before it leaves
@@ -164,6 +168,46 @@ async def test_an_entry_dropped_before_its_fsync_is_never_counted(tmp_path: Path
         again, _, _ = log.propose(Write("SET", b"k", b"new"))
         assert again.position == dropped.position, "a new entry at the same position"
         await _until(lambda: log._durable == again.position)
+    finally:
+        await _close(log, fsync)
+
+
+@pytest.mark.parametrize("fsync_fails", [False, True], ids=["durable", "fsync_fails"])
+async def test_a_dropped_write_is_not_applied_only_once_its_truncate_record_is_durable(
+    tmp_path: Path, fsync_fails: bool
+) -> None:
+    """A write that missed its deadline and never left the leader is dropped: its
+    truncate record goes to the ledger, and "not applied" is answered only once that
+    record is durable. A crash before brings the entry back, and a leader elected with
+    it commits it (P9 b: the writer thread writes the record later). If the fsync fails
+    the outcome is unknown."""
+    log, fsync = await _leader(tmp_path, PEERS, timeout_s=0.5)
+    sync = log.node_log.ledger.group_commit
+    dispatcher = Dispatcher(
+        log.node_log.store,
+        PubSub(message_framer=pubsub_message_framer),
+        replicator=log,
+        write_gate=WriteAdmissionGate(),
+    )
+    try:
+        command = Command(name="SET", args=[b"k", b"v"])
+        write = asyncio.ensure_future(dispatcher.handle_command(command, None))  # type: ignore[arg-type]
+        await _until(lambda: log.node_log.log.last() > (0, 0) and sync.durable == sync.written)
+        position = log.node_log.log.last()
+        fsync.entered.clear()
+        fsync.gate.clear()  # the entry is durable; its truncate record's fsync is held
+        await _until(fsync.entered.is_set, timeout=5)
+        assert not log.node_log.log.contains(position), "dropped at the deadline"
+        await asyncio.sleep(0.2)
+        assert not write.done(), "no reply before the truncate record is durable"
+        if fsync_fails:
+            fsync.error = OSError(5, "I/O error")
+        fsync.gate.set()
+        reply = await asyncio.wait_for(write, 5)
+        expected = (
+            b"-ERR write outcome unknown" if fsync_fails else b"-ERR quorum not reached, write not applied"
+        )
+        assert reply.startswith(expected), reply
     finally:
         await _close(log, fsync)
 

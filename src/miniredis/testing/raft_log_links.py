@@ -49,6 +49,7 @@ class LinkQueue:
     slow: dict[tuple[str, str], float] = field(
         default_factory=dict
     )  # scenarios: (leader, peer) -> start delay
+    held: dict[tuple[str, str], float] = field(default_factory=dict)  # (leader, peer) -> no start before
     requests: dict[str, list[Request]] = field(default_factory=dict)  # leader -> those carrying entries
     withdrawn: set[int] = field(default_factory=set)
     _pending: dict[int, Request] = field(default_factory=dict)  # handed over, not started
@@ -63,7 +64,7 @@ class LinkQueue:
         handed before it (FIFO)."""
         link = (node.id, peer)
         free = max([r.start for r in self._pending.values() if (r.source, r.target) == link], default=0.0)
-        start = max(self.sim.t, free) + self.slow.get(link, LINK_START_S)
+        start = max(self.sim.t, free, self.held.get(link, 0.0)) + self.slow.get(link, LINK_START_S)
         first, last = (entries[0].position, entries[-1].position) if entries else (ORIGIN, ORIGIN)
         request = Request(next(self._ids), node.id, peer, node.leading, message, first, last, start)
         if entries:
