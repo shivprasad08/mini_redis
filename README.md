@@ -499,13 +499,16 @@ under peak load (about 30-80 here) refuses writes that would have been served; s
 2,600 writes/s here).
 
 **GC pauses with a large keyspace.** A full (gen-2) collection walks every object the GC
-tracks, and the Merkle tree keeps a set of keys per bucket, so with 1M keys a full collection
-paused the event loop for 59-124 ms (`python scripts/bench_gc.py`; more when a snapshot capture's
-objects are alive too). After loading its state (startup recovery, or a snapshot install on a
-follower) a server process moves every live object into the GC's permanent generation
-(`gc.freeze()`), which collections skip: 6-7 ms at 1M keys, and all GC time over 20 s of writes
-went from 158-309 ms to 16-18 ms. Startup also runs one full collection first (41-68 ms at 1M
-keys, before anything is served); a snapshot install only freezes, so its garbage cycles, if
+tracks. The Merkle tree kept a set of keys per bucket, and a set is always tracked, so with 1M
+keys a full collection paused the event loop for 55-124 ms (`python scripts/bench_gc.py`; more
+when a snapshot capture's objects are alive too). The buckets are now dicts of key -> None,
+which CPython does not track: 13-17 ms without anything else (Python 3.11; 3.12: 15-20 ms). On
+top of that, after loading its state (startup recovery, or a snapshot install on a follower) a
+server process moves every live object into the GC's permanent generation (`gc.freeze()`),
+which collections skip: 6-7 ms at 1M keys, the same for a store that grew to 1M keys after
+startup, and all GC time over 20 s of writes is 16 ms (it was 149-309 ms with neither). Startup
+also runs one full collection first (6-8 ms at 1M keys, before anything is served; 40-68 ms
+with sets); a snapshot install only freezes, so its garbage cycles, if
 any, are never collected (bounded by one install). `--no-gc-freeze` turns it off. Only the
 server process freezes, not nodes started in-process (tests), because freezing is process-wide.
 

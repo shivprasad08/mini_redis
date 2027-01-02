@@ -70,7 +70,10 @@ class MerkleTree:
 
     def __init__(self, lookup: Callable[[bytes], tuple[bytes, int] | None]) -> None:
         self._lookup = lookup
-        self._keys: list[set[bytes]] = [set() for _ in range(LEAVES)]
+        # Per-bucket key sets as dicts (key -> None): CPython leaves a dict of atomic keys
+        # and values untracked by the cyclic GC, so a full collection skips the ~1 key per
+        # store entry held here (a set is always tracked and traversed: P9 M2f, item (s)).
+        self._keys: list[dict[bytes, None]] = [{} for _ in range(LEAVES)]
         self._leaves = [EMPTY_LEAF] * LEAVES
         self._middle = [
             parent_hash(self._leaves[i * FANOUT : (i + 1) * FANOUT]) for i in range(LEAVES // FANOUT)
@@ -84,16 +87,16 @@ class MerkleTree:
     def touch(self, key: bytes) -> None:
         bucket = bucket_of(key)
         if self._lookup(key) is None:
-            self._keys[bucket].discard(key)
+            self._keys[bucket].pop(key, None)
         else:
-            self._keys[bucket].add(key)
+            self._keys[bucket][key] = None
         self._dirty.add(bucket)
 
     def reset(self, keys: Iterable[bytes]) -> None:
         """Rebuild the key-sets after the whole keyspace was replaced."""
-        self._keys = [set() for _ in range(LEAVES)]
+        self._keys = [{} for _ in range(LEAVES)]
         for key in keys:
-            self._keys[bucket_of(key)].add(key)
+            self._keys[bucket_of(key)][key] = None
         self._dirty = set(range(LEAVES))
 
     def _refresh(self) -> None:

@@ -84,3 +84,22 @@ def _start_and_stop(tmp_path: Path, *flags: str) -> str:
 def test_a_server_process_freezes_after_startup_unless_told_not_to(tmp_path: Path) -> None:
     assert "objects frozen after startup" in _start_and_stop(tmp_path)
     assert "objects frozen" not in _start_and_stop(tmp_path, "--no-gc-freeze")
+
+
+def test_the_merkle_trees_key_sets_are_not_tracked_by_the_cyclic_gc() -> None:
+    """P9 M2f root cause (item (s)): the per-bucket key sets hold one entry per key. As
+    sets they were tracked and traversed by every full collection (1M keys: 59-124 ms);
+    as dicts of bytes keys and None values CPython does not track them, after sets,
+    deletes and a reset alike, so objects created after ``gc.freeze()`` cost nothing here."""
+    from miniredis.storage import Store
+
+    store = Store()
+    for i in range(2_000):
+        store.set(b"key-%d" % i, b"v")
+    store.delete(b"key-7")
+    buckets = store.merkle._keys
+    assert sum(len(b) for b in buckets) == 1_999
+    assert not any(gc.is_tracked(b) for b in buckets), "a tracked bucket: a full GC traverses it"
+    store.merkle.reset([b"a", b"b"])
+    assert not any(gc.is_tracked(b) for b in store.merkle._keys)
+    assert store.merkle.root  # still hashes its buckets

@@ -10,8 +10,13 @@ some short-lived garbage, with one snapshot capture in the middle (P7 saw its wo
 pauses there). Recorded: every gen-2 collection's duration (``gc.callbacks``), all GC
 time, and the loop's lag (a probe sleeping 5 ms).
 
-Usage: python scripts/bench_gc.py [--keys 1000000] [--runs 3] [--out PATH]
-(arms "off" and "freeze" alternate, one process per run)
+Arm "grown" (the long-running case): the process freezes at startup with nothing
+loaded, then the 1M keys and sessions are written, then the same load: the freeze
+covers none of them, only the store's (then empty) containers. Arm "late": the freeze
+comes before the store exists, so it covers none of the store at all.
+
+Usage: python scripts/bench_gc.py [--keys 1000000] [--runs 3] [--arms off,freeze,grown] [--out PATH]
+(the arms alternate, one process per run; BENCH_GC_SECONDS shortens the load for a smoke test)
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 RATE = 5_000
-SECONDS = 20.0
+SECONDS = float(__import__("os").environ.get("BENCH_GC_SECONDS", "20"))
 TICK_S = 0.01  # the loop yields this long between batches
 PROBE_S = 0.005
 LOG_KEEP = 50_000
@@ -42,24 +47,30 @@ class _Entry:  # a tracked object, as a log entry is
         self.position, self.data = position, data
 
 
-async def _run(keys: int, freeze: bool) -> dict[str, object]:
+async def _run(keys: int, arm: str) -> dict[str, object]:
     from miniredis.sessions import Session
     from miniredis.state_snapshot import StateMachine
     from miniredis.storage import Store
     from miniredis.txn.participant import Participant
 
+    def freeze() -> float:
+        started = time.perf_counter()
+        gc.collect()
+        gc.freeze()
+        return (time.perf_counter() - started) * 1000
+
+    freeze_ms = freeze() if arm == "late" else 0.0  # before the store exists: nothing of it frozen
     store = Store()
+    if arm == "grown":  # at startup, nothing loaded yet (the store's containers are frozen, empty)
+        freeze_ms = freeze()
     value = b"v" * 100
     for i in range(keys):
         store.set(b"key-%012d" % i, value)
     for c in range(1_000):
         store.sessions.sessions[f"1.{c}"] = Session(c, 1, {q: b"+OK" for q in range(1, 9)})
     participant = Participant("n", None, lambda: 0)
-    started = time.perf_counter()
-    if freeze:
-        gc.collect()
-        gc.freeze()
-    freeze_ms = (time.perf_counter() - started) * 1000
+    if arm == "freeze":
+        freeze_ms = freeze()
 
     pauses: dict[int, list[float]] = {0: [], 1: [], 2: []}
     began: list[float] = [0.0]
@@ -108,8 +119,9 @@ async def _run(keys: int, freeze: bool) -> dict[str, object]:
     gc.callbacks.remove(on_gc)
     full = sorted(pauses[2])
     return {
-        "freeze": freeze,
+        "arm": arm,
         "python": sys.version.split()[0],
+        "merkle_buckets_tracked": gc.is_tracked(store.merkle._keys[0]),
         "freeze_ms": round(freeze_ms, 1),
         "frozen": gc.get_freeze_count(),
         "writes": seq,
@@ -128,14 +140,15 @@ def main() -> None:
     parser.add_argument("--keys", type=int, default=1_000_000)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--out", default="")
-    parser.add_argument("--one", choices=("off", "freeze"), help=argparse.SUPPRESS)
+    parser.add_argument("--arms", default="off,freeze,grown")
+    parser.add_argument("--one", choices=("off", "freeze", "grown", "late"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.one:
-        print(json.dumps(asyncio.run(_run(args.keys, args.one == "freeze"))))
+        print(json.dumps(asyncio.run(_run(args.keys, args.one))))
         return
     results = []
     for i in range(args.runs):
-        for arm in ("off", "freeze"):
+        for arm in args.arms.split(","):
             out = subprocess.run(
                 [sys.executable, __file__, "--keys", str(args.keys), "--one", arm],
                 capture_output=True,
