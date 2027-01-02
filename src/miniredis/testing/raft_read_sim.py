@@ -33,7 +33,9 @@ Mutations (each must be caught): ``serve_before_applied`` (the given kinds of re
 serve without waiting until applied >= the read index; the lease skips its applied >=
 commit check), ``serve_before_noop`` (a leader serves before its NOOP is applied),
 ``skip_confirmation`` (ReadIndex without a heartbeat round), ``join_inflight`` (a
-follower read joins the ReadIndex request already out, M2e), and, with
+follower read joins the ReadIndex request already out, M2e), ``share_abandoned`` (the
+request sent after a timeout shares the abandoned request's reads, so a late answer to
+the abandoned one serves reads that arrived after it was sent, M2e), and, with
 ``RaftCore.sticky`` patched off, ``check_leases=False`` lets a lease read without
 stickiness reach the read check. Scripted scenarios (``raft_read_scenarios``) open
 the windows random faults almost never open.
@@ -68,6 +70,7 @@ class ReadSimConfig(LogSimConfig):
     serve_before_noop: bool = False  # mutation
     skip_confirmation: bool = False  # mutation
     join_inflight: bool = False  # mutation: a follower read joins the request already out
+    share_abandoned: bool = False  # mutation: the next request reuses an abandoned one's reads
     check_leases: bool = True  # False (with stickiness patched off): only the read check catches it
 
 
@@ -174,7 +177,11 @@ class ReadSimulation(LogSimulation):
             assert out.members is not None
             del self.ri_out[node_id]
             waiting = [r for r in out.members if r.stage == "asked" and self.t < r.deadline]
-            self.ri_open[node_id] = waiting + self.ri_open.get(node_id, [])
+            if self.rc.share_abandoned:  # the mutation: a late answer serves the next request's reads
+                out.members[:] = waiting + self.ri_open.get(node_id, [])
+                self.ri_open[node_id] = out.members
+            else:
+                self.ri_open[node_id] = waiting + self.ri_open.get(node_id, [])
             self.send_request(self.node(node_id))
 
     def _request_done(self, node: LogNode, request: Read) -> None:

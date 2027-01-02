@@ -14,7 +14,13 @@ reads or writes but the scenario's; n0 leads first.
 * ``run_read_joins_inflight`` (M2e): follower n1 sends a ReadIndex request for read R1
   and n0's answer (its commit then) is held. n0 then commits X with n2 while n1 is cut
   off, and read R2 arrives at n1. R2 must wait for the next request; a follower that
-  lets it join the one already out serves it at the old index and misses X.
+  lets it join the one already out serves it at the old index and misses X;
+* ``run_late_answer_after_timeout`` (M2e, the timeout path): n1's request Q1 for read R1
+  is answered late, past ``REQUEST_TIMEOUT_S``. Meanwhile n1 is cut off, n0 commits X
+  with n2, and read R2 arrives at n1 with Q1 still out. At Q1's timeout, Q2 goes with R1
+  and R2 (lost: n1 is cut off). Q1's late answer may serve R1 (Q1 was sent after R1
+  arrived), never R2: R2 is served from a later request, once n1 has X. A follower whose
+  next request shares the abandoned one's reads serves R2 from Q1's answer and misses X.
 """
 
 from __future__ import annotations
@@ -22,7 +28,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from miniredis.testing.raft_read_sim import ReadSimConfig, ReadSimulation
+from miniredis.testing.raft_read_sim import REQUEST_TIMEOUT_S, ReadSimConfig, ReadSimulation
 from miniredis.testing.raft_sim import Violation
 
 
@@ -78,6 +84,46 @@ def run_read_joins_inflight(seed: int, **config: Any) -> dict[str, int]:
         **sim.stats,
         "x_committed": int(committed),
         "window": window,
+        "served": sim.stats["follower"] - before,
+    }
+
+
+def run_late_answer_after_timeout(seed: int, **config: Any) -> dict[str, int]:
+    sim = _scenario(seed, **config)
+    n0, n1, send = sim.node("n0"), sim.node("n1"), sim.send
+    held: list[Any] = []
+
+    def hold(source: str, target: str, message: Any) -> None:
+        if target == "n1" and isinstance(message, tuple) and message[0] == "ri_reply" and not held:
+            held.append(message)
+        else:
+            send(source, target, message)
+
+    setattr(sim, "send", hold)  # noqa: B010  (restored below)
+    sim.client_read(n1)  # R1
+    q1 = sim.ri_out["n1"]
+    if not sim.run_until(sim.t + 0.2, lambda: bool(held)):
+        raise Violation("n0 did not answer n1's ReadIndex request")
+    sim.cut.add(frozenset({"n0", "n1"}))
+    committed = _commit_write(sim, "n0", within_s=0.2)
+    x = n0.log.commit
+    sim.client_read(n1)  # R2: X was committed before it arrived, Q1 is still out
+    r2 = sim.reads[-1]
+    window = int(committed and sim.ri_out.get("n1") is q1 and n1.log.applied < x)
+    sim.run_until(q1.started + REQUEST_TIMEOUT_S + 0.01)  # Q1 abandoned: Q2 goes, and is lost
+    replaced = int(sim.ri_out.get("n1") not in (None, q1))
+    before = sim.stats["follower"]
+    sim.handle(n1, "n0", held[0])  # Q1's late answer: a Violation here if it serves R2
+    late = {"late_served": sim.stats["follower"] - before, "r2_waits": int(r2.stage == "asked")}
+    sim.cut.clear()
+    setattr(sim, "send", send)  # noqa: B010
+    sim.run_until(sim.t + 2.5)
+    return {
+        **sim.stats,
+        **late,
+        "x_committed": int(committed),
+        "window": window,
+        "replaced": replaced,
         "served": sim.stats["follower"] - before,
     }
 

@@ -10,6 +10,7 @@ import pytest
 from miniredis.election import raft_core
 from miniredis.testing.raft_read_scenarios import (
     run_deposed_lease,
+    run_late_answer_after_timeout,
     run_read_joins_inflight,
     run_unlearned_commit,
 )
@@ -69,6 +70,27 @@ def test_a_follower_read_joining_the_request_already_out_is_caught_on_every_seed
     for seed in range(1, 21):
         with pytest.raises(Violation, match=r"stale read: n1 served read \d+ \(follower, "):
             run_read_joins_inflight(seed, lease_reads=lease_reads, join_inflight=True)
+
+
+@pytest.mark.parametrize("lease_reads", [True, False], ids=["lease", "readindex"])
+@pytest.mark.parametrize("seed", range(1, 21))
+def test_a_late_answer_to_an_abandoned_request_serves_only_reads_older_than_it(
+    seed: int, lease_reads: bool
+) -> None:
+    """P9 M2e, the timeout path: Q1 (for R1) is answered after it was abandoned and Q2
+    sent; R2 arrived between Q1 and Q2. Q1's late answer serves R1 only; R2 waits for a
+    request sent after it arrived, and sees X, committed before it arrived."""
+    stats = run_late_answer_after_timeout(seed, lease_reads=lease_reads)
+    assert stats["x_committed"] == stats["window"] == stats["replaced"] == 1, "the window is open"
+    assert stats["late_served"] == stats["r2_waits"] == 1, "the late answer serves R1, not R2"
+    assert stats["served"] == 2, "R1, then R2 from a later request"
+
+
+@pytest.mark.parametrize("lease_reads", [True, False], ids=["lease", "readindex"])
+def test_a_late_answer_serving_reads_of_the_next_request_is_caught_on_every_seed(lease_reads: bool) -> None:
+    for seed in range(1, 21):
+        with pytest.raises(Violation, match=r"stale read: n1 served read \d+ \(follower, "):
+            run_late_answer_after_timeout(seed, lease_reads=lease_reads, share_abandoned=True)
 
 
 @pytest.mark.parametrize("lease_reads", [True, False], ids=["lease", "readindex"])

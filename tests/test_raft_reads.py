@@ -283,17 +283,18 @@ async def test_a_follower_read_the_leader_answers_too_late_says_so(raft_cluster)
     never.set()
 
 
-def _hold_first_read_index(leader_reads: Any, release: asyncio.Event) -> list[int]:
+def _hold_first_read_index(leader_reads: Any, release: asyncio.Event, *more: asyncio.Event) -> list[int]:
     """The leader computes its answer to the first ReadIndex request at once but sends
-    it only once *release* is set; later requests are answered as usual. Returns the
-    calls (their order)."""
-    answer, calls = leader_reads.on_read_index, []
+    it only once *release* is set (the next ones, once each of *more* is); later requests
+    are answered as usual. Returns the calls (their order)."""
+    answer, calls, gates = leader_reads.on_read_index, [], (release, *more)
 
     async def held(request: Any) -> Any:
-        calls.append(len(calls))
+        call = len(calls)
+        calls.append(call)
         reply = await answer(request)
-        if len(calls) == 1:
-            await release.wait()
+        if call < len(gates):
+            await gates[call].wait()
         return reply
 
     leader_reads.on_read_index = held
@@ -352,6 +353,37 @@ async def test_a_follower_read_never_uses_a_request_sent_before_it_arrived(raft_
     assert await asyncio.wait_for(r2, 5) == b"new"
 
 
+async def test_a_late_answer_to_a_replaced_request_never_serves_a_read_that_arrived_after_it(
+    raft_cluster,  # noqa: F811
+    monkeypatch,
+) -> None:
+    """P9 M2e, the timeout path: R1's request Q1 is answered with the leader's commit
+    before the write, but the answer is held past ROUND_TIMEOUT_S. The write commits
+    without this follower and R2 arrives while Q1 is out; at the timeout Q2 goes with R1
+    and R2, and its answer is held too. Q1's late answer may serve R1 (Q1 was sent after
+    R1 arrived), never R2: R2 is served from Q2, once the follower has the write."""
+    monkeypatch.setattr(raft_reads, "ROUND_TIMEOUT_S", 1.0)  # room for the write before it
+    cluster, leader, follower, other = await _raft_pair(raft_cluster, "old")
+    release, release_q2 = asyncio.Event(), asyncio.Event()
+    calls = _hold_first_read_index(cluster.nodes[leader].dispatcher.reads, release, release_q2)
+    reads = cluster.nodes[follower].dispatcher.reads
+    r1 = asyncio.ensure_future(cluster.command(follower, "GET", "k"))
+    await _wait_until(lambda: len(calls) == 1, 5, "Q1 reached the leader")
+    cluster.faults.block(leader, follower, {"AppendEntries"})
+    assert await setup_write(cluster, leader, "SET", "k", "new", followers=[other]) == b"+OK"
+    r2 = asyncio.ensure_future(cluster.command(follower, "GET", "k"))
+    await _wait_until(lambda: len(reads._waiting) == 1, 5, "R2 waits for the next request")
+    assert len(calls) == 1, "R2 arrived while Q1 was the current request"
+    await _wait_until(lambda: len(calls) == 2, 5, "Q2, sent at Q1's timeout")
+    release.set()  # Q1's late answer: the leader's commit before the write
+    assert await asyncio.wait_for(r1, 5) == b"old", "R1 arrived before the write"
+    await asyncio.sleep(0.2)
+    assert not r2.done(), f"R2 was served from Q1's late answer: {r2.result()!r}"
+    release_q2.set()
+    cluster.faults.unblock(leader, follower, {"AppendEntries"})
+    assert await asyncio.wait_for(r2, 5) == b"new"
+
+
 async def test_a_request_the_leader_does_not_answer_in_time_is_replaced(raft_cluster) -> None:  # noqa: F811
     """A request not answered within ROUND_TIMEOUT_S stops holding up reads: the next
     request goes with its reads (sent after they arrived, so allowed) and serves them."""
@@ -360,7 +392,8 @@ async def test_a_request_the_leader_does_not_answer_in_time_is_replaced(raft_clu
     calls = _hold_first_read_index(cluster.nodes[leader].dispatcher.reads, never)
     started = time.monotonic()
     assert await cluster.command(follower, "GET", "k") == b"v"
-    assert len(calls) == 2 and time.monotonic() - started >= raft_reads.ROUND_TIMEOUT_S
+    # asyncio may fire a timer up to one clock tick early (~16 ms on Windows: 0.485 s seen)
+    assert len(calls) == 2 and time.monotonic() - started >= raft_reads.ROUND_TIMEOUT_S - 0.05
     never.set()
 
 
