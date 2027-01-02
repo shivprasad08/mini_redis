@@ -17,6 +17,12 @@ acknowledged before the read arrived:
 * **Follower reads.** A follower asks the leader for a read index (the ``ReadIndex``
   RPC: the leader answers with its commit at once while its lease holds as for a lease
   read, otherwise runs the ReadIndex steps) and serves once it has applied that far.
+  Reads are batched (P9 M2e): a follower has one current request; reads that arrive
+  while it is out wait together for the next one, sent when it is answered. A read uses
+  only a request sent **after it arrived** (one sent before could miss a write
+  acknowledged in between; simulator mutation ``join_inflight``). A request not answered
+  within ``ROUND_TIMEOUT_S`` stops being the current one: its reads go in the next
+  request too, and its answer, if it comes first, still serves them.
 * **Stale reads** (``READMODE STALE <max_ms>``, opt-in per connection): served locally
   if this node had applied everything its leader had committed, as of a message
   received at most ``max_ms`` ago (``NodeLog.caught_up_at``). The true staleness is that
@@ -49,6 +55,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 READ_TIMEOUT_S = 2.0  # as a write: a read not confirmed by then is refused (TRYAGAIN)
+ROUND_TIMEOUT_S = 0.5  # a follower's current ReadIndex request: the next one goes after this
 CONSISTENCIES = ("lease", "readindex")
 
 
@@ -91,6 +98,9 @@ class RaftReads:
         self._applied = asyncio.Event()  # likewise, on every move of the applied position
         self._round_at = float("-inf")  # send time of the latest ReadIndex round
         self._round_pending = 0  # its replies not in yet
+        self._waiting: list[asyncio.Future[Position]] = []  # follower reads for the next request
+        self._request: object | None = None  # the current request (a token), if one is out
+        self.read_index_requests = 0  # ReadIndex RPCs this follower sent
         node_log.after_apply = self._on_applied
 
     # ── signals ──────────────────────────────────────────────────────
@@ -278,19 +288,83 @@ class RaftReads:
     # ── a follower ───────────────────────────────────────────────────
 
     async def _follower_index(self, deadline: float) -> Position:
+        leader = self._leader_to_ask()
+        future: asyncio.Future[Position] = asyncio.get_running_loop().create_future()
+        self._waiting.append(future)
+        if self._request is None:
+            self._send_request()
+        try:
+            await asyncio.wait({future}, timeout=max(0.0, deadline - self._now()))
+        finally:
+            if not future.done():
+                future.cancel()  # timed out: no request serves it any more
+        if future.cancelled():  # a busy leader (or a queued request) is not an unreachable one
+            raise _not_confirmed(f"leader {leader} did not answer in time")
+        return future.result()
+
+    def _leader_to_ask(self) -> str:
         election = self._election
         leader = election.core.leader_id
         if leader is None or leader == election.node_id:
             raise ReadRefused(NO_LEADER)
-        stub = election._stubs.get(leader)
-        if stub is None or not election._allowed("ReadIndex", leader):
+        if election._stubs.get(leader) is None or not election._allowed("ReadIndex", leader):
             raise _not_confirmed(f"leader {leader} unreachable")
+        return leader
+
+    def _send_request(self) -> None:
+        """The next request, for every read waiting now (all arrived before it is sent)."""
+        members = [f for f in self._waiting if not f.done()]
+        self._waiting = []
+        if not members:
+            return
+        token = self._request = object()
+        election = self._election
+        task = asyncio.create_task(self._request_round(token, members))
+        election._tasks.add(task)
+        task.add_done_callback(election._tasks.discard)
+
+    async def _request_round(self, token: object, members: list[asyncio.Future[Position]]) -> None:
+        rpc = asyncio.ensure_future(self._ask_leader())
+        try:
+            done, _ = await asyncio.wait({rpc}, timeout=ROUND_TIMEOUT_S)
+            if not done and self._request is token:  # its reads go in the next request too
+                self._request = None
+                self._waiting = [f for f in members if not f.done()] + self._waiting
+                self._send_request()
+            await asyncio.wait({rpc})
+        except asyncio.CancelledError:
+            rpc.cancel()
+            for future in members:
+                future.cancel()
+            raise
+        failure = rpc.exception()
+        if failure is not None and not isinstance(failure, ReadRefused):
+            logger.error("Follower ReadIndex request failed: %r", failure)
+            failure = _not_confirmed(f"ReadIndex request failed: {failure!r}")
+        for future in members:
+            if future.done():
+                continue
+            if failure is not None:
+                future.set_exception(ReadRefused(str(failure)))  # one instance per read
+            else:
+                future.set_result(rpc.result())
+        if self._request is token:
+            self._request = None
+            if self._waiting:
+                self._send_request()
+
+    async def _ask_leader(self) -> Position:
+        """One ReadIndex RPC to the leader: its read index, or ReadRefused."""
+        election = self._election
+        leader = self._leader_to_ask()
+        stub = election._stubs[leader]
         clock = election._lamport_clock
         request = election_pb2.ReadIndexRequest(
             term=election.core.term, requester_id=election.node_id, lamport_timestamp=await clock.tick()
         )
+        self.read_index_requests += 1
         try:
-            reply = await asyncio.wait_for(stub.ReadIndex(request), max(0.0, deadline - self._now()))
+            reply = await asyncio.wait_for(stub.ReadIndex(request), self.timeout_s)
         except TimeoutError:  # a busy leader (or a queued request) is not an unreachable one
             raise _not_confirmed(f"leader {leader} did not answer in time") from None
         except grpc.aio.AioRpcError as exc:

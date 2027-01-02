@@ -8,7 +8,11 @@ from __future__ import annotations
 import pytest
 
 from miniredis.election import raft_core
-from miniredis.testing.raft_read_scenarios import run_deposed_lease, run_unlearned_commit
+from miniredis.testing.raft_read_scenarios import (
+    run_deposed_lease,
+    run_read_joins_inflight,
+    run_unlearned_commit,
+)
 from miniredis.testing.raft_read_sim import ReadSimConfig, ReadSimulation, run_seeds
 from miniredis.testing.raft_sim import Violation
 from tests.sim_seeds import batch_seeds
@@ -46,6 +50,25 @@ def test_serving_before_applied_reaches_the_read_index_is_caught_on_every_seed(k
         sim = ReadSimulation(seed, config)
         with pytest.raises(Violation, match=rf"stale read: .* \({kind}, "):
             sim.run()
+
+
+@pytest.mark.parametrize("lease_reads", [True, False], ids=["lease", "readindex"])
+@pytest.mark.parametrize("seed", range(1, 21))
+def test_a_follower_read_waits_for_a_readindex_request_sent_after_it_arrived(
+    seed: int, lease_reads: bool
+) -> None:
+    """P9 M2e: a read that arrives while its follower's ReadIndex request is out waits
+    for the next request, so it sees X, committed before it arrived."""
+    stats = run_read_joins_inflight(seed, lease_reads=lease_reads)
+    assert stats["x_committed"] == stats["window"] == 1, "the window is open"
+    assert stats["served"] == 2, "R1, then R2 from the next request"
+
+
+@pytest.mark.parametrize("lease_reads", [True, False], ids=["lease", "readindex"])
+def test_a_follower_read_joining_the_request_already_out_is_caught_on_every_seed(lease_reads: bool) -> None:
+    for seed in range(1, 21):
+        with pytest.raises(Violation, match=r"stale read: n1 served read \d+ \(follower, "):
+            run_read_joins_inflight(seed, lease_reads=lease_reads, join_inflight=True)
 
 
 @pytest.mark.parametrize("lease_reads", [True, False], ids=["lease", "readindex"])

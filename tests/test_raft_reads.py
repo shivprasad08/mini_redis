@@ -283,6 +283,87 @@ async def test_a_follower_read_the_leader_answers_too_late_says_so(raft_cluster)
     never.set()
 
 
+def _hold_first_read_index(leader_reads: Any, release: asyncio.Event) -> list[int]:
+    """The leader computes its answer to the first ReadIndex request at once but sends
+    it only once *release* is set; later requests are answered as usual. Returns the
+    calls (their order)."""
+    answer, calls = leader_reads.on_read_index, []
+
+    async def held(request: Any) -> Any:
+        calls.append(len(calls))
+        reply = await answer(request)
+        if len(calls) == 1:
+            await release.wait()
+        return reply
+
+    leader_reads.on_read_index = held
+    return calls
+
+
+async def _raft_pair(raft_cluster, value: str = "v") -> tuple[LocalCluster, str, str, str]:  # noqa: F811
+    cluster = raft_cluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
+    await cluster.start(*NODE_IDS)
+    leader = await wait_for_leader(cluster)
+    follower, other = (n for n in NODE_IDS if n != leader)
+    assert await setup_write(cluster, leader, "SET", "k", value) == b"+OK"
+    await _wait_until(
+        lambda: cluster.nodes[follower].store.get(b"k") == value.encode(), 5, "the follower has it"
+    )
+    return cluster, leader, follower, other
+
+
+async def test_follower_reads_arriving_while_a_request_is_out_share_the_next_one(raft_cluster) -> None:  # noqa: F811
+    """P9 M2e: one ReadIndex request at a time per follower; the 49 reads that arrive
+    while the first is out go in one second request (before: one RPC per read)."""
+    cluster, leader, follower, _ = await _raft_pair(raft_cluster)
+    release = asyncio.Event()
+    calls = _hold_first_read_index(cluster.nodes[leader].dispatcher.reads, release)
+    reads = cluster.nodes[follower].dispatcher.reads
+    before = reads.read_index_requests
+    first = asyncio.ensure_future(cluster.command(follower, "GET", "k"))
+    await _wait_until(lambda: len(calls) == 1, 5, "the first request reached the leader")
+    rest = [asyncio.ensure_future(cluster.command(follower, "GET", "k")) for _ in range(49)]
+    await _wait_until(lambda: len(reads._waiting) == 49, 5, "49 reads wait for the next request")
+    release.set()
+    assert await asyncio.gather(first, *rest) == [b"v"] * 50
+    assert reads.read_index_requests - before == 2 and len(calls) == 2
+
+
+async def test_a_follower_read_never_uses_a_request_sent_before_it_arrived(raft_cluster) -> None:  # noqa: F811
+    """P9 M2e, the in-flight rule: R1's request is answered with the leader's commit
+    before the write, but the answer is held; the write then commits without this
+    follower and R2 arrives. R2 must wait for a request sent after it (joining R1's would
+    serve it the old value, missing a write acknowledged before it arrived)."""
+    cluster, leader, follower, other = await _raft_pair(raft_cluster, "old")
+    release = asyncio.Event()
+    calls = _hold_first_read_index(cluster.nodes[leader].dispatcher.reads, release)
+    reads = cluster.nodes[follower].dispatcher.reads
+    r1 = asyncio.ensure_future(cluster.command(follower, "GET", "k"))
+    await _wait_until(lambda: len(calls) == 1, 5, "R1's request reached the leader")
+    cluster.faults.block(leader, follower, {"AppendEntries"})
+    assert await setup_write(cluster, leader, "SET", "k", "new", followers=[other]) == b"+OK"
+    r2 = asyncio.ensure_future(cluster.command(follower, "GET", "k"))
+    await _wait_until(lambda: len(reads._waiting) == 1, 5, "R2 waits for the next request")
+    release.set()
+    assert await asyncio.wait_for(r1, 5) == b"old", "R1 arrived before the write"
+    await _wait_until(lambda: r2.done() or len(calls) == 2, 5, "R2's own request")
+    assert not r2.done(), f"R2 was served from R1's request: {r2.result()!r}"
+    cluster.faults.unblock(leader, follower, {"AppendEntries"})
+    assert await asyncio.wait_for(r2, 5) == b"new"
+
+
+async def test_a_request_the_leader_does_not_answer_in_time_is_replaced(raft_cluster) -> None:  # noqa: F811
+    """A request not answered within ROUND_TIMEOUT_S stops holding up reads: the next
+    request goes with its reads (sent after they arrived, so allowed) and serves them."""
+    cluster, leader, follower, _ = await _raft_pair(raft_cluster)
+    never = asyncio.Event()
+    calls = _hold_first_read_index(cluster.nodes[leader].dispatcher.reads, never)
+    started = time.monotonic()
+    assert await cluster.command(follower, "GET", "k") == b"v"
+    assert len(calls) == 2 and time.monotonic() - started >= raft_reads.ROUND_TIMEOUT_S
+    never.set()
+
+
 @pytest.mark.parametrize("consistency", ["lease", "readindex"])
 async def test_reads_from_the_leader_and_a_follower_see_the_latest_write(raft_cluster, consistency) -> None:  # noqa: F811
     cluster = raft_cluster(

@@ -374,7 +374,11 @@ includes every write acknowledged before the read arrived:
   off, so reads do not depend on bounded clock drift.
 - **Follower read**: the follower asks the leader for a read index (the `ReadIndex` RPC; the
   leader answers from its lease when it holds, otherwise runs a round) and serves once it has
-  applied that far.
+  applied that far. Follower reads are batched (P9): a follower has one ReadIndex request out
+  at a time, and the reads that arrive while it is out share the next request, sent when it is
+  answered. A read never uses a request sent before it arrived (that one's answer could predate
+  a write acknowledged in between). A request not answered within 0.5 s no longer holds reads
+  up: they go in the next request as well, and whichever answer comes first serves them.
 - **Stale read** (opt-in, per connection): `READMODE STALE <max_ms>` serves `GET`/`EXISTS`
   from the node's own state if it had applied everything its leader had committed, as of a
   message from the leader received at most `max_ms` ago; otherwise
@@ -390,9 +394,10 @@ the client may retry it. A key locked by a prepared transaction is refused as be
 Checked by the read simulator (`python -m miniredis.testing.raft_read_sim --runs 200`: every
 read sees every entry committed before it arrived, with applies delayed as on a real node),
 by scripted scenarios (a deposed leader's lease, a new leader that has not learned the last
-commit) and by mutation tests that each break one rule and must be caught: serving before
-applied reaches the read index (lease, ReadIndex and follower reads), serving before the
-NOOP, ReadIndex without its round, and lease reads without stickiness
+commit, a follower read arriving while its follower's request is out) and by mutation tests
+that each break one rule and must be caught: serving before applied reaches the read index
+(lease, ReadIndex and follower reads), serving before the NOOP, ReadIndex without its round,
+lease reads without stickiness, and a follower read joining the request already out
 (`tests/test_raft_read_sim.py`). Latency per read path (`python scripts/bench_reads.py`,
 three in-process nodes and the client on one event loop, Windows 11, Python 3.11, 6,000
 reads each, `artifacts/bench/reads-20261230-083442.json`; compare the paths, not the absolute

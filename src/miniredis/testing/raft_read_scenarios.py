@@ -10,7 +10,11 @@ reads or writes but the scenario's; n0 leads first.
   at n0 is refused (no majority acknowledges its round), unless it skips the round;
 * ``run_unlearned_commit``: n0 commits X with n1 (n2 is cut off) and is cut off before
   n1 learns that X is committed. n1 is elected: until its NOOP is applied its commit is
-  behind X, so a read it serves before then misses X.
+  behind X, so a read it serves before then misses X;
+* ``run_read_joins_inflight`` (M2e): follower n1 sends a ReadIndex request for read R1
+  and n0's answer (its commit then) is held. n0 then commits X with n2 while n1 is cut
+  off, and read R2 arrives at n1. R2 must wait for the next request; a follower that
+  lets it join the one already out serves it at the old index and misses X.
 """
 
 from __future__ import annotations
@@ -42,6 +46,40 @@ def _commit_write(sim: ReadSimulation, node_id: str, within_s: float = 2.0) -> b
     sim.client_write(node)
     x = node.log.last()
     return sim.run_until(sim.t + within_s, lambda: node.log.commit >= x)
+
+
+def run_read_joins_inflight(seed: int, **config: Any) -> dict[str, int]:
+    sim = _scenario(seed, **config)
+    n1, send = sim.node("n1"), sim.send
+    held: list[Any] = []
+
+    def hold(source: str, target: str, message: Any) -> None:
+        if target == "n1" and isinstance(message, tuple) and message[0] == "ri_reply" and not held:
+            held.append(message)
+        else:
+            send(source, target, message)
+
+    setattr(sim, "send", hold)  # noqa: B010  (restored below)
+    sim.client_read(n1)  # R1
+    request = sim.ri_out.get("n1")
+    if not sim.run_until(sim.t + 0.3, lambda: bool(held)):
+        raise Violation("n0 did not answer n1's ReadIndex request")
+    sim.cut.add(frozenset({"n0", "n1"}))
+    committed = _commit_write(sim, "n0", within_s=0.3)
+    x = sim.node("n0").log.commit
+    sim.client_read(n1)  # R2: X was committed before it arrived
+    window = int(committed and sim.ri_out.get("n1") is request and n1.log.applied < x)
+    before = sim.stats["follower"]
+    sim.handle(n1, "n0", held[0])  # a Violation here: R2 served at the old index
+    sim.cut.clear()
+    setattr(sim, "send", send)  # noqa: B010
+    sim.run_until(sim.t + 2.5)
+    return {
+        **sim.stats,
+        "x_committed": int(committed),
+        "window": window,
+        "served": sim.stats["follower"] - before,
+    }
 
 
 def run_deposed_lease(seed: int, **config: Any) -> dict[str, int]:

@@ -12,7 +12,12 @@ on the election simulator's fault model) with client reads at random nodes, serv
   until it has applied up to ``index``;
 * **a follower read**: the follower asks its leader for a read index (the leader
   answers with its commit at once while its lease holds, as for a lease read, otherwise
-  runs the ReadIndex steps), then serves once it has applied up to that index.
+  runs the ReadIndex steps), then serves once it has applied up to that index. Reads
+  are batched (P9 M2e): a follower has at most one ReadIndex request out; reads that
+  arrive meanwhile wait together and go in the next request, sent when the reply comes.
+  A read uses only a request sent after it arrived. A request not answered within
+  ``REQUEST_TIMEOUT_S`` is abandoned and its reads go in the next one; a node that does
+  not lead refuses a request, and its reads are refused.
 
 A read not served within 2 s is refused. Nodes apply committed entries after a random
 delay of up to ``apply_delay_s`` (a real node applies asynchronously), so a leader's
@@ -27,7 +32,8 @@ Checked at every read served (``Violation``), besides the log simulation's check
 Mutations (each must be caught): ``serve_before_applied`` (the given kinds of read
 serve without waiting until applied >= the read index; the lease skips its applied >=
 commit check), ``serve_before_noop`` (a leader serves before its NOOP is applied),
-``skip_confirmation`` (ReadIndex without a heartbeat round), and, with
+``skip_confirmation`` (ReadIndex without a heartbeat round), ``join_inflight`` (a
+follower read joins the ReadIndex request already out, M2e), and, with
 ``RaftCore.sticky`` patched off, ``check_leases=False`` lets a lease read without
 stickiness reach the read check. Scripted scenarios (``raft_read_scenarios``) open
 the windows random faults almost never open.
@@ -48,6 +54,7 @@ from miniredis.testing.raft_log_sim import LogNode, LogSimConfig, LogSimulation
 from miniredis.testing.raft_sim import SimNode, Violation
 
 READ_TIMEOUT_S = 2.0
+REQUEST_TIMEOUT_S = 0.5  # as raft_reads.ROUND_TIMEOUT_S
 
 
 @dataclass(frozen=True)
@@ -60,6 +67,7 @@ class ReadSimConfig(LogSimConfig):
     serve_before_applied: frozenset[str] = frozenset()
     serve_before_noop: bool = False  # mutation
     skip_confirmation: bool = False  # mutation
+    join_inflight: bool = False  # mutation: a follower read joins the request already out
     check_leases: bool = True  # False (with stickiness patched off): only the read check catches it
 
 
@@ -75,6 +83,7 @@ class Read:
     term: int = 0
     index: Position = ORIGIN
     since: float = 0.0  # the leader's clock when it took the index
+    members: list[Read] | None = None  # a follower's ReadIndex request: the reads it serves
 
 
 class ReadSimulation(LogSimulation):
@@ -84,6 +93,8 @@ class ReadSimulation(LogSimulation):
         self.rc = rc
         self.reads: list[Read] = []
         self.rids = itertools.count(1)
+        self.ri_open: dict[str, list[Read]] = {}  # per follower: reads for the next request
+        self.ri_out: dict[str, Read] = {}  # per follower: its request out (at most one)
         self.stats.update(lease=0, read_index=0, follower=0, refused_reads=0)
 
     def run(self) -> dict[str, int]:
@@ -130,13 +141,46 @@ class ReadSimulation(LogSimulation):
                 return
             read.at, read.term = node.id, core.term
         elif core.leader_id is not None and core.leader_id != node.id:
-            self.send(node.id, core.leader_id, ("ri", read))
             read.stage = "asked"
+            out = self.ri_out.get(node.id)
+            if out is not None and self.rc.join_inflight:
+                assert out.members is not None
+                out.members.append(read)  # the mutation: a request sent before it arrived
+            else:
+                self.ri_open.setdefault(node.id, []).append(read)
+                if out is None:
+                    self.send_request(node)
         else:
             self.stats["refused_reads"] += 1  # no leader elected yet
             return
         self.reads.append(read)
         self.progress()
+
+    def send_request(self, node: LogNode) -> None:
+        """One ReadIndex request for every read waiting at *node* (none out)."""
+        members = self.ri_open.pop(node.id, [])
+        leader = node.core.leader_id
+        if not members or leader is None or leader == node.id or not node.up:
+            return  # no leader to ask: the reads time out
+        request = Read(next(self.rids), node.id, self.t, ORIGIN, self.t + READ_TIMEOUT_S, "asked")
+        request.members = members
+        self.ri_out[node.id] = request
+        self.send(node.id, leader, ("ri", request))
+        self.at(self.t + REQUEST_TIMEOUT_S, "ri_timeout", node.id, request.rid)
+
+    def _on_ri_timeout(self, node_id: str, rid: int) -> None:
+        out = self.ri_out.get(node_id)
+        if out is not None and out.rid == rid:  # abandoned: its reads go in the next request
+            assert out.members is not None
+            del self.ri_out[node_id]
+            waiting = [r for r in out.members if r.stage == "asked" and self.t < r.deadline]
+            self.ri_open[node_id] = waiting + self.ri_open.get(node_id, [])
+            self.send_request(self.node(node_id))
+
+    def _request_done(self, node: LogNode, request: Read) -> None:
+        if self.ri_out.get(node.id) is request:
+            del self.ri_out[node.id]
+            self.send_request(node)
 
     def lease_holds(self, node: LogNode) -> bool:
         core, now = node.core, node.now(self.t)
@@ -170,12 +214,22 @@ class ReadSimulation(LogSimulation):
                 self.send(node.id, source, ("ri_reply", read, node.log.commit))  # no round
             elif core.role == LEADER and node.leading:
                 read.stage, read.at, read.term = "noop", node.id, core.term
+                self.reads.append(read)
                 self.progress()
-            return  # refused: the follower's read times out
-        if isinstance(message, tuple) and message[0] == "ri_reply":
-            read = message[1]
-            read.stage, read.at, read.index = "apply", read.origin, message[2]
-            self.reads.append(read)  # it left the list when the leader answered
+            else:
+                self.send(node.id, source, ("ri_refused", read))
+            return
+        if isinstance(message, tuple) and message[0] in ("ri_reply", "ri_refused"):
+            request = message[1]
+            assert isinstance(node, LogNode) and request.members is not None
+            for read in request.members:
+                if read.stage != "asked":
+                    continue
+                if message[0] == "ri_refused":
+                    read.deadline = self.t  # refused at the next progress
+                else:
+                    read.stage, read.at, read.index = "apply", read.origin, message[2]
+            self._request_done(node, request)
             self.progress()
             return
         super().handle(node, source, message)
@@ -186,7 +240,7 @@ class ReadSimulation(LogSimulation):
         waiting: list[Read] = []
         for read in self.reads:
             if self.t >= read.deadline:
-                self.stats["refused_reads"] += 1
+                self.stats["refused_reads"] += read.members is None  # a request is no read
                 continue
             if read.stage == "asked" or not self.step(read):
                 waiting.append(read)
@@ -199,7 +253,7 @@ class ReadSimulation(LogSimulation):
             return not node.up  # a crashed node forgets it (refused: the client times out)
         core = node.core
         if read.stage in ("noop", "confirm") and (core.role != LEADER or core.term != read.term):
-            self.stats["refused_reads"] += 1  # leadership lost
+            self.stats["refused_reads"] += read.members is None  # leadership lost
             return True
         if read.stage == "noop":
             if not (node.ready or self.rc.serve_before_noop):
