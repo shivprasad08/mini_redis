@@ -122,6 +122,8 @@ async def exec_(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) -
         )
     if outcome["decision"] == "UNKNOWN":
         return encode_error(f"UNCERTAIN transaction {outcome['txid']}: {outcome['reason']}")
+    if outcome.get("retry"):  # nothing was applied; the keys are about to be released
+        return encode_error(f"TRYAGAIN transaction {outcome['txid']} not committed: {outcome['reason']}")
     return encode_error(f"ERR transaction {outcome['txid']} aborted: {outcome['reason']}")
 
 

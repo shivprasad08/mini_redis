@@ -37,7 +37,9 @@ Supported commands
   no ledger record); only with ``--enable-debug-commands`` (demo of anti-entropy repair)
 
 Keys locked by a prepared, undecided transaction refuse GET/EXISTS and every
-write with ``-ERR key ... is locked by transaction <txid>``.
+write with ``-ERR key ... is locked by transaction <txid>``; keys a committed
+transaction locks until it is applied here, with ``-TRYAGAIN key ... is committed by
+transaction <txid> and not applied on this node yet``.
 * anything else                → ``-ERR unknown command '<name>'``
 
 Commit path (M17/M20)
@@ -66,6 +68,7 @@ from miniredis.protocol import (
     encode_error,
 )
 from miniredis.pubsub import PubSub
+from miniredis.redirect import not_applied_yet
 from miniredis.replication.replicator import Replicator
 from miniredis.storage import Store
 from miniredis.write_path import WriteIntent, WritePath
@@ -206,6 +209,8 @@ class Dispatcher:
         for key in keys:
             holder = self._txn.lock_holder(key)
             if holder is not None:
+                if self._txn.committed_holder(key) is not None:
+                    return encode_error(not_applied_yet(key, holder, "this node"))
                 return encode_error(
                     f"ERR key '{key.decode('utf-8', errors='replace')}' is locked by transaction {holder} "
                     "(prepared, waiting for its decision)"

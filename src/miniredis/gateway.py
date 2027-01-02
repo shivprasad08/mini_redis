@@ -11,7 +11,8 @@ Endpoints (JSON):
 * ``GET /members``   → 200 gossip members (ALIVE/SUSPECT/DEAD/LEFT), voter/learner, config epoch
 * ``POST /txn``      body ``{"ops": [{"op": "SET", "key", "value"} | {"op": "DEL", "key"}],
                      "watch": [optional keys]}`` → 200 ``{"committed": true, "results"}`` |
-                     409 ``{"committed": false, "txid", "reason"}`` (2PC abort) | 504 outcome unknown
+                     409 ``{"committed": false, "txid", "reason"}`` (2PC abort) | 503 (TRYAGAIN
+                     still refused after the client's retries, or with WATCH) | 504 outcome unknown
 * ``GET /txns``      → 200 transaction metrics and recent transactions (TXSTATUS on the primary)
 * ``GET /merkle``    → 200 Merkle root, key count and last repair of every node (MERKLE)
 * ``POST /repair/{node}`` → 200 repair statistics | 409 refused (e.g. the node is the primary) |
@@ -257,7 +258,9 @@ class Gateway:
         except ClusterUnavailableError as exc:
             return _json(503, {"error": str(exc)})
         except CommandError as exc:
-            return _json(400, {"error": str(exc)})
+            # TRYAGAIN with WATCH (not retried: a retry would WATCH the new versions)
+            busy = str(exc).startswith("TRYAGAIN")
+            return _json(503 if busy else 400, {"error": str(exc), **({"retry": True} if busy else {})})
         if outcome["committed"]:
             results = ["OK" if r == "OK" else r for r in outcome["results"]]
             return _json(

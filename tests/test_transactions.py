@@ -529,6 +529,46 @@ async def test_multi_command_errors(tcluster) -> None:
 # ── smart client and gateway ─────────────────────────────────────────
 
 
+async def test_a_committed_transaction_not_yet_applied_on_a_node_answers_tryagain(tcluster) -> None:
+    """A COMMIT keeps its keys locked on a node until that node applies the TXN entry,
+    which can trail the client's reply. A follow-up transaction on those keys then gets a
+    retryable -TRYAGAIN (nothing applied, counted as "applying"), not a conflict abort;
+    single-key commands there get TRYAGAIN too, and the smart client retries through it."""
+    from miniredis.smart_client import SmartClient
+
+    cluster = await tcluster()  # async: node-a applies at append, node-b never gets the entry
+    cluster.faults.block("node-a", "node-b", {"AppendEntries"})
+    async with cluster.session("node-a") as s:
+        assert await s.transaction([("SET", "acct:x", "1")]) == ["OK"]
+        first = cluster.last_txid()
+        b = cluster.nodes["node-b"].txn
+        await _wait_until_or_dump(
+            cluster, lambda: b.committed_holder(b"acct:x") == first, 5, "node-b committed, not applied"
+        )
+        reply = await s.transaction([("SET", "acct:x", "2")])
+    assert isinstance(reply, RespError) and reply.startswith("TRYAGAIN transaction "), reply
+    assert f"key 'acct:x' is committed by transaction {first} and not applied on node-b yet" in reply
+    assert await cluster.get("node-a", "acct:x") == b"1"
+    second = cluster.last_txid()
+    await _wait_until_or_dump(
+        cluster, lambda: all(cluster.state(n, second) == "ABORTED" for n in CORE), 5, "aborted everywhere"
+    )
+    assert (await cluster.txstatus("node-a"))["metrics"]["aborts"] == {"applying": 1}
+    single = cluster.nodes["node-b"].dispatcher.locked(b"acct:x")  # its refusal for GET/SET/...
+    assert (
+        single
+        == f"-TRYAGAIN key 'acct:x' is committed by transaction {first} and not applied on this node yet\r\n".encode()
+    )
+
+    client = SmartClient([f"127.0.0.1:{cluster.tcp[n]}" for n in CORE], max_attempts=10, backoff=0.1)
+    pending = asyncio.ensure_future(client.transaction([("SET", "acct:x", "4")]))
+    await asyncio.sleep(0.3)
+    assert not pending.done(), "still retrying while node-b has not applied the first"
+    cluster.faults.heal()
+    assert await asyncio.wait_for(pending, 10) == {"committed": True, "results": ["OK"]}
+    assert client.rediscoveries == 0, "TRYAGAIN for a committed lock keeps the leader"
+
+
 async def test_smart_client_and_gateway_transactions(tcluster) -> None:
     from miniredis.gateway import serve
     from miniredis.smart_client import SmartClient

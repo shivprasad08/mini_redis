@@ -5,7 +5,9 @@ transaction; otherwise append a durable PREPARE record, lock the keys and vote
 YES. Locked keys refuse every read and write, so a prepared-but-undecided value
 is never visible. ABORT releases the keys. COMMIT keeps them locked until the
 transaction's ``TXN`` replication entry is applied (or a state sync from a
-primary that applied it), so the values appear all at once.
+primary that applied it), so the values appear all at once. Until then a PREPARE on
+those keys votes NO with a ``TRYAGAIN`` reason (the coordinator answers TRYAGAIN, not
+an abort for a conflict): the keys are about to be released.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from collections.abc import Callable
 from typing import Any
 
 from miniredis.ledger import LedgerWriteError, unb64
+from miniredis.redirect import not_applied_yet
 from miniredis.txn.ops import decode_ops, encode_ops
 from miniredis.txn.proto import txn_pb2
 from miniredis.txn.types import (
@@ -55,6 +58,13 @@ class Participant:
         txid = self.locks.get(key)
         txn = self.txns.get(txid) if txid is not None else None
         return txid if txn is not None and txn.state == PREPARED else None
+
+    def committed_holder(self, key: bytes) -> str | None:
+        """The COMMITTED transaction still locking *key*: its TXN entry is not applied here
+        yet (it will be; a refusal for it is TRYAGAIN, not a conflict)."""
+        txid = self.locks.get(key)
+        txn = self.txns.get(txid) if txid is not None else None
+        return txid if txn is not None and txn.state == COMMITTED else None
 
     def get(self, txid: str) -> Txn | None:
         return self.txns.get(txid)
@@ -210,6 +220,8 @@ class Participant:
         for _, key, _ in ops:
             holder = self.locks.get(key)
             if holder is not None and holder != txid:
+                if self.committed_holder(key) is not None:
+                    return False, not_applied_yet(key, holder, self.node_id), None
                 return False, f"key '{key.decode(errors='replace')}' is locked by transaction {holder}", None
         txn = Txn(txid, coordinator, epoch, list(ops), list(participants))
         try:

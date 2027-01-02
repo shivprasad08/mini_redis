@@ -175,7 +175,7 @@
     "GET",
     "a"
    ],
-   "reply": "-ERR key 'a' is locked by transaction 1-1 (prepared, waiting for its decision)\r\n"
+   "reply": "-TRYAGAIN key 'a' is committed by transaction 1-1 and not applied on this node yet\r\n"
   }
  ],
  "exec_commit_with_replicator": [

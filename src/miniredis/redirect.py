@@ -13,6 +13,11 @@ are off).
 * ``-TRYAGAIN server busy, too many writes in flight``: this node leads but already has
   ``max_writes_in_flight`` writes appended and not answered (admission control, P9);
   nothing was applied, retry after a backoff. Reads are still served.
+* ``-TRYAGAIN key 'k' is committed by transaction <txid> and not applied on <node> yet``
+  (2PC, any node): a committed transaction keeps its keys locked on a node until that
+  node applies its ``TXN`` entry, which can trail the client's reply by a replication
+  round trip. Nothing was applied; retry (a follow-up EXEC on the same keys gets it as
+  ``-TRYAGAIN transaction <txid> not committed: key ...``).
 
 Not ``MOVED``, which in Redis Cluster means a slot redirect. Installed only on nodes
 that replicate through the Raft log (``replication.log_wiring``); Bully and Ring nodes
@@ -29,6 +34,14 @@ NOT_READY = "TRYAGAIN leader not ready yet"
 STOPPING = "TRYAGAIN node is shutting down"
 BUSY = "TRYAGAIN server busy, too many writes in flight"
 LEADER = "LEADER"
+APPLYING = "and not applied on"  # the 2PC refusal below: the client keeps its leader
+
+
+def not_applied_yet(key: bytes, txid: str, where: str) -> str:
+    """The refusal for a key a COMMITTED transaction still locks until its TXN entry is
+    applied *where* (error text without '-')."""
+    name = key.decode("utf-8", errors="replace")
+    return f"TRYAGAIN key '{name}' is committed by transaction {txid} {APPLYING} {where} yet"
 
 
 @dataclass

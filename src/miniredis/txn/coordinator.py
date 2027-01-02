@@ -38,6 +38,10 @@ from miniredis.txn.types import (
     TxnUncertain,
 )
 
+# A NO vote with this prefix: a committed transaction still holds the keys there until
+# it is applied (``redirect.not_applied_yet``); the EXEC answers TRYAGAIN.
+_TRYAGAIN = "TRYAGAIN "
+
 
 class Coordinator:
     def __init__(
@@ -115,12 +119,13 @@ class Coordinator:
     async def _execute(self, txn: Txn, watch: dict[bytes, Any]) -> dict[str, Any]:
         participant = self._participant
 
-        def outcome(results: list[int] | None = None) -> dict[str, Any]:
+        def outcome(results: list[int] | None = None, retry: bool = False) -> dict[str, Any]:
             return {
                 "txid": txn.txid,
                 "decision": "COMMIT" if txn.state == COMMITTED else "ABORT",
                 "reason": txn.reason,
                 "results": results,
+                "retry": retry,  # aborted only because a committed one is not applied yet
             }
 
         changed = self._watch_changed(watch)
@@ -138,16 +143,17 @@ class Coordinator:
             txn.txid, self.node_id, txn.epoch, txn.ops, txn.participants
         )
         if not yes:
+            applying = reason.startswith(_TRYAGAIN)
             txn.state, txn.reason, txn.votes = (
                 ABORTED,
-                f"{self.node_id} voted NO: {reason}",
+                reason.removeprefix(_TRYAGAIN) if applying else f"{self.node_id} voted NO: {reason}",
                 {self.node_id: f"NO: {reason}"},
             )
             txn.decided_ms = int(time.time() * 1000)
             if txn.txid not in participant.txns:
                 participant.remember(txn)
-            self.abort_count("participant_no")
-            return outcome()
+            self.abort_count("applying" if applying else "participant_no")
+            return outcome(retry=applying)
         txn = participant.txns[txn.txid]
         txn.votes[self.node_id] = "YES"
         await self._hook("local_prepared", txn)
@@ -166,10 +172,13 @@ class Coordinator:
         for node_id, vote_yes, vote_reason, category in replies:
             txn.votes[node_id] = "YES" if vote_yes else f"NO: {vote_reason}"
             if not vote_yes and failure is None:
-                failure = (
-                    f"{node_id} voted NO: {vote_reason}" if category == "participant_no" else vote_reason,
-                    category,
-                )
+                if category == "participant_no" and vote_reason.startswith(_TRYAGAIN):
+                    failure = (vote_reason.removeprefix(_TRYAGAIN), "applying")
+                else:
+                    failure = (
+                        f"{node_id} voted NO: {vote_reason}" if category == "participant_no" else vote_reason,
+                        category,
+                    )
         await self._hook("votes_collected", txn)
 
         # Decide, with no await between the checks and the durable record.
@@ -200,4 +209,4 @@ class Coordinator:
         else:
             self.abort_count(failure[1] if failure else "other")
         await self._peers.broadcast_decision(txn, decision, reason)
-        return outcome(results)
+        return outcome(results, retry=failure is not None and failure[1] == "applying")

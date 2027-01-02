@@ -59,7 +59,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from miniredis.protocol import CommandParser, ErrorReply, encode_array, encode_bulk_string
-from miniredis.redirect import BUSY, parse_leader
+from miniredis.redirect import APPLYING, BUSY, parse_leader
 from miniredis.sessions import WRAPPABLE
 from miniredis.smart_client_sessions import (  # noqa: F401  (re-exported)
     ClusterUnavailableError,
@@ -260,10 +260,11 @@ class SmartClient(SessionWrites):
         return True
 
     def _forget_primary_unless_busy(self, message: str) -> None:
-        """After a retryable refusal: rediscover, unless the leader is only busy."""
+        """After a retryable refusal: rediscover, unless the leader is only busy or a
+        committed transaction's keys are not released yet (2PC)."""
         if BUSY in message:
             self.busy_refusals += 1
-        else:
+        elif APPLYING not in message:
             self.primary = None
             self.rediscoveries += 1
 

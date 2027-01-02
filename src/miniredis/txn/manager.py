@@ -152,6 +152,10 @@ class TxnManager:
         """The PREPARED (undecided) transaction locking *key*, if any."""
         return self._participant.undecided_holder(key)
 
+    def committed_holder(self, key: bytes) -> str | None:
+        """The COMMITTED transaction locking *key* until it is applied here, if any."""
+        return self._participant.committed_holder(key)
+
     def get(self, txid: str) -> Txn | None:
         return self._participant.get(txid)
 
