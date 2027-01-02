@@ -437,6 +437,7 @@ class WriteLedger:
         self.anchor: Callable[[], Any] | None = None  # P7: VERIFY checks the log continues this snapshot
         self.segment_bytes = segment_bytes or 16 * 1024 * 1024  # P7: rotate here (ledger_segments)
         self.segments: list[Any] = []  # ledger_segments.Segment, oldest first; the last is appended to
+        self.log_end = 0  # end offset of the last record that changed the log (op, truncate)
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -586,7 +587,9 @@ class WriteLedger:
             "prev": self._state.head,
         }
         ledger_log.stamp(payload, ts_ms if entry else 0)
-        return self._append(payload)
+        record = self._append(payload)
+        self.log_end = record.end_offset
+        return record
 
     def append_commit(self, position: tuple[int, int]) -> LedgerRecord | None:
         """Mark every log entry up to *position* committed (None if it already is)."""
@@ -601,7 +604,9 @@ class WriteLedger:
         adopt = ledger_log.head_at(self._state, position)
         if adopt is None:
             raise LedgerWriteError(f"cannot truncate to {position}: committed or not in the log")
-        return self._append(ledger_log.truncate_payload(self._state.head, position, adopt))
+        record = self._append(ledger_log.truncate_payload(self._state.head, position, adopt))
+        self.log_end = record.end_offset
+        return record
 
     @property
     def committed(self) -> tuple[int, int]:
@@ -708,6 +713,11 @@ class WriteLedger:
     async def wait_durable(self, record: LedgerRecord) -> None:
         """Return once *record* meets the policy's acknowledgement rule (raises if it cannot)."""
         await self._commit.wait(record.end_offset)
+
+    async def wait_log_durable(self) -> None:
+        """Once every record that changed the log (entries, truncations) meets that rule;
+        commit markers and other records written after the last one are not waited for."""
+        await self._commit.wait(self.log_end)
 
     # ── verification ─────────────────────────────────────────────────
 

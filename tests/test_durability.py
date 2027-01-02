@@ -207,9 +207,22 @@ async def test_quorum_ok_means_the_leader_and_a_replica_fsynced_the_write(pclust
     it: node-b's ack for the SET left with the entry's end offset already fsynced. (Not
     "everything node-b wrote is durable": the commit marker it writes on learning the
     commit is not waited for, and it can be written before the client reads +OK: macOS
-    py3.11, CI run 52569123657, durable 703 = the entry's end, written 893 = the marker.)"""
+    py3.11, CI run 52569123657, durable 703 = the entry's end, written 893 = the marker.)
+
+    The gates go in only once every node has committed the leader's log and made all it
+    wrote durable: a gate installed earlier can be entered by node-c's fsync of the
+    NOOP's commit marker, not by the SET (under load, 6 runs in 180)."""
     cluster = await pcluster(write_mode="quorum")
     a, b, c = (cluster.nodes[n] for n in ("node-a", "node-b", "node-c"))
+    last = a.election.node_log.last()
+    await _wait_until(
+        lambda: all(
+            n.election.node_log.commit == last and n.ledger._commit.durable == n.ledger._commit.written
+            for n in (a, b, c)
+        ),
+        5,
+        "every node committed the leader's log, everything written durable",
+    )
     ends = {node.node_id: _entry_ends(node) for node in (a, b, c)}
     b_acks = _acks(b)
     replicas = {n: _gate(cluster.nodes[n]) for n in ("node-b", "node-c")}

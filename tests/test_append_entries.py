@@ -202,10 +202,10 @@ async def test_entries_wait_while_a_snapshot_is_installed(follower: Follower) ->
 
 
 async def test_the_acknowledgement_waits_for_durability(follower: Follower, monkeypatch) -> None:
-    async def not_durable(record) -> None:
+    async def not_durable() -> None:
         raise LedgerWriteError("fsync failed")
 
-    monkeypatch.setattr(follower.ledger, "wait_durable", not_durable)
+    monkeypatch.setattr(follower.ledger, "wait_log_durable", not_durable)
     reply = await follower.append(1, (0, 0), [_noop(1)])
     assert not reply.success
 

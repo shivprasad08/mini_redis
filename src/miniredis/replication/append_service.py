@@ -143,7 +143,7 @@ class AppendEntriesService:
         prev = (request.prev_term, request.prev_seq)
         entries = [entry_from_proto(e) for e in request.entries]
         try:
-            result, record = node_log.accept(prev, entries, (request.commit_term, request.commit_seq))
+            result, _record = node_log.accept(prev, entries, (request.commit_term, request.commit_seq))
             applied = node_log.apply_committed()
             if result.success:  # P6 stale reads: caught up once the leader's commit is applied
                 node_log.heard((request.commit_term, request.commit_seq), time.monotonic())
@@ -180,10 +180,12 @@ class AppendEntriesService:
         ledger = getattr(self, "_ledger", None)
         if ledger is not None:
             try:
-                # Acknowledged entries survive a crash: this request's records, and those
-                # of entries it only matched (already in memory, e.g. a resent request)
-                # that the writer has not made durable yet (P9 b; before, their fsync).
-                await (ledger.wait_durable(record) if record is not None else ledger.wait_written())
+                # An acknowledged log survives a crash: every record that changed it (this
+                # request's entries or truncation, and those of entries it only matched, e.g.
+                # a resent request) is durable first (P9 b). A truncation acknowledged before
+                # its record is durable could bring deleted entries back after a crash. Commit
+                # markers are not waited for.
+                await ledger.wait_log_durable()
             except LedgerWriteError as exc:
                 logger.error(
                     "Node %s: entries from %s not durable: %s", self._node_id, request.leader_id, exc

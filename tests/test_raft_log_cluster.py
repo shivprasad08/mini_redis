@@ -409,6 +409,61 @@ async def test_a_follower_acknowledges_entries_it_only_matched_once_they_are_dur
     assert (await asyncio.wait_for(first, 5)).success and (await asyncio.wait_for(resent, 5)).success
 
 
+async def _durable_entry(follower, log):
+    """A committed follower takes one more entry X from a direct request; returns X once
+    everything the follower wrote is durable."""
+    last = log.last()
+    entry = Entry(last[0], last[1] + 1, Write("SET", b"x", b"1"))
+    request = _append(follower, last, [entry], last)
+    assert (await asyncio.wait_for(follower.replica_servicer.AppendEntries(request, None), 5)).success
+    commit = follower.ledger._commit
+    await _wait_until(lambda: commit.durable == commit.written, 5, "the follower's records durable")
+    return entry
+
+
+async def test_a_commit_only_request_is_answered_before_the_commit_marker_is_durable(pcluster) -> None:  # noqa: F811
+    """The success waits for the records that changed the log (entries, truncations), not
+    for a commit marker: a heartbeat that only moves the commit is answered while the
+    marker's fsync is still running. Before, a reply waited for everything written, and
+    a slow marker fsync held back the replies the leader needs to send new entries."""
+    cluster = await pcluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
+    follower, log = await _committed_follower(cluster)
+    entry = await _durable_entry(follower, log)
+    fsync = _gate(follower)
+    request = _append(follower, entry.position, [], entry.position)
+    commit_only = asyncio.ensure_future(follower.replica_servicer.AppendEntries(request, None))
+    await _wait_until(fsync.entered.is_set, 5, "the commit marker's fsync started")
+    done, _ = await asyncio.wait({commit_only}, timeout=2)
+    assert done, "the commit-only request waited for the commit marker's fsync"
+    reply = commit_only.result()
+    assert reply.success and (reply.match_term, reply.match_seq) == entry.position
+    assert log.commit == entry.position and not fsync.gate.is_set()
+    fsync.gate.set()
+
+
+async def test_a_follower_acknowledges_only_once_its_last_truncation_is_durable(pcluster) -> None:  # noqa: F811
+    """A truncate record changes the log as an entry does: a success sent before it is
+    durable, then a crash, and the dropped entries are back in the log. The success waits
+    for the last record that changed the log, a truncation included. (A truncation by
+    AppendEntries is always followed by the entry it makes room for; a truncation is the
+    last such record after a node drops entries it never sent, done here by hand.)"""
+    cluster = await pcluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
+    follower, log = await _committed_follower(cluster)
+    entry = await _durable_entry(follower, log)
+    last = log.log.before(entry.position)
+    fsync = _gate(follower)
+    follower.ledger.append_truncate(last)  # as NodeLog.drop_unsent does
+    assert [e.position for e in log.log.truncate_after(last)] == [entry.position]
+    await _wait_until(fsync.entered.is_set, 5, "the truncate record's fsync started")
+    request = _append(follower, last, [], last)
+    matched = asyncio.ensure_future(follower.replica_servicer.AppendEntries(request, None))
+    await asyncio.sleep(0.2)
+    assert not matched.done(), "a success before the truncate record is durable"
+    fsync.gate.set()
+    reply = await asyncio.wait_for(matched, 5)
+    assert reply.success and (reply.match_term, reply.match_seq) == last
+
+
 async def test_a_halted_follower_catches_up_after_a_restart_without_a_new_write(pcluster) -> None:  # noqa: F811
     """The never_sent rejoin stall: node-c halts, the leader commits a write with node-b,
     node-c restarts from its disk and must catch up from the leader's retries alone."""
