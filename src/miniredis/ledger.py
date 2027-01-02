@@ -366,10 +366,8 @@ class VerifyReport:
 
 
 def scan(data: bytes) -> tuple[list[LedgerRecord], ChainState, int]:
-    """Validate *data* (whole file contents). Returns records, chain state, torn-tail size.
-
-    Raises LedgerCorruptionError for any invalid complete record.
-    """
+    """Validate *data* (whole file contents). Returns records, chain state, torn-tail size;
+    raises LedgerCorruptionError for any invalid complete record."""
     state = ChainState()
     records: list[LedgerRecord] = []
     complete_end = data.rfind(b"\n") + 1
@@ -536,9 +534,12 @@ class WriteLedger:
         return self._commit.failure
 
     @property
-    def durable_offset(self) -> int:
-        """Every byte of the file before this offset has been fsynced."""
+    def durable_offset(self) -> int:  # every byte of the file before this offset has been fsynced
         return self._commit.durable
+
+    @property
+    def group_commit(self) -> GroupCommit:  # P9 a4: the Raft leader listens for durable offsets
+        return self._commit
 
     def head(self) -> dict[str, Any]:
         state = self._state
@@ -686,9 +687,8 @@ class WriteLedger:
         return self._append(payload)
 
     def _append(self, payload: dict[str, Any]) -> LedgerRecord:
-        """Check, write and flush one record (``ledger_append``: own records encoded once and
-        checked cheaply); its fsync follows on the ledger's thread. Synchronous on purpose:
-        callers append and apply with no await in between."""
+        """Check, write and flush one record (``ledger_append``); its fsync follows on the
+        ledger's thread. Synchronous on purpose: callers append and apply with no await between."""
         if self._commit.failure is not None:
             raise LedgerWriteError(f"ledger unavailable after earlier failure: {self._commit.failure}")
         if self._file is None:

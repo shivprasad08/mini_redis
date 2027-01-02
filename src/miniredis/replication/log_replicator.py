@@ -11,7 +11,8 @@ queries, membership updates) and replaces the write path:
   wakes the senders; ``outcome`` waits until it is committed and applied, or
   for the deadline. In async mode (``speculative``) the leader applies the write
   as it appends it and the caller replies once it is durable here (option A:
-  followers apply at commit; a failover can lose it, item (e));
+  followers apply at commit; a failover can lose it, item (e)). The waits share
+  one timer (``deadlines``, P9 a4);
 * one sender per follower, one request in flight: it sends the entries after
   the follower's ``next`` position with the leader's commit, follows the
   follower's hint (its commit position) after a refusal, streams a snapshot
@@ -23,7 +24,8 @@ queries, membership updates) and replaces the write path:
   followers learn the commit a few milliseconds late, never a heartbeat late;
 * the commit is the highest position a majority of voters hold, current-term
   entries only (``raft_log.commit_position``), counting the leader's own
-  entries once they are durable;
+  entries once they are durable: one call per fsync counts every entry it covers
+  (``GroupCommit.durable_listeners``, P9 a4), not one task per entry;
 * ``transmitted`` tells whether an entry may have reached any peer: one that
   surely did not can be dropped and answered "not applied". A request's entries
   count as transmitted from the moment it is handed to the link, whatever happens
@@ -40,14 +42,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Callable, Collection
 from typing import Any
 
-from miniredis.ledger import LedgerWriteError
 from miniredis.ledger_log import NOOP
 from miniredis.links import NotSent
 from miniredis.replication import expiry
 from miniredis.replication.append_service import entry_to_proto
+from miniredis.replication.deadlines import Deadlines
 from miniredis.replication.node_log import NodeLog, OutcomeUnknown, Write
 from miniredis.replication.proto import replication_pb2
 from miniredis.replication.raft_log import ORIGIN, Entry, Position, commit_position
@@ -85,6 +88,11 @@ class LogReplicator(SnapshotSender, Replicator):
         self._ready = False
         self._closed = False
         self._durable: Position = node_log.last()
+        self._unsynced: deque[tuple[int, Entry]] = deque()  # (record end offset, own entry) not yet durable
+        self._deadlines = Deadlines()
+        self._sync = node_log.ledger.group_commit if node_log.ledger is not None else None
+        if self._sync is not None:
+            self._sync.durable_listeners.append(self._on_durable)
         self._next: dict[str, Position] = {}  # target address -> entries are sent after this
         self._match: dict[str, Position] = {}  # node id -> highest position known replicated
         self._sent: dict[str, Position] = {}  # target -> highest position possibly transmitted
@@ -137,22 +145,19 @@ class LogReplicator(SnapshotSender, Replicator):
         if self._closed:
             raise NotLeading("node is not primary")
         entry, record, future = self.node_log.append(self._epoch, write, apply, speculative)
-        if record is None or self.node_log.ledger is None:
-            self._durable = entry.position
+        sync = self._sync
+        if record is None or sync is None or record.end_offset <= sync.durable or not sync.acks_wait:
+            self._durable = entry.position  # durable already, or the policy does not wait (interval)
             self._advance()
-        else:
-            self._spawn(self._when_durable(entry, record))
+        elif sync.failure is None:  # after a failure it never counts: the ledger halts the node
+            self._unsynced.append((record.end_offset, entry))
         self._kick(fresh=True)
         return entry, future, record
 
-    @staticmethod
-    async def outcome(future: asyncio.Future[Any], timeout_s: float) -> Any:
+    async def outcome(self, future: asyncio.Future[Any], timeout_s: float) -> Any:
         """The *apply* result of a proposed entry: its exception if it raised;
         ``OutcomeUnknown`` past *timeout_s* (the entry stays in the log)."""
-        try:
-            return await asyncio.wait_for(asyncio.shield(future), timeout_s)
-        except TimeoutError:
-            raise OutcomeUnknown(f"not committed within {timeout_s:g}s") from None
+        return await self._deadlines.wait(future, timeout_s)
 
     def match_of(self, node_id: str) -> Position:
         """The highest position *node_id* is known to hold (ORIGIN if none)."""
@@ -211,16 +216,17 @@ class LogReplicator(SnapshotSender, Replicator):
         self._durable = min(self._durable, self.node_log.last())
         return True
 
-    async def _when_durable(self, entry: Entry, record: Any) -> None:
-        try:
-            await self.node_log.ledger.wait_durable(record)
-        except LedgerWriteError:
-            return  # the ledger halts the node; the entry is never counted
-        position = entry.position
-        log = self.node_log.log
-        # the same entry, not one appended at its position after it was dropped
-        if position > self._durable and position in log._index and log.entry(position) is entry:
-            self._durable = position
+    def _on_durable(self, offset: int) -> None:
+        """The ledger is durable up to *offset* (once per fsync, on the loop): every own
+        entry whose record ends by then counts, then the commit is recomputed once."""
+        log, newest = self.node_log.log, None
+        while self._unsynced and self._unsynced[0][0] <= offset:
+            entry = self._unsynced.popleft()[1]
+            # the same entry, not one appended at its position after it was dropped
+            if entry.position in log._index and log.entry(entry.position) is entry:
+                newest = entry.position
+        if newest is not None and newest > self._durable:
+            self._durable = newest
             self._advance()
 
     def _advance(self) -> None:
@@ -394,9 +400,13 @@ class LogReplicator(SnapshotSender, Replicator):
 
     async def aclose(self) -> None:
         self._closed = True
+        if self._sync is not None and self._on_durable in self._sync.durable_listeners:
+            self._sync.durable_listeners.remove(self._on_durable)
+        self._unsynced.clear()
         if self.node_log.leader_term == self._epoch:
             self.node_log.leader_term = None  # from here only a leader's AppendEntries truncates
         self.node_log.abandon(OutcomeUnknown("the leader stepped down"))
+        self._deadlines.close()
         tasks = [*self._senders.values(), *self._tasks]
         self._senders.clear()
         for task in tasks:

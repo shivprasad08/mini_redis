@@ -14,6 +14,9 @@ concurrent writes share fsyncs; one fsync per ledger runs at a time.
 A failed write or fsync is final (fail-stop): every waiter fails, later waits fail,
 and the failure listener runs once (``miniredis.fail_stop`` halts the node).
 
+``durable_listeners`` run on the loop after each successful fsync with the new durable
+offset (P9 a4: the Raft leader counts its own entries once per fsync, not per entry).
+
 Segments (P7, ``ledger_segments``): offsets are logical, counted across every segment
 written since the ledger opened. When the ledger rotates to a new segment file
 (:meth:`GroupCommit.rotate`), the next fsync first fsyncs the retired file to its end,
@@ -45,6 +48,7 @@ class GroupCommit:
         self.acks_wait = acks_wait
         self.fsync: Callable[[int], None] = _fsync  # tests replace it to slow down or fail fsyncs
         self.on_failure: Callable[[str], None] | None = None
+        self.durable_listeners: list[Callable[[int], None]] = []  # P9 a4: on the loop, after each fsync
         self.written = 0  # end offset of the last record written and flushed
         self.durable = 0  # every byte before this offset has been fsynced
         self.failure: str | None = None
@@ -203,3 +207,5 @@ class GroupCommit:
             else:
                 remaining.append((end, future))
         self._waiters = remaining
+        for listener in list(self.durable_listeners):
+            listener(self.durable)

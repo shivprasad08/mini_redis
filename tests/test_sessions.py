@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import threading
 import time
 from typing import Any
 
@@ -182,6 +183,22 @@ async def _quorum_cluster(cluster_factory, tmp_path) -> LocalCluster:  # noqa: F
     return cluster
 
 
+def _hold_fsyncs(node: Any, monkeypatch) -> threading.Event:
+    """*node*'s ledger becomes durable no further until the returned event is set: its
+    fsyncs wait, on the ledger's thread (a stuck disk). Bounded, so a failing test's
+    teardown (which lets a running fsync finish) cannot hang."""
+    release = threading.Event()
+    sync = node.election.node_log.ledger.group_commit
+    fsync = sync.fsync
+
+    def held(fd: int) -> None:
+        release.wait(60)
+        fsync(fd)
+
+    monkeypatch.setattr(sync, "fsync", held)
+    return release
+
+
 def _tables_agree(cluster: LocalCluster) -> bool:
     states = [cluster.nodes[n].store.sessions.state() for n in cluster.nodes]
     return all(s == states[0] for s in states)
@@ -232,15 +249,7 @@ async def _unknown_then_failover(
     client = (await _send(cluster, "node-a", "SESSION", "OPEN")).decode()
     await _wait_until(lambda: _tables_agree(cluster), 5, "the session reached every node")
     node_a, node_b = cluster.nodes["node-a"], cluster.nodes["node-b"]
-    release = asyncio.Event()
-    ledger = node_a.election.node_log.ledger
-    durable = ledger.wait_durable
-
-    async def held(record: Any) -> Any:
-        await release.wait()
-        return await durable(record)
-
-    monkeypatch.setattr(ledger, "wait_durable", held)
+    release = _hold_fsyncs(node_a, monkeypatch)
     cluster.faults.block("node-a", "node-c", {"AppendEntries"})
     before = node_b.election.node_log.last()
     reply = await _send(cluster, "node-a", "REQ", client, "1", "0", "SET", key, value)
@@ -476,15 +485,7 @@ async def test_the_smart_client_applies_a_write_once_across_a_real_failover(
 
         monkeypatch.setattr(store, "set", counting)
     node_a, node_b = cluster.nodes["node-a"], cluster.nodes["node-b"]
-    release = asyncio.Event()
-    ledger = node_a.election.node_log.ledger
-    durable = ledger.wait_durable
-
-    async def held(record: Any) -> Any:
-        await release.wait()
-        return await durable(record)
-
-    monkeypatch.setattr(ledger, "wait_durable", held)
+    release = _hold_fsyncs(node_a, monkeypatch)
     cluster.faults.block("node-a", "node-c", {"AppendEntries"})
     write = asyncio.create_task(client.set("k", "v"))
     try:

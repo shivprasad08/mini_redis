@@ -41,6 +41,7 @@ import atexit
 import collections
 import faulthandler
 import gc
+import inspect
 import json
 import os
 import sys
@@ -241,18 +242,19 @@ def _install() -> None:
     WritePath.acknowledge = acknowledge_timed
 
     outcome = LogReplicator.outcome
+    static = isinstance(inspect.getattr_static(LogReplicator, "outcome"), staticmethod)  # before P9 a4
 
-    async def outcome_timed(future: Any, timeout_s: float) -> Any:
+    async def outcome_timed(*args: Any) -> Any:  # (future, timeout_s), after a4 with self first
         started = time.perf_counter()
         try:
-            return await outcome(future, timeout_s)
+            return await outcome(*args)
         finally:
             waited = time.perf_counter() - started
             add("quorum_waits")
             add("quorum_wait_s", waited)
             sample("quorum_wait_ms", round(waited * 1000, 3))
 
-    LogReplicator.outcome = staticmethod(outcome_timed)
+    setattr(LogReplicator, "outcome", staticmethod(outcome_timed) if static else outcome_timed)  # noqa: B010
 
     propose = LogReplicator.propose
 
