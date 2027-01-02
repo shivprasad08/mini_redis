@@ -43,6 +43,7 @@ from typing import Any
 
 import grpc
 
+from miniredis import gc_freeze
 from miniredis.ledger import ChainState, LedgerWriteError
 from miniredis.replication.proto import replication_pb2
 from miniredis.replication.raft_log import Position
@@ -107,6 +108,7 @@ class Installer:
                 log.installing = False
             self.installed += 1
             logger.info("Node %s installed the leader's snapshot at %s", self.compactor.node_id, position)
+            gc_freeze.after_load("a snapshot install", collect=False)  # P9 M2f: freeze only
             return True, position
 
     def _stale(self, position: Position) -> bool:

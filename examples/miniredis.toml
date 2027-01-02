@@ -62,6 +62,7 @@ fsync_policy = "always"         # "always" | "batch" | "interval"               
 # snapshot_log_entries = 100000     # ... or this many applied entries         (--snapshot-log-entries)
 # snapshot_trailing_entries = 1000  # applied entries kept for lagging followers (--snapshot-trailing-entries)
 # snapshot_hold_ms = 500            # async leader: longest hold of early applies (--snapshot-hold-ms)
+gc_freeze = true                # after loading its state, freeze it for the GC: full collections skip it   (--gc-freeze / --no-gc-freeze)
 
 # ── teaching and demo knobs ───────────────────────────────────────────────────
 lab_mode = true                 # teaching mechanisms (RA locks, SNAPSHOT, time sync, ring,  (--lab-mode /

@@ -498,6 +498,17 @@ under peak load (about 30-80 here) refuses writes that would have been served; s
 (a GC pause, a slow fsync) can still refuse a few writes just below the ceiling (0-2% at
 2,600 writes/s here).
 
+**GC pauses with a large keyspace.** A full (gen-2) collection walks every object the GC
+tracks, and the Merkle tree keeps a set of keys per bucket, so with 1M keys a full collection
+paused the event loop for 59-124 ms (`python scripts/bench_gc.py`; more when a snapshot capture's
+objects are alive too). After loading its state (startup recovery, or a snapshot install on a
+follower) a server process moves every live object into the GC's permanent generation
+(`gc.freeze()`), which collections skip: 6-7 ms at 1M keys, and all GC time over 20 s of writes
+went from 158-309 ms to 16-18 ms. Startup also runs one full collection first (41-68 ms at 1M
+keys, before anything is served); a snapshot install only freezes, so its garbage cycles, if
+any, are never collected (bounded by one install). `--no-gc-freeze` turns it off. Only the
+server process freezes, not nodes started in-process (tests), because freezing is process-wide.
+
 **Security note:** client ids are log positions, so they are guessable. Until sessions are
 bound to authenticated clients (P13), a client that guesses another's id and `seq` can read that
 request's cached reply or exhaust its session.

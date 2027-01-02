@@ -100,6 +100,7 @@ class NodeConfig:
     merkle_repair: bool = True  # anti-entropy: diff Merkle trees before falling back to a full snapshot
     enable_debug_commands: bool = False  # demo only: DEBUG CORRUPT/DROP change the local store
     lab_mode: bool = True  # teaching mechanisms on; see miniredis.lab_mode
+    gc_freeze: bool = True  # P9 M2f: a server process freezes its loaded state (miniredis.gc_freeze)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -294,6 +295,7 @@ def node_config_from_settings(values: Mapping[str, Any]) -> NodeConfig:
         max_writes_in_flight=values["max_writes_in_flight"],
         enable_debug_commands=values["enable_debug_commands"],
         lab_mode=values["lab_mode"],
+        gc_freeze=values["gc_freeze"],
     )
 
 

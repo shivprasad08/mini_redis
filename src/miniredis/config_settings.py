@@ -301,4 +301,13 @@ SETTINGS: tuple[Setting, ...] = (
         "election, clock skew, simulated latency and Lamport event logs. --no-lab-mode turns them off "
         "(see miniredis.lab_mode)",
     ),
+    Setting(
+        "gc_freeze",
+        "--gc-freeze",
+        "bool",
+        True,
+        "P9: after loading its state (startup recovery, a snapshot install) the server process moves "
+        "every object alive to the GC's permanent generation, so full collections skip it (1M keys: "
+        "gen-2 pauses 59-124 ms to 6-7 ms). --no-gc-freeze turns it off",
+    ),
 )

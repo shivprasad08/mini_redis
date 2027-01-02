@@ -35,6 +35,7 @@ import logging
 import sys
 from collections.abc import Awaitable, Callable
 
+from miniredis import gc_freeze
 from miniredis.client_connections import ClientConnections
 from miniredis.config import ConfigError, load_config
 from miniredis.config import finite_float as finite_float  # re-exported: tests and scripts import it here
@@ -246,6 +247,8 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    if config.gc_freeze:  # a server process only: freezing is process-wide (miniredis.gc_freeze)
+        gc_freeze.enable()
 
     async def _run() -> None:
         # Local import: node.py imports run_server from this module.

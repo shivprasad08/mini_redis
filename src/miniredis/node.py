@@ -32,7 +32,7 @@ from typing import Any
 
 import grpc
 
-from miniredis import client_connections, fail_stop, lab_mode
+from miniredis import client_connections, fail_stop, gc_freeze, lab_mode
 from miniredis.cluster import ClusterMajorityMonitor, WriteAdmissionGate
 from miniredis.config import NodeConfig
 from miniredis.dispatcher import Dispatcher, pubsub_message_framer
@@ -619,6 +619,7 @@ class MiniRedisNode:
                 seq,
                 len(self.store.snapshot_items()),
             )
+            gc_freeze.after_load("startup", collect=True)  # P9 M2f: no gen-2 pass over it
 
         disabled_rpcs = lab_mode.disabled_rpc_methods(self._config)
         self._grpc_server = (
