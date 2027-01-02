@@ -67,22 +67,26 @@ Ordering rules checked on replay and by VERIFY: within an epoch sequences are co
 
 Durability policies (``--fsync``)
 ──────────────────────────────────
-Every append writes and flushes its record on the event loop, in commit order, so
-the file order is the commit order; the fsync runs on the ledger's own thread
-(``ledger_fsync.GroupCommit``), never on the event loop, and covers every record
-written before it started.
+Every append builds its record on the event loop, in commit order, and queues it for
+the ledger's writer thread (``ledger_fsync.GroupCommit``, P9 b), which writes the
+queue in order (so the file order is the commit order) and fsyncs: no write, flush or
+fsync runs on the event loop. An fsync covers every record written before it started.
 
 ``always``   the next fsync starts as soon as a record is written; client and
              replication acknowledgements wait for the fsync covering their
              record. Survives process and OS crashes for every acknowledged write.
 ``batch``    the same, but the fsync waits ``fsync_interval_ms`` (default 2 ms)
              first, so more records share it.
-``interval`` acknowledgements do not wait; fsync every ``fsync_interval_ms`` (default
-             1000 ms) in the background. Survives a process crash (data is in the OS
-             page cache); an OS crash or power loss can lose an interval of writes.
+``interval`` acknowledgements wait for the write, not the fsync; fsync every
+             ``fsync_interval_ms`` (default 1000 ms). Survives a process crash (data
+             is in the OS page cache); an OS crash or power loss can lose an interval
+             of writes. One thread writes and fsyncs, so a write queued during a slow
+             fsync (and its acknowledgement) waits for it.
 
-Read-before-durable window: a write is applied as soon as its record is written,
-before the fsync returns; only its acknowledgement waits. A read can therefore see a
+Read-before-durable window: a write is applied as soon as its record is appended
+(queued for the writer), before it is written and fsynced; only its acknowledgement
+waits. A process crash in the window loses it too (its writer never got an
+acknowledgement). A read can therefore see a
 write that is not durable yet, and an OS crash or power loss before the fsync loses
 it (its writer never got an acknowledgement). Under quorum writes (the Raft log) an
 entry is applied only once committed: a majority, each node counting its copy after its
@@ -108,6 +112,7 @@ Failure handling
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -118,7 +123,7 @@ from pathlib import Path
 from typing import Any
 
 from miniredis import ledger_log
-from miniredis.ledger_fsync import GroupCommit
+from miniredis.ledger_fsync import GroupCommit, Rotation
 
 logger = logging.getLogger(__name__)
 
@@ -427,7 +432,6 @@ class WriteLedger:
         window = 0.0 if fsync_policy == "always" else max(0, interval) / 1000.0
         self._commit = GroupCommit(str(self.path), window, fsync_policy != "interval", LedgerWriteError)
         self._state = ChainState()
-        self._file: Any | None = None
         self._lock: Any | None = None
         self.opened: Any = None  # ledger_segments.ScanResult of open()
         self.anchor: Callable[[], Any] | None = None  # P7: VERIFY checks the log continues this snapshot
@@ -446,8 +450,7 @@ class WriteLedger:
             self.segments = scan.segments or [_segs.Segment(0, self.path, 0)]
             self.path, self.segments[-1].open = self.segments[-1].path, True
             self._state = state = scan.state
-            self._file = open(self.path, "ab")  # noqa: SIM115  # handle intentionally outlives this scope (closed in close())
-            self._commit.attach(self._file.fileno(), scan.end)
+            self._commit.attach(open(self.path, "ab"), scan.end)  # noqa: SIM115  # closed in close()
         except BaseException:
             self._lock.release()
             self._lock = None
@@ -466,28 +469,17 @@ class WriteLedger:
 
     def rotate(self, reset: ChainState | None = None) -> None:
         """Continue in a new segment file (P7). With *reset* (a snapshot install) the new
-        segment restarts the log at that state and supersedes every older segment."""
-        assert self._file is not None
+        segment restarts the log at that state and supersedes every older segment. The
+        writer creates the file (``GroupCommit.rotate``); the retired segment stays
+        ``open`` (never deleted) until its last fsync."""
         index = self.segments[-1].index + 1
         path = self.directory / _segs.segment_name(index)
         state = reset if reset is not None else self._state
         line = _segs.header_line(index, state, reset=reset is not None)
-        try:
-            new = open(path, "xb")  # noqa: SIM115  # handle intentionally outlives this scope
-            new.write(line)
-            new.flush()
-        except OSError as exc:
-            self._commit.fail(f"segment rotation failed: {type(exc).__name__}: {exc}")
-            raise LedgerWriteError(self._commit.failure) from exc
-        retired, old = self.segments[-1], self._file
-        self._commit.rotate(
-            new.fileno(),
-            _segs.closer(retired, old),
-            lambda: _segs.sync_directory(self.directory),
-        )
-        self._file, self.path, self._state = new, path, state.copy()
+        retired = _segs.retired(self.segments[-1])
+        self._commit.rotate(Rotation(path, line, retired, lambda: _segs.sync_directory(self.directory)))
+        self.path, self._state = path, state.copy()
         self.segments.append(_segs.Segment(index, path, state.records, len(line), open=True))
-        self._commit.wrote(self._commit.written + len(line))
 
     def compact(self, keep_from_record: int) -> int:
         """Delete the segments holding only records before *keep_from_record* (P7)."""
@@ -502,11 +494,11 @@ class WriteLedger:
 
     async def close(self) -> None:
         try:
-            await self._commit.close()  # waits for a running fsync: never close the file under it
+            await self._commit.close()  # the writer stops first: never close the file under it
         finally:
-            if self._file is not None:
-                self._file.close()
-                self._file = None
+            if self._commit.file is not None:
+                self._commit.file.close()
+                self._commit.file = None
         if self._lock is not None:
             self._lock.release()
             self._lock = None
@@ -552,6 +544,11 @@ class WriteLedger:
     async def wait_written(self) -> None:
         """P7: return once every record written so far is durable (as the policy acknowledges)."""
         await self._commit.wait(self._commit.written)
+
+    async def settle(self) -> None:
+        """Return once every record appended so far is written (VERIFY reads the files)."""
+        with contextlib.suppress(LedgerWriteError):  # failed: VERIFY reads what is there
+            await self._commit.wait(self._commit.written, durable=False)
 
     # ── appends ──────────────────────────────────────────────────────
 
@@ -691,25 +688,18 @@ class WriteLedger:
         ledger's thread. Synchronous on purpose: callers append and apply with no await between."""
         if self._commit.failure is not None:
             raise LedgerWriteError(f"ledger unavailable after earlier failure: {self._commit.failure}")
-        if self._file is None:
+        if self._commit.file is None:
             raise LedgerWriteError("ledger is not open")
         try:
             digest, line, trial = _own.prepare(self._state, payload)
         except LedgerCorruptionError as exc:
             # Refuse to persist a record the verifier would reject (e.g. a sequence gap).
             raise LedgerWriteError(f"refusing to append invalid record: {exc.reason}") from None
-        try:
-            self._file.write(line)
-            self._file.flush()
-        except OSError as exc:
-            self._commit.fail(f"write failed: {type(exc).__name__}: {exc}")
-            raise LedgerWriteError(self._commit.failure) from exc
+        end = self._commit.submit(line)  # to the writer (inline without one: raises if it fails)
         if trial is None:
             _own.advance_own(self._state, payload, digest)
         else:
             self._state = trial
-        end = self._commit.written + len(line)
-        self._commit.wrote(end)
         self.segments[-1].size += len(line)
         if self.segments[-1].size >= self.segment_bytes:
             self.rotate()
@@ -722,9 +712,8 @@ class WriteLedger:
     # ── verification ─────────────────────────────────────────────────
 
     def verify(self) -> VerifyReport:
-        """Re-read every segment from disk and check them independently of in-memory state."""
-        if self._file is not None:
-            self._file.flush()
+        """Re-read every segment from disk and check them independently of in-memory state
+        (after ``settle`` while the writer runs: the files hold every record appended)."""
         return _segs.verify_directory(self.directory, self._state, self.path, self.anchor)
 
 

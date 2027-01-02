@@ -13,6 +13,10 @@ that random faults almost never open.
 * ``run_disk_failure``: a follower's disk write fails as entries arrive. It must halt
   with its log unchanged (disk before memory); a follower that keeps them in memory
   only acknowledges an entry it does not hold on disk, and loses it at its restart;
+* ``run_resent_before_fsync`` (P9 b): a follower's fsync of X has not returned when
+  the leader resends X. The resent request only matches X in memory: the follower must
+  still answer only once X is durable. A follower that answers it from memory lets the
+  leader commit X, then loses X when it crashes with the leader;
 * ``run_withdrawn_batch``: a write whose requests are all still queued in the leader's
   links at its deadline is withdrawn and answered "not applied"; an earlier write the
   same requests carry, already sent, stays and is sent again (never dropped).
@@ -151,6 +155,56 @@ def run_disk_failure(seed: int, **config: Any) -> dict[str, int]:
     sim.cut.clear()
     _elect(sim, "n3")  # possible: n2 and n4 lack X, so X must not be committed
     return {**sim.stats, "x_committed": int(committed), "n3_elected": int(n3.leading != 0)}
+
+
+def run_resent_before_fsync(
+    seed: int, ack_matched_before_durable: bool = False, **config: Any
+) -> dict[str, int]:
+    """n0 sends X to n1 and n2 only (n3 and n4 cannot hear it). n2 takes X into memory but
+    its fsync does not return in this window, so it does not answer; n0 resends X after
+    its request timeout. The resent request writes nothing new (X is already in n2's
+    memory). n0 and n2 then crash, n2 restarts from its disk (without X) and n3
+    campaigns: elected with n2 and n4, it lacks X, so X must not have been committed.
+    Mutated (*ack_matched_before_durable*, the gap before P9 b's follower guard): n2
+    answers the resent request from memory. Ends with a Violation only if a rule is broken."""
+    sim = _scenario(seed, **config)
+    n0, n2, n3 = sim.node("n0"), sim.node("n2"), sim.node("n3")
+    sim.cut |= {frozenset({"n0", "n3"}), frozenset({"n0", "n4"})}
+    on_append, send = sim.on_append, sim.send
+    resent = 0
+
+    def slow_disk(node: Any, source: str, term: int, prev: Any, entries: Any, commit: Any) -> None:
+        nonlocal resent
+        if node.id != "n2":
+            on_append(node, source, term, prev, entries, commit)
+            return
+        matched = bool(entries) and node.log.contains(entries[-1].position)
+        resent += int(matched)
+        stored, replies = node.stored, []
+        setattr(sim, "send", lambda s, t, m: replies.append((s, t, m)))  # noqa: B010
+        try:
+            on_append(node, source, term, prev, entries, commit)
+        finally:
+            setattr(sim, "send", send)  # noqa: B010
+            node.stored = stored  # nothing reached its disk
+        if matched and ack_matched_before_durable:
+            for reply in replies:
+                send(*reply)  # answered from memory
+        # otherwise the reply waits for the fsync, which does not return in this window
+
+    setattr(sim, "on_append", slow_disk)  # noqa: B010
+    sim.client_write(n0)
+    x = n0.log.last()
+    sim.run_until(sim.t + 1, lambda: n0.log.commit >= x)
+    committed = n0.log.commit >= x
+    setattr(sim, "on_append", on_append)  # noqa: B010
+    sim.groups = {"n0": 1, "n1": 0, "n2": 0, "n3": 0, "n4": 0}  # what n0 has in flight is lost
+    sim.run_until(sim.t + 0.1)
+    n0.up = n2.up = False  # n2's unsynced X is gone
+    sim._on_restart("n2")
+    sim.cut.clear()
+    _elect(sim, "n3")  # possible: n2 and n4 lack X, so X must not be committed
+    return {**sim.stats, "x_committed": int(committed), "resent": resent, "n3_elected": int(n3.leading != 0)}
 
 
 def run_withdrawn_batch(seed: int, fast: frozenset[str] = frozenset(), **config: Any) -> dict[str, int]:

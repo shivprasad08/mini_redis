@@ -44,6 +44,7 @@ async def test_the_ledger_rotates_and_a_restart_reads_every_segment(tmp_path: Pa
     reopened = WriteLedger(tmp_path, "always", segment_bytes=SMALL)
     replayed = reopened.open()
     assert len(replayed) == records == 40 and reopened.head_hash == head
+    await reopened.settle()
     report = reopened.verify()
     assert report.ok and report.segments == names
     await reopened.close()
@@ -71,7 +72,7 @@ async def test_a_rotation_fsyncs_the_retired_segment_before_counting_it_durable(
         segs.os.fsync(fd)
 
     ledger._commit.fsync = fsync
-    first_fd = ledger._file.fileno()
+    first_fd = ledger.group_commit.file.fileno()
     record = None
     while len(ledger.segments) == 1:
         record = ledger.append_op(
@@ -151,12 +152,16 @@ async def test_compaction_deletes_whole_old_segments_and_the_rest_still_verifies
         len(ledger.segments) == 1
     )
     assert not (tmp_path / "ledger.jsonl").exists()
+    await ledger.settle()
     assert "no snapshot anchors it" in (ledger.verify().error or ""), "a cut log needs its snapshot"
     ledger.anchor = lambda: ({"file": "s"}, 60, position, head)
+    await ledger.settle()
     assert ledger.verify().ok
     ledger.anchor = lambda: ({"file": "s"}, 60, position, "0" * 64)
+    await ledger.settle()
     assert "does not continue snapshot" in (ledger.verify().error or "")
     ledger.anchor = lambda: ({"file": "s"}, 58, position, head)
+    await ledger.settle()
     assert not ledger.verify().ok
     head, records = ledger.head_hash, ledger.record_count
     await ledger.close()
@@ -211,5 +216,6 @@ async def test_a_reset_header_supersedes_every_older_segment(tmp_path: Path) -> 
     assert [r.payload["seq"] for r in replayed] == [8]
     assert reopened.committed == (3, 7) and reopened.last_sequence == 8
     reopened.anchor = lambda: anchor
+    await reopened.settle()
     assert reopened.verify().ok
     await reopened.close()

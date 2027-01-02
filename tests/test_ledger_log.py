@@ -52,6 +52,7 @@ async def test_entries_are_applied_only_up_to_the_last_commit_record(tmp_path: P
     assert ledger.append_commit((1, 2)) is None, "a repeated marker is not written"
     _entry(ledger, 1, 4, b"c", b"3")
     assert ledger.committed == (1, 2) and (ledger.last_epoch, ledger.last_sequence) == (1, 4)
+    await ledger.settle()
     assert ledger.verify().ok
     await ledger.close()
 
@@ -76,6 +77,7 @@ async def test_a_crash_with_an_uncommitted_tail_reads_nothing_past_the_commit_re
     ledger.append_commit((2, 1))
     _entry(ledger, 2, 2, b"x", b"uncommitted")
     _entry(ledger, 2, 3, b"y", b"uncommitted")
+    await ledger.settle()  # the writer thread wrote every record (P9 b)
     # the crash: what is on disk while the process is still running (no clean close)
     crashed = tmp_path / "crashed"
     crashed.mkdir()
@@ -90,6 +92,7 @@ async def test_a_crash_with_an_uncommitted_tail_reads_nothing_past_the_commit_re
     # later the leader commits the first and the second conflicts with its log
     restarted.append_truncate((2, 2))
     restarted.append_commit((2, 2))
+    await restarted.settle()
     assert restarted.verify().ok
     await restarted.start()
     await restarted.close()
@@ -114,6 +117,7 @@ async def test_truncate_drops_uncommitted_entries_and_the_chain_continues_from_t
     assert (follower.last_epoch, follower.last_sequence) == (3, 1)
     _entry(follower, 4, 1, b"a", b"new")
     follower.append_commit((4, 1))
+    await follower.settle()
     assert follower.verify().ok
 
     leader = await _open(tmp_path / "leader")  # never had the dropped entries
@@ -144,6 +148,7 @@ async def test_nothing_committed_is_ever_truncated_or_committed_again(tmp_path: 
         ledger.append_op(epoch=1, seq=4, op="SET", key=b"k", value=b"v")  # a version 1 op
     assert ledger.append_truncate((1, 3)) is None, "nothing to drop"
     assert ledger.append_truncate((1, 2)) is not None, "down to the committed position"
+    await ledger.settle()
     assert ledger.verify().ok
     await ledger.close()
 

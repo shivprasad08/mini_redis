@@ -133,6 +133,7 @@ async def test_the_ledger_records_a_timestamped_entry_as_version_3(tmp_path: Pat
     ledger.append_op(epoch=1, seq=2, op="SET", key=b"old", value=b"v", ttl_seconds=100, entry=True)
     ledger.append_op(epoch=1, seq=3, op="EXPIRE", key=b"k", ttl_seconds=10, entry=True, ts_ms=110_000)
     ledger.append_commit((1, 3))
+    await ledger.settle()
     assert ledger.verify().ok
     await ledger.close()
     records = [json.loads(line) for line in (tmp_path / "ledger.jsonl").read_bytes().splitlines()]
@@ -286,7 +287,8 @@ async def test_a_burst_of_expirations_is_cleared_without_starving_writes(raft_cl
     cluster = raft_cluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
     await cluster.start(*NODE_IDS)
     leader = await wait_for_leader(cluster)
-    burst = 5_000
+    # P9 (b): with ledger writes off the loop the leader clears 5,000 before 40 writes end
+    burst = 20_000
     for n in NODE_IDS:  # the same replicated state on every node, as if each key was SET EX
         store = cluster.nodes[n].store
         for i in range(burst):

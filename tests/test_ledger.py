@@ -62,6 +62,7 @@ async def test_verify_and_reopen_continue_the_chain(tmp_path: Path) -> None:
     ledger = await _open(tmp_path)
     _write_three(ledger)
     head = ledger.head_hash
+    await ledger.settle()
     report = ledger.verify()
     assert report.ok and report.records == 3 and report.last_sequence == 3 and report.head_hash == head
     await ledger.close()
@@ -71,6 +72,7 @@ async def test_verify_and_reopen_continue_the_chain(tmp_path: Path) -> None:
     assert len(records) == 3 and reopened.head_hash == head
     nxt = reopened.append_op(epoch=7, seq=4, op="SET", key=b"c", value=b"3")
     assert nxt.payload["prev"] == head
+    await reopened.settle()
     assert reopened.verify().ok
     await reopened.close()
 
@@ -111,6 +113,7 @@ async def test_tail_truncation_while_running_fails_verify(tmp_path: Path) -> Non
     """Dropping the newest record keeps the file self-consistent; VERIFY must still notice."""
     ledger = await _open(tmp_path)
     _write_three(ledger)
+    await ledger.settle()
     path = tmp_path / "ledger.jsonl"
     lines = _lines(path)
     path.write_bytes(lines[0] + b"\n" + lines[1] + b"\n")
@@ -131,6 +134,7 @@ async def test_interrupted_trailing_append_is_recovered(tmp_path: Path) -> None:
     recovered = WriteLedger(tmp_path)
     assert len(recovered.open()) == 3
     assert recovered.head_hash == head
+    await recovered.settle()
     assert recovered.verify().ok
     torn = list(tmp_path.glob("ledger.jsonl.torn-*"))
     assert len(torn) == 1 and torn[0].read_bytes().startswith(b'{"v":1')
@@ -158,6 +162,7 @@ async def test_append_refuses_gaps_duplicates_and_older_epochs(tmp_path: Path) -
         with pytest.raises(LedgerWriteError):
             ledger.append_op(epoch=epoch, seq=seq, op="SET", key=b"x", value=b"y")
     ledger.append_op(epoch=9, seq=1, op="SET", key=b"b", value=b"2")  # new epoch restarts at 1
+    await ledger.settle()
     assert ledger.verify().ok and ledger.record_count == 2
     await ledger.close()
 
@@ -224,6 +229,7 @@ async def test_checkpoint_adopts_the_leader_head(tmp_path: Path) -> None:
     same_from_leader = leader.append_op(epoch=4, seq=3, op="SET", key=b"c", value=b"3")
     same_on_replica = replica.append_op(epoch=4, seq=3, op="SET", key=b"c", value=b"3")
     assert same_on_replica.hash == same_from_leader.hash
+    await replica.settle()
     assert replica.verify().ok
     await replica.close()
     await leader.close()
@@ -254,8 +260,8 @@ async def test_always_policy_acks_after_the_fsync_on_the_ledger_thread(tmp_path:
     before = len(fsync_calls)
     record = ledger.append_op(epoch=1, seq=1, op="SET", key=b"k", value=b"v")
     assert len(fsync_calls) == before, "the append does not fsync on the event loop"
-    assert (tmp_path / "ledger.jsonl").read_bytes().endswith(b"\n"), "but the record is already written"
     await asyncio.wait_for(ledger.wait_durable(record), 2)
+    assert (tmp_path / "ledger.jsonl").read_bytes().endswith(b"\n"), "written by the writer thread"
     assert len(fsync_calls) == before + 1 and ledger.durable_offset == record.end_offset
     await ledger.close()
 
@@ -275,10 +281,10 @@ async def test_batch_policy_acks_only_after_a_group_fsync(tmp_path: Path, fsync_
 
 
 async def test_interval_policy_acks_immediately_and_fsyncs_later(tmp_path: Path, fsync_calls) -> None:
-    ledger = await _open(tmp_path, "interval", 100)
+    ledger = await _open(tmp_path, "interval", 300)
     before = len(fsync_calls)
     record = ledger.append_op(epoch=1, seq=1, op="SET", key=b"k", value=b"v")
-    await asyncio.wait_for(ledger.wait_durable(record), 0.01)
+    await asyncio.wait_for(ledger.wait_durable(record), 0.25)  # once written (P9 b: by the writer thread)
     assert len(fsync_calls) == before, "interval mode acknowledges before fsync"
     assert (tmp_path / "ledger.jsonl").read_bytes().endswith(b"\n"), "but the record is already in the OS"
     deadline = asyncio.get_running_loop().time() + 2

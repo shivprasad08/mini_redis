@@ -219,9 +219,12 @@ class NodeLog:
         (the caller waits for the returned record's durability before acknowledging).
 
         Disk before memory: a node never acknowledges or acts on state it has not made
-        durable. The truncation and the entries are written first; only then do the log
-        and its commit point change. A failed write (``LedgerWriteError``, which also
-        halts the node) leaves memory exactly as it was, and the caller refuses."""
+        durable. The truncation and the entries go to the ledger first; only then do the
+        log and its commit point change. With the ledger's writer thread (P9 b) a failed
+        write surfaces later, on the loop: the node halts (fail-stop) before the caller's
+        durability wait returns, so nothing is acknowledged and every later request is
+        refused. Without it (inline) the append raises (``LedgerWriteError``, which also
+        halts the node), memory is left exactly as it was, and the caller refuses."""
         try:
             result = self.log.plan_accept(prev, entries, leader_commit)
         except LogSafetyError as exc:  # raised before anything changed: nothing is truncated

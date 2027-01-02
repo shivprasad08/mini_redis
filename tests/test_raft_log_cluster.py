@@ -55,6 +55,7 @@ async def test_writes_are_replicated_through_the_log(raft_cluster, tmp_path: Pat
     for n in NODE_IDS:
         ops = _v2_ops(tmp_path / n)
         assert (term, 1, NOOP) in ops and (term, 2, "SET") in ops, (n, ops)
+        await cluster.nodes[n].ledger.settle()
         assert cluster.nodes[n].ledger.verify().ok
 
 
@@ -229,13 +230,29 @@ async def test_a_leader_that_steps_down_with_an_entry_in_flight_answers_outcome_
     cluster = await pcluster(write_mode="quorum")
     assert await setup_write(cluster, "node-a", "SET", "k", "old") == b"+OK"
     followers = ("node-b", "node-c")
-    for f in followers:
-        commit = cluster.nodes[f].ledger._commit
-        await _wait_until(lambda c=commit: c.durable == c.written, 5, f"{f} fsynced everything so far")
-    gates = {f: _gate(cluster.nodes[f]) for f in followers}
     leader = cluster.nodes["node-a"]
+    before = leader.election.node_log.last()
+    for f in followers:
+        # Caught up first: the heartbeat that brings the commit appends a commit record,
+        # and a gate that catches that record's fsync (on the writer thread, P9 b) holds
+        # the follower's replies before it ever sees the new entry.
+        node, commit = cluster.nodes[f], cluster.nodes[f].ledger._commit
+        await _wait_until(
+            lambda n=node, c=commit: n.election.node_log.commit == before and c.durable == c.written,
+            5,
+            f"{f} committed and fsynced everything so far",
+        )
+    gates = {f: _gate(cluster.nodes[f]) for f in followers}
     write = asyncio.ensure_future(cluster.command("node-a", "SET", "k", "new", timeout=10))
-    await _wait_until(lambda: all(g.entered.is_set() for g in gates.values()), 5, "both followers hold it")
+
+    def held() -> bool:
+        # Each follower appended the new entry, and its fsync (so its reply) is held.
+        last = leader.election.node_log.last()
+        return last != before and all(
+            g.entered.is_set() and cluster.nodes[f].election.node_log.last() == last for f, g in gates.items()
+        )
+
+    await _wait_until(held, 5, "both followers hold it")
     position = leader.election.node_log.last()
     await leader.election.step_down("test: the lease expired with a request in flight")
     try:
@@ -345,34 +362,51 @@ async def test_a_halted_follower_refuses_append_entries_it_could_not_persist(pcl
     assert not again.success, "a halted node behaves as crashed: it refuses even a matching request"
 
 
-class _FailingFile:
-    def __init__(self, real) -> None:
-        self._real = real
-
-    def write(self, data: bytes) -> int:
-        raise OSError(28, "No space left on device")
-
-    def __getattr__(self, name: str):
-        return getattr(self._real, name)
-
-
-async def test_a_failed_write_of_new_entries_leaves_the_followers_log_unchanged(pcluster) -> None:  # noqa: F811
-    """Persist first: a follower writes the entries (and any truncation) to its ledger
-    before its log and commit point change, so a write that fails leaves memory exactly
-    as it was; the reply is a refusal and the node halts (fail-stop)."""
+async def test_a_failed_write_of_new_entries_is_refused_and_halts_the_follower(pcluster) -> None:  # noqa: F811
+    """The entries (and any truncation) go to the ledger before the log changes. With the
+    writer thread (P9 b) the write fails after the append returned: the node halts before
+    its durability wait returns, so the reply is a refusal, and the same entries sent
+    again (now matched in memory) are refused too: never acknowledged. Inline (no writer
+    thread) a failed write still leaves memory unchanged (``test_node_log``)."""
     cluster = await pcluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
     follower, log = await _committed_follower(cluster)
-    last, commit, entries = log.last(), log.commit, list(log.log.entries)
-    follower.ledger._file = _FailingFile(follower.ledger._file)
+    last = log.last()
+
+    def failing(_file, _data: bytes) -> None:
+        raise OSError(28, "No space left on device")
+
+    follower.ledger.group_commit.write = failing
     entry = Entry(last[0], last[1] + 1, Write("SET", b"x", b"1"))
-    reply = await follower.replica_servicer.AppendEntries(
-        _append(follower, last, [entry], entry.position), None
-    )
+    request = _append(follower, last, [entry], last)
+    reply = await follower.replica_servicer.AppendEntries(request, None)
     assert not reply.success
-    assert (log.last(), log.commit, list(log.log.entries)) == (last, commit, entries), "memory unchanged"
-    assert follower.store.get(b"x") is None, "nothing applied"
+    assert follower.dispatcher.halted is not None, "halted before the reply"
+    again = await follower.replica_servicer.AppendEntries(_append(follower, entry.position, [], last), None)
+    assert not again.success, "a request matching the unwritten entry in memory is refused"
     halted = await cluster.command("node-b", "GET", "before")
     assert halted.startswith(b"-ERR node halted: ledger failed (write failed: OSError"), halted
+
+
+async def test_a_follower_acknowledges_entries_it_only_matched_once_they_are_durable(pcluster) -> None:  # noqa: F811
+    """A resent request carries entries the follower already holds in memory: nothing new
+    is written, but the earlier write of those entries may not be durable yet. The
+    success waits for it (P9 b: the entries may not even be written yet)."""
+    cluster = await pcluster(write_mode="quorum", raft_election_timeout_ms=STEADY_LEADER_TIMEOUT_MS)
+    follower, log = await _committed_follower(cluster)
+    last = log.last()
+    fsync = _gate(follower)
+    entry = Entry(last[0], last[1] + 1, Write("SET", b"x", b"1"))
+    first = asyncio.ensure_future(
+        follower.replica_servicer.AppendEntries(_append(follower, last, [entry], last), None)
+    )
+    await _wait_until(fsync.entered.is_set, 5, "the entry's fsync started")
+    resent = asyncio.ensure_future(
+        follower.replica_servicer.AppendEntries(_append(follower, last, [entry], last), None)
+    )
+    await asyncio.sleep(0.2)
+    assert log.last() == entry.position and not resent.done(), "no success before the entry is durable"
+    fsync.gate.set()
+    assert (await asyncio.wait_for(first, 5)).success and (await asyncio.wait_for(resent, 5)).success
 
 
 async def test_a_halted_follower_catches_up_after_a_restart_without_a_new_write(pcluster) -> None:  # noqa: F811

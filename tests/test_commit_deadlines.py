@@ -1,12 +1,13 @@
 """P9 a4: a leader's commit waits share one timer, and one call per fsync counts its
-own entries (``replication.deadlines``, ``GroupCommit.durable_listeners``).
+own entries (``replication.deadlines``, ``GroupCommit.ack_listeners``).
 
 Before a4 each write cost a ``wait_for(shield(...))`` (a timer, a timeout context, a
 shielding future) and a task awaiting its record's fsync. The replies stay the same
 bytes (the goldens); these tests pin what changed underneath: a timed-out wait fails
 with the same text and its entry still commits and applies; one fsync counts every
 entry it covers at once, with no task per entry; an entry dropped before its fsync is
-never counted; the interval policy counts an entry at append, as before.
+never counted; the interval policy counts an entry once written (P9 b: by the writer
+thread), before its fsync.
 """
 
 from __future__ import annotations
@@ -132,7 +133,7 @@ async def test_one_fsync_counts_every_entry_it_covers_with_no_task_per_entry(
 
     monkeypatch.setattr(log, "_advance", counted)
     sync = log.node_log.ledger.group_commit
-    sync.durable_listeners.append(listener_calls.append)
+    sync.ack_listeners.append(listener_calls.append)
     try:
         fsync.gate.clear()
         first, _, _ = log.propose(Write("SET", b"k0", b"v"))
@@ -167,12 +168,13 @@ async def test_an_entry_dropped_before_its_fsync_is_never_counted(tmp_path: Path
         await _close(log, fsync)
 
 
-async def test_the_interval_policy_counts_an_entry_at_append(tmp_path: Path) -> None:
+async def test_the_interval_policy_counts_an_entry_once_written_before_its_fsync(tmp_path: Path) -> None:
     log, fsync = await _leader(tmp_path, [], policy="interval")
     try:
         fsync.gate.clear()
-        entry, future, _ = log.propose(Write("SET", b"k", b"v"))
-        assert log.node_log.commit == entry.position and not log._unsynced, "acknowledged before its fsync"
+        entry, future, record = log.propose(Write("SET", b"k", b"v"))
         assert await log.outcome(future, 1) == b"+OK\r\n"
+        sync = log.node_log.ledger.group_commit
+        assert sync.flushed >= record.end_offset > sync.durable, "acknowledged once written, before its fsync"
     finally:
         await _close(log, fsync)

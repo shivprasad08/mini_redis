@@ -25,7 +25,7 @@ queries, membership updates) and replaces the write path:
 * the commit is the highest position a majority of voters hold, current-term
   entries only (``raft_log.commit_position``), counting the leader's own
   entries once they are durable: one call per fsync counts every entry it covers
-  (``GroupCommit.durable_listeners``, P9 a4), not one task per entry;
+  (``GroupCommit.ack_listeners``, P9 a4), not one task per entry;
 * ``transmitted`` tells whether an entry may have reached any peer: one that
   surely did not can be dropped and answered "not applied". A request's entries
   count as transmitted from the moment it is handed to the link, whatever happens
@@ -92,7 +92,7 @@ class LogReplicator(SnapshotSender, Replicator):
         self._deadlines = Deadlines()
         self._sync = node_log.ledger.group_commit if node_log.ledger is not None else None
         if self._sync is not None:
-            self._sync.durable_listeners.append(self._on_durable)
+            self._sync.ack_listeners.append(self._on_durable)
         self._next: dict[str, Position] = {}  # target address -> entries are sent after this
         self._match: dict[str, Position] = {}  # node id -> highest position known replicated
         self._sent: dict[str, Position] = {}  # target -> highest position possibly transmitted
@@ -146,8 +146,8 @@ class LogReplicator(SnapshotSender, Replicator):
             raise NotLeading("node is not primary")
         entry, record, future = self.node_log.append(self._epoch, write, apply, speculative)
         sync = self._sync
-        if record is None or sync is None or record.end_offset <= sync.durable or not sync.acks_wait:
-            self._durable = entry.position  # durable already, or the policy does not wait (interval)
+        if record is None or sync is None or record.end_offset <= sync.acked:
+            self._durable = entry.position  # durable already (interval: written)
             self._advance()
         elif sync.failure is None:  # after a failure it never counts: the ledger halts the node
             self._unsynced.append((record.end_offset, entry))
@@ -217,8 +217,9 @@ class LogReplicator(SnapshotSender, Replicator):
         return True
 
     def _on_durable(self, offset: int) -> None:
-        """The ledger is durable up to *offset* (once per fsync, on the loop): every own
-        entry whose record ends by then counts, then the commit is recomputed once."""
+        """The ledger acknowledges up to *offset* (durable; interval: written), once per
+        writer batch, on the loop: every own entry whose record ends by then counts, then
+        the commit is recomputed once."""
         log, newest = self.node_log.log, None
         while self._unsynced and self._unsynced[0][0] <= offset:
             entry = self._unsynced.popleft()[1]
@@ -400,8 +401,8 @@ class LogReplicator(SnapshotSender, Replicator):
 
     async def aclose(self) -> None:
         self._closed = True
-        if self._sync is not None and self._on_durable in self._sync.durable_listeners:
-            self._sync.durable_listeners.remove(self._on_durable)
+        if self._sync is not None and self._on_durable in self._sync.ack_listeners:
+            self._sync.ack_listeners.remove(self._on_durable)
         self._unsynced.clear()
         if self.node_log.leader_term == self._epoch:
             self.node_log.leader_term = None  # from here only a leader's AppendEntries truncates

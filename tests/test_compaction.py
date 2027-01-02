@@ -146,12 +146,14 @@ async def test_snapshots_cut_the_log_and_a_restart_rebuilds_the_same_state(tmp_p
     assert len(node.compactor.files.positions()) == 2
     assert len(node.log.log.entries) <= 20 + 5, "memory keeps entries since the snapshot plus trailing ones"
     expected = node.state()
+    await node.ledger.settle()
     report = node.ledger.verify()
     assert report.ok and report.snapshot is not None
     await node.close()
 
     restarted = await _restart(tmp_path)
     assert restarted.state() == expected
+    await restarted.ledger.settle()
     assert restarted.ledger.verify().ok
     await restarted.writes(30, start=300)
     await restarted.close()
@@ -308,6 +310,7 @@ async def test_a_crash_during_the_log_cut_loses_nothing(tmp_path: Path, monkeypa
     expected = await _crash_during(tmp_path, arm)
     restarted = await _restart(tmp_path)
     assert restarted.state() == expected
+    await restarted.ledger.settle()
     assert restarted.ledger.verify().ok
     await restarted.close()
 
@@ -348,10 +351,12 @@ async def test_with_every_snapshot_corrupt_a_cut_log_refuses_to_start(tmp_path: 
 async def test_verify_checks_the_snapshot_and_the_log_that_continues_it(tmp_path: Path) -> None:
     node = await Harness(tmp_path).open()
     await node.writes(120)
+    await node.ledger.settle()
     assert node.ledger.verify().ok
     latest = node.compactor.latest
     assert latest is not None and latest.path is not None
     _corrupt(latest.path)
+    await node.ledger.settle()
     report = node.ledger.verify()
     assert not report.ok and "snapshot" in (report.error or "")
     await node.close()

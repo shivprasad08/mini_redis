@@ -540,6 +540,12 @@ async def test_smart_client_and_gateway_transactions(tcluster) -> None:
     outcome = await client.transaction([("SET", "acct:a", "50"), ("DEL", "nothing")])
     assert outcome == {"committed": True, "results": ["OK", 0]}
     await client.set("w", "1")
+    await _wait_until_or_dump(
+        cluster,
+        lambda: not any(cluster.nodes[n].txn.lock_holder(b"acct:a") for n in CORE),
+        10,
+        "the committed transaction's key is released",
+    )
     cluster.faults.block("node-a", "node-b", {"Prepare"})
     aborted = await client.transaction([("SET", "acct:a", "60")])
     assert aborted["committed"] is False and "node-b unreachable" in aborted["reason"] and aborted["txid"]
@@ -551,6 +557,18 @@ async def test_smart_client_and_gateway_transactions(tcluster) -> None:
         body = b'{"ops": [{"op": "SET", "key": "acct:alice", "value": "40"}, {"op": "SET", "key": "acct:bob", "value": "160"}]}'
         status, reply = await http(port, "POST", "/txn", body)
         assert status == 200 and reply["committed"] and reply["results"] == ["OK", "OK"]
+        # A COMMIT holds its keys until each participant applies it, which can trail the
+        # reply under load: wait, so the next PREPARE is refused only by the fault.
+        await _wait_until_or_dump(
+            cluster,
+            lambda: (
+                not any(
+                    cluster.nodes[n].txn.lock_holder(k) for n in CORE for k in (b"acct:alice", b"acct:bob")
+                )
+            ),
+            10,
+            "the committed transaction's keys are released",
+        )
         cluster.faults.block("node-a", "node-c", {"Prepare"})
         status, reply = await http(port, "POST", "/txn", body)
         assert status == 409 and reply["decision"] == "ABORT" and "node-c unreachable" in reply["reason"]

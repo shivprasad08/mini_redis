@@ -12,6 +12,7 @@ from miniredis.replication.raft_log import ORIGIN, Accepted, RaftLog
 from miniredis.testing.raft_log_scenarios import (
     run_disk_failure,
     run_figure_8,
+    run_resent_before_fsync,
     run_stale_voter,
     run_step_down_in_flight,
     run_withdrawn_batch,
@@ -51,6 +52,10 @@ def test_the_scripted_scenarios_keep_committed_entries(seed: int) -> None:
     disk = run_disk_failure(seed)
     assert disk["x_committed"] == 0, "n2 halted with X unwritten: n0 cannot count it"
     assert disk["n3_elected"] == 1, "the others elect a leader without the halted node"
+    resent = run_resent_before_fsync(seed)
+    assert resent["resent"] >= 1, "n0 resent X while n2's fsync of it had not returned"
+    assert resent["x_committed"] == 0, "n2 answers only once X is durable: n0 cannot count it"
+    assert resent["n3_elected"] == 1, "a leader without X is elected, legally"
 
 
 def _commit_by_counting(log, term, own, matches, voters, leader):
@@ -123,6 +128,15 @@ def test_the_step_down_scenario_catches_each_fix_removed(mutation, message) -> N
     for seed in range(1, 21):
         with pytest.raises(Violation, match=message):
             run_step_down_in_flight(seed, **mutation)
+
+
+def test_the_resend_scenario_catches_an_ack_from_memory_before_the_fsync() -> None:
+    """P9 (b) follower guard removed: a resent AppendEntries that only matches X in memory
+    is answered at once, before n2's fsync of X returned. n0 commits X with it, n2 loses
+    X when it crashes with n0, and a leader is elected without committed X."""
+    for seed in range(1, 21):
+        with pytest.raises(Violation, match="without committed entry"):
+            run_resent_before_fsync(seed, ack_matched_before_durable=True)
 
 
 def test_the_disk_failure_scenario_catches_memory_before_disk() -> None:

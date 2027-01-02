@@ -63,9 +63,11 @@ async def test_a_follower_installs_a_newer_snapshot_and_continues_from_it(tmp_pa
     await follower.writes(LEADER_WRITES - info.position[1], start=info.position[1])
     assert follower.state() == leader.state(), "the same state as the leader after its later entries"
     expected = follower.state()
+    await follower.ledger.settle()
     assert follower.ledger.verify().ok
     await follower.close()
     restarted = await _restart(tmp_path / "follower", entries=10_000)
+    await restarted.ledger.settle()
     assert restarted.state() == expected and restarted.ledger.verify().ok
     await restarted.close()
     await leader.close()
@@ -179,6 +181,7 @@ async def test_a_crash_during_the_install_leaves_the_old_or_the_installed_state(
 
     restarted = await _restart(tmp_path / "follower", entries=10_000)
     assert restarted.state() in (old, installed)
+    await restarted.ledger.settle()
     assert restarted.ledger.verify().ok
     if restarted.state() == old:  # the leader sends it again
         assert (await _installer(restarted).install(info.position, info.chain_head, content))[0]
@@ -199,6 +202,7 @@ async def test_a_torn_reset_header_restarts_with_the_old_state(tmp_path: Path, m
     newest.write_bytes(newest.read_bytes()[:20])  # the header never reached the disk whole
     monkeypatch.undo()
     restarted = await _restart(tmp_path / "follower", entries=10_000)
+    await restarted.ledger.settle()
     assert restarted.state() == old and restarted.ledger.verify().ok
     await restarted.close()
     await leader.close()

@@ -107,6 +107,9 @@ class FakeLedger:
         if self.mode == "durable_fails":
             raise LedgerWriteError("fsync failed")
 
+    async def settle(self) -> None:  # VERIFY waits for the writer thread (P9 b)
+        return None
+
     def verify(self) -> VerifyReport:
         if self.mode == "verify_bad":
             return VerifyReport(

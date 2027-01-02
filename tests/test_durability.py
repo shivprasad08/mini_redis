@@ -70,6 +70,109 @@ async def test_slow_fsyncs_do_not_stall_the_loop_or_cost_the_leader_its_lease(pc
     assert cluster.nodes["node-a"].election.election_epoch == term, "no new election"
 
 
+class _SlowFile:
+    """Before P9 (b): the ledger wrote on the event loop through this file object."""
+
+    def __init__(self, real, seconds: float) -> None:
+        self._real, self._seconds = real, seconds
+
+    def write(self, data: bytes) -> int:
+        time.sleep(self._seconds)
+        return self._real.write(data)
+
+    def __getattr__(self, name: str):
+        return getattr(self._real, name)
+
+
+def _stall(node, step: str, seconds: float) -> None:
+    """Every ledger *step* ("write" or "fsync") of *node* takes *seconds* (a stalled disk).
+    With the writer thread (P9 b) the write is the thread's; before it, it ran on the loop."""
+    ledger, sync = node.ledger, node.ledger.group_commit
+    if step == "fsync":
+        real_fsync = sync.fsync
+
+        def slow_fsync(fd: int) -> None:
+            time.sleep(seconds)
+            real_fsync(fd)
+
+        sync.fsync = slow_fsync
+    elif hasattr(sync, "write"):
+        real_write = sync.write
+
+        def slow_write(file, data: bytes) -> None:
+            time.sleep(seconds)
+            real_write(file, data)
+
+        sync.write = slow_write
+    else:  # before P9 (b)
+        ledger._file = _SlowFile(ledger._file, seconds)
+
+
+@pytest.mark.parametrize("step", ["write", "fsync"])
+async def test_a_250ms_disk_stall_does_not_stall_the_loop_or_cost_the_leader_its_lease(
+    pcluster,  # noqa: F811
+    step: str,
+) -> None:
+    """Every write (or fsync) of every node takes 250 ms while clients keep writing. The
+    writes wait; the event loops do not, so heartbeats go out and the leader keeps its
+    lease and its term. Before P9 (b) the write ran on the event loop: a burst of writes
+    blocked it for seconds and cost the leader its lease."""
+    cluster = await pcluster(write_mode="quorum", raft_timing=PRODUCTION_RAFT_TIMING)
+    term = cluster.nodes["node-a"].election.election_epoch
+    for node in cluster.nodes.values():
+        _stall(node, step, 0.25)
+    lags: list[float] = []
+    stop = asyncio.Event()
+
+    async def monitor() -> None:
+        while not stop.is_set():
+            started = time.perf_counter()
+            await asyncio.sleep(0.01)
+            lags.append(time.perf_counter() - started - 0.01)
+
+    watcher = asyncio.create_task(monitor())
+    try:
+        for round_ in range(3):
+            replies = await asyncio.gather(
+                *(cluster.command("node-a", "SET", f"k{round_}-{i}", "v", timeout=10) for i in range(16))
+            )
+            assert replies == [b"+OK"] * 16, replies
+    finally:
+        stop.set()
+        await watcher
+    depth = max(node.ledger.group_commit.__dict__.get("max_queue", 0) for node in cluster.nodes.values())
+    print(f"\n{step} stall: max loop lag {max(lags) * 1000:.0f} ms, max writer queue {depth} records")
+    assert max(lags) < 0.2, f"the event loop stalled for {max(lags):.3f} s"
+    assert cluster.primaries() == ["node-a"], "the leader kept its lease"
+    assert cluster.nodes["node-a"].election.election_epoch == term, "no new election"
+
+
+async def test_a_failed_write_on_the_writer_thread_halts_the_leader_promptly(pcluster) -> None:  # noqa: F811
+    """P9 (b): the write fails on the thread, after the append returned. The failure reaches
+    the loop at once (``call_soon_threadsafe``): the leader halts before it acknowledges
+    the write, refuses everything after, and another node takes over."""
+    cluster = await pcluster(write_mode="quorum")
+    assert await setup_write(cluster, "node-a", "SET", "before", "1") == b"+OK"
+    leader = cluster.nodes["node-a"]
+
+    def failing(_file, _data: bytes) -> None:
+        raise OSError(28, "No space left on device")
+
+    leader.ledger.group_commit.write = failing
+    started = time.monotonic()
+    reply = await cluster.command("node-a", "SET", "lost", "x", timeout=10)
+    assert reply.startswith(b"-ERR") and reply != b"+OK", reply
+    assert leader.dispatcher.halted is not None and time.monotonic() - started < 1.0, "halted promptly"
+    assert "write failed: OSError" in leader.ledger.failed
+    assert (await cluster.command("node-a", "GET", "before")).startswith(HALTED), "reads are refused"
+
+    def other_leader() -> str | None:
+        leaders = cluster.primaries()
+        return leaders[0] if len(leaders) == 1 and leaders[0] != "node-a" else None
+
+    await _wait_until(lambda: other_leader() is not None, 20, "another node takes over")
+
+
 def _entry_ends(node) -> dict[tuple[int, int], int]:
     """Each log entry's end offset in *node*'s ledger, as it is written."""
     ledger, ends = node.ledger, {}

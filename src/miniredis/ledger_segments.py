@@ -333,14 +333,14 @@ def discard_torn_tail(result: ScanResult) -> None:
         sync_directory(newest.path.parent)
 
 
-def closer(segment: Segment, handle: Any) -> Callable[[], None]:
-    """Closes a retired segment's file after its last fsync; then it may be deleted."""
+def retired(segment: Segment) -> Callable[[], None]:
+    """Called on the loop once the writer fsynced and closed the retired *segment*'s
+    file; from then on it may be deleted."""
 
-    def close() -> None:
-        handle.close()
+    def closed() -> None:
         segment.open = False
 
-    return close
+    return closed
 
 
 def sync_directory(directory: Path) -> None:

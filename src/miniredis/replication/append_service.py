@@ -178,9 +178,12 @@ class AppendEntriesService:
         if not result.success:
             return await self._append_reply(False, hint=result.hint)
         ledger = getattr(self, "_ledger", None)
-        if record is not None and ledger is not None:
+        if ledger is not None:
             try:
-                await ledger.wait_durable(record)  # acknowledged entries survive a crash
+                # Acknowledged entries survive a crash: this request's records, and those
+                # of entries it only matched (already in memory, e.g. a resent request)
+                # that the writer has not made durable yet (P9 b; before, their fsync).
+                await (ledger.wait_durable(record) if record is not None else ledger.wait_written())
             except LedgerWriteError as exc:
                 logger.error(
                     "Node %s: entries from %s not durable: %s", self._node_id, request.leader_id, exc

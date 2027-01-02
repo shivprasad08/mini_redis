@@ -146,12 +146,13 @@ def role(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) -> bytes
 
 
 @command("VERIFY", arity=1, flags={"admin"})
-def verify(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) -> bytes:
+async def verify(d: Dispatcher, command: Command, writer: asyncio.StreamWriter) -> bytes:
     """M20: re-read the persisted ledger from disk and verify its hash chain."""
     if command.args:
         return encode_error("ERR wrong number of arguments for 'VERIFY' command")
     if d.ledger is None:
         return encode_error("ERR persistence is disabled on this node")
+    await d.ledger.settle()  # P9 b: every record appended so far is in the files
     report = d.ledger.verify()
     if not report.ok:
         location = f"record {report.first_invalid_line}: " if report.first_invalid_line else ""

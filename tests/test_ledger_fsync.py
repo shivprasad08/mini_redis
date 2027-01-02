@@ -1,6 +1,7 @@
-"""The ledger's fsyncs run on a dedicated thread, off the event loop (item (k)).
+"""The ledger's writes and fsyncs run on one writer thread, off the event loop (item (k),
+P9 b).
 
-Writes keep their order on disk (written and flushed on the loop, in commit order);
+Writes keep their order on disk (queued by the loop in commit order, written in order);
 a record is acknowledged only once an fsync that covers it has returned; one fsync
 covers every record written before it started; a failed fsync fails every waiter and
 the ledger; ``close`` never closes the file under a running fsync.
@@ -138,14 +139,15 @@ async def test_a_failed_write_also_reports_the_failure_once(tmp_path: Path) -> N
     failures: list[str] = []
     ledger.set_failure_listener(failures.append)
 
-    class Broken:
-        def write(self, _data: bytes) -> None:
-            raise OSError(28, "No space left on device")
+    def broken(_file, _data: bytes) -> None:
+        raise OSError(28, "No space left on device")
 
-    real, ledger._file = ledger._file, Broken()
-    with pytest.raises(LedgerWriteError, match="No space"):
-        ledger.append_op(epoch=1, seq=1, op="SET", key=b"k", value=b"v")
-    ledger._file = real
+    ledger.group_commit.write = broken  # the writer thread's write (P9 b): it fails later, not in append
+    record = ledger.append_op(epoch=1, seq=1, op="SET", key=b"k", value=b"v")
+    with pytest.raises(LedgerWriteError, match="write failed: OSError: .*No space"):
+        await asyncio.wait_for(ledger.wait_durable(record), 5)
+    with pytest.raises(LedgerWriteError, match="earlier failure"):
+        ledger.append_op(epoch=1, seq=2, op="SET", key=b"k", value=b"v")
     assert len(failures) == 1
     await ledger.close()
 
@@ -157,11 +159,11 @@ async def test_close_waits_for_a_running_fsync_and_leaves_no_thread(tmp_path: Pa
     closing = asyncio.ensure_future(ledger.close())
     await asyncio.sleep(0.05)
     assert not closing.done(), "close waits for the fsync in progress"
-    assert ledger._file is not None, "the file stays open while the fsync runs"
+    assert ledger.group_commit.file is not None, "the file stays open while the fsync runs"
     fsync.gate.set()
     await asyncio.wait_for(closing, 5)
     assert ledger.durable_offset >= record.end_offset
-    assert not [t for t in threading.enumerate() if t.name.startswith("ledger-fsync")], "thread stopped"
+    assert not [t for t in threading.enumerate() if t.name.startswith("ledger-writer")], "thread stopped"
 
 
 async def test_close_fsyncs_what_is_left(tmp_path: Path) -> None:

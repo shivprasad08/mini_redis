@@ -27,7 +27,7 @@ Added to (b):
   Tested.
 - a4: replies are byte-identical to today's (goldens unchanged).
 
-Status: approved 2027-01-02 with the decisions below; built in the order a1 + a2, a4, (b).
+Status: approved 2027-01-02 with the decisions below; built in the order a1 + a2, a4, (b), all three done (results in [p9_m2.md](p9_m2.md#ledger-b-writes-and-fsyncs-on-one-writer-thread)). Added during (b), approved: a follower's AppendEntries success waits until everything it appended is durable, entries a resent request only matched included.
 
 The leader profile at ~2,900 writes/s ([p9_m2.md](p9_m2.md#leader-profile-at-2900-writess-and-the-batch-cap))
 puts the ledger at ~27% of the leader's event loop, about 60 us per write, the largest

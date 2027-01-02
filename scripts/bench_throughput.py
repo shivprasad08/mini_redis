@@ -440,6 +440,8 @@ def _steps(result: dict[str, Any]) -> list[dict[str, Any]]:
             "achieved": s["achieved_per_s"],
             "writes": s.get("achieved_writes_per_s"),
             "error_rate": s.get("error_rate"),
+            "goodput_1s": s.get("goodput_1s_per_s"),  # successes within 1 s of their schedule, /s
+            "goodput_500ms": s.get("goodput_500ms_per_s"),
             "errors_by_reply": s.get("errors_by_reply"),
             "p50_ms": s["latency_ms"].get("p50"),
             "p99_ms": s["latency_ms"].get("p99"),
